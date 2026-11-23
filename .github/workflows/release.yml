@@ -1,0 +1,77 @@
+name: Release
+
+# A tag vX.Y.Z, on the commit that sets that version in Cargo.toml and CHANGELOG.md, makes a GitHub
+# release with that version's notes and a build for each system, each with its sha256.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # to create the release and attach the files
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: the tag is the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: the release, with this version's notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="$version" '/^## / { p = index($0, "## " v " ") == 1 } p' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "Corral $version" --notes-file notes.md
+
+  builds:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static (musl), so it runs on any distribution whatever its glibc
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: musl's C compiler, for ring
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          echo "CC_$(echo '${{ matrix.target }}' | tr - _)=musl-gcc" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: pack it and attach it to the release, with its sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="corral-$GITHUB_REF_NAME-${{ matrix.target }}"
+          bin="target/${{ matrix.target }}/release"
+          mkdir "$name"
+          cp README.md README.it.md CHANGELOG.md CHANGELOG.it.md LICENSE-MIT LICENSE-APACHE "$name"/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "$bin/corral.exe" "$name"/
+            7z a -bd "$name.zip" "$name" > /dev/null
+            file="$name.zip"
+          else
+            cp "$bin/corral" "$name"/
+            tar czf "$name.tar.gz" "$name"
+            file="$name.tar.gz"
+          fi
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$file" > "$file.sha256"
+          else
+            shasum -a 256 "$file" > "$file.sha256"
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$file" "$file.sha256"

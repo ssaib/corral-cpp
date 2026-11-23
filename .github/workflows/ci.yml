@@ -1,0 +1,88 @@
+name: CI
+
+# main and pull requests (a branch is checked once, through its pull request); a change to the
+# README or the licenses alone doesn't run it. The changelogs do: they're built into the program.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["README*.md", "LICENSE-*"]
+  pull_request:
+    paths-ignore: ["README*.md", "LICENSE-*"]
+  workflow_dispatch:
+
+# a newer push stops the run still going on the same branch
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# the jobs only read the code: the token they get can't write to the repository
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2 # the dependencies, built once
+      - name: fmt
+        if: runner.os == 'Linux' # rustfmt formats every cfg branch: once is enough
+        run: cargo fmt --check
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: smoke test
+        run: |
+          [[ $(cargo run --locked -q -- --version) == "corral "* ]]
+          out=$(cargo run --locked -q -- --help)
+          [[ $out == *"usage: corral"* ]] # English unless asked otherwise
+          [[ $(CORRAL_LANG=it cargo run --locked -q -- --help) == *"uso: corral"* ]]
+          code=0; cargo run --locked -q -- --bogus > /dev/null || code=$?
+          test "$code" -eq 2
+          code=0; cargo run --locked -q < /dev/null > /dev/null || code=$? # no terminal: refuses, exit 1
+          test "$code" -eq 1
+          # the commands work without a terminal; an empty data folder has no servers
+          export CORRAL_HOME="$RUNNER_TEMP/corral-smoke"
+          [[ $(cargo run --locked -q -- status) == "no servers running" ]]
+          [[ $(cargo run --locked -q -- status --json) == *'"servers": []'* ]] # what another computer reads
+          [[ $(cargo run --locked -q -- models --json) == *'"profiles": []'* ]]
+          code=0; cargo run --locked -q -- start > /dev/null 2>&1 || code=$? # no model named: usage, exit 2
+          test "$code" -eq 2
+
+  coverage: # every screen and command against the fakes of src/fake.rs; fails under the floor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: cargo llvm-cov --locked --ignore-filename-regex 'fake\.rs' --fail-under-lines 85 --summary-only
+
+  audit: # known vulnerabilities in the dependencies (RustSec); unmaintained or unsound ones only warn
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
+  msrv: # the rust-version promised in Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets

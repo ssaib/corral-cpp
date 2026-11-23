@@ -1,0 +1,22 @@
+[package]
+name = "corral"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ssaib/corral-cpp"
+description = "Installs llama.cpp, downloads GGUF models from Hugging Face and runs llama-server under a live dashboard"
+
+[dependencies]
+ratatui = "0.30"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2.12", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true
