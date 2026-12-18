@@ -40,6 +40,75 @@ pub struct Profile {
     /// router options (OPTS keys) that differ from the defaults
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opts: Preset,
+    /// Corral's own rules for its models, by id (see `fleet::policy`)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, Rule>,
+}
+
+/// What Corral does for a model of a running router that llama.cpp itself doesn't.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    /// loaded again whenever the router unloads it (llama.cpp has no pin)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin: bool,
+    /// unloaded for real (POST /models/unload) after this many minutes without requests:
+    /// llama.cpp's sleep doesn't free everything
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_min: Option<u32>,
+}
+
+#[allow(dead_code)] // API for the control room, not wired yet
+impl Rule {
+    pub fn is_empty(&self) -> bool {
+        !self.pin && self.ttl_min.is_none()
+    }
+}
+
+/// Set the rule of model `id` in profile `prof` (an empty one goes).
+#[allow(dead_code)] // API for the control room, not wired yet
+pub fn set_rule(prof: &mut Profile, id: &str, rule: Rule) {
+    if rule.is_empty() {
+        prof.rules.remove(id);
+    } else {
+        prof.rules.insert(id.into(), rule);
+    }
+}
+
+/// The GPUs model `id` of a profile runs on: its preset's `device` and `ts` ("" = llama.cpp
+/// decides). None: no such model.
+#[allow(dead_code)] // API for the control room, not wired yet
+pub fn model_gpu(state: &State, prof: &Profile, id: &str) -> Option<(String, String)> {
+    let e = prof.models.iter().find(|e| e.id == id)?;
+    let p = entry_preset(state, e);
+    let get = |k: &str| p.get(k).cloned().unwrap_or_default();
+    Some((get("device"), get("ts")))
+}
+
+/// Put model `id` of a profile on `device` (e.g. "CUDA1", "CUDA0,CUDA1", "" = any) with the
+/// split `ts` (e.g. "3,1", "" = llama.cpp's): written into the preset the entry runs with (a named
+/// preset is shared with the model's other uses), taken by the router at its next start. Returns
+/// the preset's name.
+#[allow(dead_code)] // API for the control room, not wired yet
+pub fn set_model_gpu(state: &mut State, prof: &Profile, id: &str, device: &str, ts: &str) -> Result<String, String> {
+    let e = prof
+        .models
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| trf!("no model «{id}» in the profile", "nessun modello «{id}» nel profilo"))?;
+    let (device, ts) = (device.trim(), ts.trim());
+    if !ts.is_empty() {
+        preset::check("ts", ts)?;
+    }
+    if device.contains([';', '#', '\n', ' ']) {
+        return Err(trf!("invalid devices «{device}»", "dispositivi «{device}» non validi"));
+    }
+    let model = Path::new(&e.model);
+    let name = if e.preset.is_empty() { preset::preset_name(state, model) } else { e.preset.clone() };
+    let mut p = preset::get_named(state, model, &name);
+    p.insert("device".into(), device.into());
+    p.insert("ts".into(), ts.into());
+    preset::put_named(state, model, &name, &p);
+    Ok(name)
 }
 
 /// llama-server's built-in tools that only read.
@@ -270,7 +339,8 @@ pub fn env() -> Vec<(String, String)> {
 
 // -- the running router -------------------------------------------------------------------------
 
-/// A model as the router reports it (GET /models), plus its /metrics when loaded.
+/// A model as the router reports it (GET /models, then its events), plus its /metrics when
+/// loaded and what Corral learnt of its process.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub id: String,
@@ -283,6 +353,29 @@ pub struct Status {
     pub prom_at: Option<Instant>,
     /// what the router measured of its memory (only with --models-memory-margin)
     pub memory: Option<Memory>,
+    /// the port of its own server (status.args --port; None: never started)
+    pub port: Option<u16>,
+    /// the GGUF it runs (status.args --model)
+    pub file: String,
+    /// from the router's "meta": the quantization ("Q4_K - Medium"), the context per sequence,
+    /// the training context, the file's size in bytes
+    pub quant: String,
+    pub n_ctx: Option<u64>,
+    pub n_ctx_train: Option<u64>,
+    pub size: Option<u64>,
+    /// loading or downloading: how far (0..1), from the router's events
+    pub progress: Option<f64>,
+    /// the last sign of a request (its counters moved, it was loaded on demand)
+    pub last_active: Option<Instant>,
+    /// when it loaded (None: it was loaded already when Corral first saw it, at `seen_at`)
+    pub loaded_at: Option<Instant>,
+    pub seen_at: Option<Instant>,
+    /// its slots: read only for the model a screen watches (see `Server::watch_model`)
+    pub slots: Vec<crate::server::Slot>,
+    /// its process, and what it holds: RAM in bytes, VRAM in MiB (None = not known)
+    pub pid: Option<u32>,
+    pub ram: Option<u64>,
+    pub vram: Option<u64>,
 }
 
 /// The `memory` of a GET /models entry: what the model needs at the smallest and at the largest
@@ -333,32 +426,35 @@ impl MemoryUse {
     }
 }
 
-fn parse_memory(v: &Value) -> Option<Memory> {
+/// One measurement of a model's memory: {"n_ctx", "devices": [{kind, name, model, context,
+/// compute, total?, free?}]}; None unless an object.
+pub(crate) fn parse_usage(v: &Value) -> Option<MemoryUse> {
     let n = |v: &Value, k: &str| v[k].as_u64();
-    let usage = |v: &Value| {
-        v.is_object().then(|| MemoryUse {
-            n_ctx: n(v, "n_ctx").unwrap_or(0),
-            devices: v["devices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|d| DeviceUse {
-                    kind: d["kind"].as_str().unwrap_or_default().into(),
-                    name: d["name"].as_str().unwrap_or_default().into(),
-                    model: n(d, "model").unwrap_or(0),
-                    context: n(d, "context").unwrap_or(0),
-                    compute: n(d, "compute").unwrap_or(0),
-                    total: n(d, "total"),
-                    free: n(d, "free"),
-                })
-                .collect(),
-        })
-    };
+    v.is_object().then(|| MemoryUse {
+        n_ctx: n(v, "n_ctx").unwrap_or(0),
+        devices: v["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| DeviceUse {
+                kind: d["kind"].as_str().unwrap_or_default().into(),
+                name: d["name"].as_str().unwrap_or_default().into(),
+                model: n(d, "model").unwrap_or(0),
+                context: n(d, "context").unwrap_or(0),
+                compute: n(d, "compute").unwrap_or(0),
+                total: n(d, "total"),
+                free: n(d, "free"),
+            })
+            .collect(),
+    })
+}
+
+pub(crate) fn parse_memory(v: &Value) -> Option<Memory> {
     v.is_object().then(|| Memory {
         status: v["status"].as_str().unwrap_or_default().into(),
-        min: usage(&v["min"]),
-        max: usage(&v["max"]),
-        effective: usage(&v["effective"]),
+        min: parse_usage(&v["min"]),
+        max: parse_usage(&v["max"]),
+        effective: parse_usage(&v["effective"]),
     })
 }
 
@@ -366,14 +462,23 @@ pub fn parse_models(v: &Value) -> Vec<Status> {
     let list = v["data"].as_array().into_iter().flatten();
     list.map(|m| {
         let s = &m["status"];
+        let args: Vec<String> =
+            s["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+        let meta = &m["meta"];
         Status {
             id: m["id"].as_str().unwrap_or_default().into(),
             state: s["value"].as_str().unwrap_or("?").into(),
             failed: s["failed"].as_bool().unwrap_or(false),
             exit: s["exit_code"].as_i64(),
-            prom: BTreeMap::new(),
-            prom_at: None,
             memory: parse_memory(&m["memory"]),
+            // "--port 0": not started yet
+            port: server::flag_value(&args, "--port").and_then(|p| p.parse().ok()).filter(|&p| p != 0),
+            file: server::flag_value(&args, "--model").unwrap_or_default(),
+            quant: meta["ftype"].as_str().unwrap_or_default().into(),
+            n_ctx: meta["n_ctx"].as_u64(),
+            n_ctx_train: meta["n_ctx_train"].as_u64().or_else(|| m["context_length"].as_u64()),
+            size: meta["size"].as_u64(),
+            ..Status::default()
         }
     })
     .collect()
@@ -445,6 +550,50 @@ mod tests {
         assert_eq!((max.devices[0].name.as_str(), max.devices[0].free), ("CUDA0", Some(24387584000)));
         assert_eq!(mem.effective, None, "not loaded yet");
         assert_eq!((m[1].memory.as_ref(), m[1].failed, m[1].exit), (None, true, Some(1)), "no margin: no memory");
+    }
+
+    #[test]
+    fn models_with_their_port_file_and_quant() {
+        // b13435: a loaded model's own port, and "--port 0" for one never started
+        let v: Value = serde_json::from_str(
+            r#"{"data":[{"id":"a","status":{"value":"loaded","args":["llama-server","--host","127.0.0.1",
+              "--port","63317","--alias","a","--model","C:\\m\\Small-Q4_K_M.gguf"]},"context_length":8192,
+              "meta":{"n_ctx":2048,"n_ctx_train":8192,"size":103668480,"ftype":"Q4_K - Medium"}},
+            {"id":"b","status":{"value":"unloaded","args":["llama-server","--port","0"]},"context_length":4096}]}"#,
+        )
+        .unwrap();
+        let m = parse_models(&v);
+        assert_eq!(
+            (m[0].port, m[0].file.as_str(), m[0].quant.as_str()),
+            (Some(63317), "C:\\m\\Small-Q4_K_M.gguf", "Q4_K - Medium")
+        );
+        assert_eq!((m[0].n_ctx, m[0].n_ctx_train, m[0].size), (Some(2048), Some(8192), Some(103668480)));
+        assert_eq!((m[1].port, m[1].n_ctx_train), (None, Some(4096)));
+    }
+
+    #[test]
+    fn rules_and_gpus_of_a_profile_model() {
+        let mut prof = Profile::default();
+        set_rule(&mut prof, "a", Rule { pin: true, ttl_min: None });
+        set_rule(&mut prof, "b", Rule { pin: false, ttl_min: Some(15) });
+        set_rule(&mut prof, "b", Rule::default());
+        assert_eq!(prof.rules.keys().collect::<Vec<_>>(), ["a"], "an empty rule goes");
+        // stored only when there are some, read back from an older state without them
+        let json = serde_json::to_string(&prof).unwrap();
+        assert!(json.contains(r#""rules":{"a":{"pin":true}}"#), "{json}");
+        let old: Profile = serde_json::from_str(r#"{"models":[]}"#).unwrap();
+        assert!(old.rules.is_empty());
+
+        let mut state = State::default();
+        let model = "/m/Two-Q4_K_M.gguf";
+        state.presets.entry(model.into()).or_default().insert("big".into(), Preset::new());
+        prof.models.push(Entry { id: "two".into(), model: model.into(), preset: "big".into(), startup: false });
+        assert_eq!(model_gpu(&state, &prof, "two"), Some((String::new(), String::new())));
+        assert_eq!(set_model_gpu(&mut state, &prof, "two", "CUDA0,CUDA1", "3,1").as_deref(), Ok("big"));
+        assert_eq!(model_gpu(&state, &prof, "two"), Some(("CUDA0,CUDA1".into(), "3,1".into())));
+        assert!(set_model_gpu(&mut state, &prof, "two", "CUDA0", "tre").is_err(), "not a split");
+        assert!(set_model_gpu(&mut state, &prof, "nope", "", "").is_err());
+        assert_eq!(model_gpu(&state, &prof, "nope"), None);
     }
 
     #[test]
