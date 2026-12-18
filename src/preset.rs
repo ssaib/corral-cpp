@@ -300,12 +300,6 @@ pub(crate) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Main GGUF files (no mmproj, only the first part of a split model) in Corral's own folders.
-/// The pickers want every model the Models screen shows: `models::all_paths`.
-pub fn local_models() -> Vec<PathBuf> {
-    model_dirs().iter().flat_map(|d| crate::models::main_ggufs(d)).collect()
-}
-
 /// Bytes of a model, all the parts of a split one.
 pub fn model_size(p: &Path) -> u64 {
     crate::models::parts(p).iter().map(|f| fs::metadata(f).map_or(0, |m| m.len())).sum()
