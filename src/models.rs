@@ -158,31 +158,41 @@ const MODEL_FLAGS: &[&str] =
     &["m", "model", "mm", "mmproj", "md", "model-draft", "spec-draft-model", "lora", "lora-scaled"];
 
 /// The model files a command line names, the models of its router INI (--models-preset) included.
+/// A flag's value is the next word or follows "=" (`--model=/m/x.gguf`); only the LoRA flags take
+/// a comma-separated list (a comma is a legal character of any other file name).
 pub fn files_of(cmd: &[String]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut add = |key: &str, v: &str| {
         if !MODEL_FLAGS.contains(&key) {
             return;
         }
-        for item in v.split(',').filter(|s| !s.trim().is_empty()) {
-            let item = item.trim();
+        let lora = key.starts_with("lora");
+        let items: Vec<&str> = if lora { v.split(',').collect() } else { vec![v] };
+        for item in items.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
             let file = match item.rsplit_once(':') {
-                Some((f, scale)) if key.starts_with("lora") && scale.parse::<f64>().is_ok() => f,
+                Some((f, scale)) if lora && scale.parse::<f64>().is_ok() => f,
                 _ => item,
             };
             out.push(PathBuf::from(file));
         }
     };
-    for w in cmd.windows(2) {
-        let key = w[0].trim_start_matches('-');
-        if w[0].starts_with('-') && key == "models-preset" {
-            for line in fs::read_to_string(&w[1]).unwrap_or_default().lines() {
+    for (i, arg) in cmd.iter().enumerate() {
+        if !arg.starts_with('-') {
+            continue;
+        }
+        let (key, value) = match arg.split_once('=') {
+            Some((k, v)) => (k.trim_start_matches('-'), Some(v)),
+            None => (arg.trim_start_matches('-'), cmd.get(i + 1).map(String::as_str)),
+        };
+        let Some(value) = value else { continue };
+        if key == "models-preset" {
+            for line in fs::read_to_string(value).unwrap_or_default().lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     add(k.trim(), v.trim());
                 }
             }
-        } else if w[0].starts_with('-') {
-            add(key, &w[1]);
+        } else {
+            add(key, value);
         }
     }
     out
@@ -448,8 +458,19 @@ pub fn parse_preset(text: &str, fallback_name: &str) -> Result<(String, Preset, 
 }
 
 /// Preset values that change more than how the model runs: arbitrary flags, who can reach the
-/// server, its key, other computers. An imported preset shows them before they're saved.
-pub const SENSITIVE: &[&str] = &["extra", "host", "api_key", "rpc"];
+/// server, its key, other computers, endpoints that let clients change the server (POST /props)
+/// or read others' prompts (/slots) and its activity (/metrics). An imported preset shows them
+/// before they're saved; the endpoints only when they turn on.
+pub const SENSITIVE: &[&str] = &["extra", "host", "api_key", "rpc", "props", "slots", "metrics"];
+/// The SENSITIVE switches: only "on" opens something.
+const SENSITIVE_SWITCHES: &[&str] = &["props", "slots", "metrics"];
+
+/// `value` of `key` must be shown and confirmed before an import saves it.
+fn sensitive(key: &str, value: &str) -> bool {
+    !value.is_empty()
+        && (PATH_KEYS.contains(&key)
+            || (SENSITIVE.contains(&key) && (!SENSITIVE_SWITCHES.contains(&key) || value == "on")))
+}
 /// Preset values that are files of this computer.
 pub const PATH_KEYS: &[&str] = &["mmproj", "draft", "lora", "chat_template_file"];
 
@@ -483,11 +504,7 @@ pub fn read_import(state: &State, model: &Path, file: &Path) -> Result<Imported,
             values.remove(*key);
         }
     }
-    imp.sensitive = values
-        .iter()
-        .filter(|(k, v)| !v.is_empty() && (SENSITIVE.contains(&k.as_str()) || PATH_KEYS.contains(&k.as_str())))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    imp.sensitive = values.iter().filter(|(k, v)| sensitive(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect();
     imp.values = values;
     Ok(imp)
 }
@@ -519,7 +536,7 @@ pub fn add_import(state: &mut State, model: &Path, imp: &Imported) -> Result<(),
 pub fn import_preset(state: &mut State, model: &Path, file: &Path) -> Result<(String, usize), String> {
     let mut imp = read_import(state, model, file)?;
     let before = imp.values.len();
-    imp.values.retain(|k, _| !SENSITIVE.contains(&k.as_str()));
+    imp.values.retain(|k, v| PATH_KEYS.contains(&k.as_str()) || !sensitive(k, v));
     let dropped = imp.dropped + imp.missing.len() + before - imp.values.len();
     add_import(state, model, &imp)?;
     Ok((imp.name, dropped))

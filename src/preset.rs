@@ -723,7 +723,8 @@ fn key_pairs(keys: &Keys, flags: Option<&Flags>) -> Vec<Pair> {
     if keys.is_empty() {
         return vec![];
     }
-    if has("--api-key-file") {
+    // only a build whose --help names it: an unknown one may not know the flag and refuse to start
+    if flags.is_some_and(|s| s.contains("--api-key-file")) {
         let comments = flags.is_some_and(|s| s.contains(KEY_FILE_COMMENTS));
         if let Ok(path) = key_file(keys, comments) {
             return vec![("--api-key-file".into(), Some(ps(&path)))];
@@ -763,11 +764,7 @@ pub fn key_file(keys: &Keys, comments: bool) -> io::Result<PathBuf> {
     let text = key_file_text(keys, comments);
     let dir = crate::server::run_dir().join("keys");
     fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?; // the names are hashes of keys
-    }
+    owner_only(&dir)?; // the names are hashes of keys
     let hash: String = Sha256::digest(text.as_bytes()).iter().take(10).map(|b| format!("{b:02x}")).collect();
     let path = dir.join(format!("{hash}.txt"));
     if fs::read_to_string(&path).is_ok_and(|t| t == text) {
@@ -789,6 +786,83 @@ pub fn key_file(keys: &Keys, comments: bool) -> io::Result<PathBuf> {
     }
     clean_key_files(&dir, &crate::server::running_now().iter().flat_map(|r| r.cmd.clone()).collect::<Vec<_>>());
     Ok(path)
+}
+
+/// Make folder `dir` (and what it holds) reachable by the current user only: mode 0700 on Unix; on
+/// Windows a protected DACL with one entry, full control for the current user, inherited by the
+/// files (a folder outside the user's profile would otherwise inherit "Users: read" from C:\).
+pub fn owner_only(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        owner_only_dacl(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn owner_only_dacl(dir: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetLengthSid,
+        GetTokenInformation, InitializeAcl, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    // SAFETY: plain Win32 calls on buffers sized as the calls ask; the token handle is closed
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut user = vec![0u64; (len as usize).div_ceil(8).max(1)]; // 8-aligned for TOKEN_USER
+        let ok = GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), len, &mut len);
+        let err = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(err);
+        }
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        // ACL header (8) + ACCESS_ALLOWED_ACE without its SidStart (8) + the SID
+        let acl_len = 8 + 8 + GetLengthSid(sid) + 8;
+        let mut acl = vec![0u64; (acl_len as usize).div_ceil(8)];
+        let pacl = acl.as_mut_ptr().cast::<ACL>();
+        if InitializeAcl(pacl, acl_len, ACL_REVISION) == 0
+            || AddAccessAllowedAceEx(
+                pacl,
+                ACL_REVISION,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                FILE_ALL_ACCESS,
+                sid,
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let status = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            pacl,
+            std::ptr::null(),
+        );
+        if status != 0 { Err(io::Error::from_raw_os_error(status as i32)) } else { Ok(()) }
+    }
 }
 
 /// Remove the key files older than a day that no running server's command line (`in_use`) names.
@@ -1344,6 +1418,37 @@ mod tests {
         clean_key_files(&dir, &["--api-key-file".into(), ps(&used)]);
         assert_eq!((old.exists(), used.exists(), new.exists()), (false, true, true));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The key folder is the user's alone on Windows too, also outside the profile, where C:\
+    /// hands "Users: read" down (R2-8). CORRAL_ACL_ROOT picks where to try (e.g. C:\somewhere).
+    #[cfg(windows)]
+    #[test]
+    fn the_key_folder_is_the_users_alone() {
+        let root = std::env::var_os("CORRAL_ACL_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = root.join(format!("corral-acl-{}", std::process::id()));
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        let file = dir.join("keys").join("old.txt");
+        fs::write(&file, "k\n").unwrap();
+        owner_only(&dir.join("keys")).unwrap();
+        fs::write(dir.join("keys").join("new.txt"), "k\n").unwrap();
+        let user = std::env::var("USERNAME").unwrap().to_lowercase();
+        for p in [dir.join("keys"), file, dir.join("keys").join("new.txt")] {
+            let out = Command::new("icacls").arg(&p).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            eprintln!("{text}");
+            let aces: Vec<&str> = text.lines().take_while(|l| !l.trim().is_empty()).collect();
+            assert_eq!(aces.len(), 1, "one entry only: {text}");
+            assert!(aces[0].contains(&format!("\\{user}:")) && aces[0].contains("(f)"), "{text}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_build_whose_help_wasnt_read_gets_the_keys_as_a_list() {
+        // an unknown build may lack --api-key-file and refuse to start (R2-9)
+        let p = Preset::from([("api_key".to_string(), format!("main,phone={GEN}"))]);
+        assert_eq!(args(&p, None, None), ["--api-key".to_string(), format!("main,{GEN}")]);
     }
 
     #[test]

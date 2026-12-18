@@ -152,14 +152,15 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// "5 min ago", "3 h ago", "2 d ago", then the date (yyyy-mm-dd, or dd/mm/yy in Italian; UTC):
-/// the one way Corral says how long ago something happened (news, logs, last use).
+/// "now", "5 min ago", "3 h ago", "2 d ago", then the date (yyyy-mm-dd, or dd/mm/yy in Italian;
+/// UTC): the one way Corral says how long ago something happened (news, logs, last use).
 pub fn ago(now: u64, t: u64) -> String {
     if t == 0 {
         return "—".into();
     }
     match now.saturating_sub(t) {
-        d @ 0..3600 => trf!("{} min ago", "{} min fa", (d / 60).max(1)),
+        0..60 => tr!("now", "ora").into(),
+        d @ 60..3600 => trf!("{} min ago", "{} min fa", d / 60),
         d @ 3600..86_400 => trf!("{} h ago", "{} h fa", d / 3600),
         d @ 86_400..604_800 => trf!("{} d ago", "{} g fa", d / 86_400),
         _ => {

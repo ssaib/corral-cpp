@@ -241,10 +241,16 @@ pub struct End {
 }
 
 /// POST the prompt to `t` and stream the answer to `send` (false = nobody listens: stop).
+/// An answer cut short (the connection lost, the server silent too long, a stream that ends
+/// without a finish reason or `[DONE]`) ends with `Msg::Err`, never as a finished answer.
 /// Blocking: run it in a thread.
 pub fn stream(t: &Target, opts: &Options, prompt: &str, send: &mut dyn FnMut(Msg) -> bool) {
+    stream_on(&HTTP_STREAM, t, opts, prompt, send);
+}
+
+fn stream_on(agent: &ureq::Agent, t: &Target, opts: &Options, prompt: &str, send: &mut dyn FnMut(Msg) -> bool) {
     let t0 = Instant::now();
-    let mut req = HTTP.post(&format!("{}/v1/chat/completions", t.base));
+    let mut req = agent.post(&format!("{}/v1/chat/completions", t.base));
     if !t.key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", t.key));
     }
@@ -265,7 +271,14 @@ pub fn stream(t: &Target, opts: &Options, prompt: &str, send: &mut dyn FnMut(Msg
     let (mut line, mut pieces, mut first) = (String::new(), 0u64, None);
     let mut end = End::default();
     let mut tps = None;
-    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+    let mut done = false; // "data: [DONE]" came
+    let lost = loop {
+        match r.read_line(&mut line) {
+            Ok(0) => break None,
+            Ok(_) => {}
+            Err(e) => break Some(e.to_string()),
+        }
+        done |= line.trim().strip_prefix("data:").is_some_and(|d| d.trim() == "[DONE]");
         let p = piece(&line);
         line.clear();
         let Some(p) = p else { continue };
@@ -295,6 +308,17 @@ pub fn stream(t: &Target, opts: &Options, prompt: &str, send: &mut dyn FnMut(Msg
         end.prompt_tokens = p.prompt_tokens.unwrap_or(end.prompt_tokens);
         tps = p.tps.or(tps);
         end.drafted = p.drafted.or(end.drafted);
+    };
+    if let Some(e) = lost {
+        send(Msg::Err(trf!("interrupted after {pieces} pieces: {e}", "interrotta dopo {pieces} pezzi: {e}")));
+        return;
+    }
+    if end.finish.is_empty() && !done {
+        send(Msg::Err(trf!(
+            "interrupted after {pieces} pieces: the stream ended without finishing",
+            "interrotta dopo {pieces} pezzi: lo stream è finito senza concludere"
+        )));
+        return;
     }
     end.elapsed = t0.elapsed();
     if end.tokens == 0 {
@@ -651,6 +675,78 @@ pub(crate) mod tests {
             true
         });
         assert!(matches!(&got[..], [Msg::Err(_)]), "nobody listening: {got:?}");
+    }
+
+    /// A server that answers 200 with a chunked event stream: `first` (one chunk), then waits
+    /// `pause`, then drops the connection without the terminating chunk (a crash, a reset).
+    fn dying_server(first: String, pause: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let first = first.clone();
+                thread::spawn(move || {
+                    let mut r = BufReader::new(&stream);
+                    let mut length = 0;
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut got = vec![0; length];
+                    let _ = r.read_exact(&mut got);
+                    let mut out = &stream;
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = out.write_all(head.as_bytes());
+                    let _ = out.write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes());
+                    let _ = out.flush();
+                    thread::sleep(pause);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        base
+    }
+
+    fn content(text: &str) -> String {
+        format!("data: {}\n\n", json!({"choices": [{"delta": {"content": text}}]}))
+    }
+
+    fn collect(agent: &ureq::Agent, base: &str) -> Vec<Msg> {
+        let mut got = vec![];
+        stream_on(agent, &target(base, ""), &Options::default(), "hi", &mut |m| {
+            got.push(m);
+            true
+        });
+        got
+    }
+
+    /// A server that dies mid-answer, or goes silent past the read timeout, or ends the stream
+    /// without a finish reason or [DONE]: the answer is interrupted, not finished (R2-2).
+    #[test]
+    fn an_answer_cut_short_is_an_error() {
+        let base = dying_server(content("Hel"), Duration::from_millis(100));
+        let got = collect(&HTTP_STREAM, &base);
+        assert_eq!(got[1], Msg::Text("Hel".into()));
+        assert!(matches!(got.last(), Some(Msg::Err(e)) if e.contains("interrotta")), "{got:?}");
+        // silent longer than the agent waits
+        let base = dying_server(content("Hel"), Duration::from_secs(3));
+        let impatient = ureq::AgentBuilder::new().timeout_read(Duration::from_millis(500)).build();
+        let got = collect(&impatient, &base);
+        assert!(matches!(got.last(), Some(Msg::Err(e)) if e.contains("interrotta")), "{got:?}");
+        // a stream closed cleanly but without saying it's over
+        let (base, _) = sse_server("200 OK", content("Hel"));
+        let got = collect(&HTTP_STREAM, &base);
+        assert!(matches!(got.last(), Some(Msg::Err(e)) if e.contains("senza concludere")), "{got:?}");
+        // [DONE] alone is a proper end
+        let (base, _) = sse_server("200 OK", content("Hel") + "data: [DONE]\n\n");
+        assert!(matches!(collect(&HTTP_STREAM, &base).last(), Some(Msg::End(_))));
+        assert!(STREAM_SILENCE >= Duration::from_secs(600), "streams wait long for the first token");
     }
 
     #[test]
