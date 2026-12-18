@@ -744,7 +744,7 @@ impl Screen for Editor {
         vec![
             (KeyCode::Char('a'), "a", tr!("start (or its dashboard)", "avvia (o la sua dashboard)")),
             (KeyCode::Char('r'), "r", tr!("restart the running router", "riavvia il router attivo")),
-            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+            (KeyCode::Char('v'), "v", tr!("control room", "sala controllo")),
         ]
     }
 

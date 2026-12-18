@@ -668,7 +668,7 @@ impl Screen for Config {
     fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
         vec![
             (KeyCode::Char('r'), "r", tr!("restart the running server", "riavvia il server attivo")),
-            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+            (KeyCode::Char('v'), "v", tr!("control room", "sala controllo")),
         ]
     }
 
