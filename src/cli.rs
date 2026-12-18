@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::common::*;
+use crate::fleet::{self, Dev, Fleet, Item, Kind, MemSource};
 use crate::server::{self, Launch, RunFile, Server};
 use crate::{agent, gpu, installs, models, preset, remote, router};
 
@@ -35,19 +36,25 @@ commands, without the interface:
   corral start <model> [--preset NAME]     start a model and wait until it's ready
   corral start --profile NAME              start a multi-model profile
                  --foreground              stay with the server until it ends (for services, and
-                                           for a preset that uses other hosts' GPUs)
+                                           for a preset that uses other hosts' GPUs); a router's
+                                           rules (pin, idle time) apply while it runs
   corral status [--json | --prom]          the running servers (and each router's models);
-                                           --prom: in the Prometheus text format
-  corral ps [--json]                       every running model, the routers' ones too, with VRAM
+                                           --prom: in the Prometheus text format, per model
+                                           (labels server, model, host), only what is known
+  corral ps [--json]                       every running model, each router's under it: memory
+                                           (and where the figure comes from), context, slots,
+                                           queue, tok/s; n/a where not known, never 0
   corral top [--once]                      requests and tok/s of every model, every 2 s
                                            (plain text, also over SSH; Ctrl+C exits)
   corral models [--json]                   the models (with their presets) and the profiles to start
   corral load <profile> <model-id>         load a model of a running multi-model profile
   corral unload <profile> <model-id>       unload it
-  corral restart <name|port|pid>           stop a server and start it again the same way
+  corral restart <name|port|pid> | --pid N stop a server and start it again with the preset it
+                                           was started with (a router: its profile)
   corral stop <name|port|pid> | --pid N | --all
                                            stop a server (a part of the name will do; a pid wins
-                                           over a port), or all of them
+                                           over a port), or all of them; a service's isn't
+                                           started again
   corral service install <model> [--preset NAME] | --profile NAME
                                            start it with the computer, and again if it crashes
                                            (Windows: a Task Scheduler task)
@@ -60,19 +67,26 @@ comandi, senza interfaccia:
   corral start <modello> [--preset NOME]   avvia un modello e aspetta che sia pronto
   corral start --profile NOME              avvia un profilo multi-modello
                  --foreground              resta con il server fino alla fine (per i servizi, e
-                                           per un preset che usa le GPU di altri host)
+                                           per un preset che usa le GPU di altri host); le regole
+                                           di un router (fissato, inattività) valgono finché gira
   corral status [--json | --prom]          i server attivi (e i modelli di ogni router);
-                                           --prom: nel formato testo di Prometheus
-  corral ps [--json]                       tutti i modelli attivi, anche quelli dei router, con la VRAM
+                                           --prom: nel formato testo di Prometheus, per modello
+                                           (etichette server, model, host), solo ciò che si sa
+  corral ps [--json]                       tutti i modelli attivi, quelli di un router sotto di lui:
+                                           memoria (e da dove viene il dato), contesto, slot,
+                                           coda, tok/s; n/d dove non si sa, mai 0
   corral top [--once]                      richieste e tok/s di ogni modello, ogni 2 s
                                            (testo semplice, anche via SSH; Ctrl+C esce)
   corral models [--json]                   i modelli (con i loro preset) e i profili da avviare
   corral load <profilo> <id-modello>       carica un modello di un profilo multi-modello attivo
   corral unload <profilo> <id-modello>     lo scarica
-  corral restart <nome|porta|pid>          ferma un server e lo riavvia allo stesso modo
+  corral restart <nome|porta|pid> | --pid N
+                                           ferma un server e lo riavvia con il preset con cui era
+                                           partito (un router: il suo profilo)
   corral stop <nome|porta|pid> | --pid N | --all
                                            ferma un server (anche una parte del nome; un pid vale
-                                           più di una porta), o tutti
+                                           più di una porta), o tutti; quello di un servizio non
+                                           riparte
   corral service install <modello> [--preset NOME] | --profile NOME
                                            lo avvia con il computer e lo riavvia se cade
                                            (Windows: un'attività dell'Utilità di pianificazione)
@@ -251,11 +265,12 @@ impl Target {
         match self {
             Target::Profile(name) => Ok((server::profile_launch(state, inst, version, name)?, vec![])),
             Target::Model { path, preset } => {
-                let values = match preset {
-                    Some(name) => preset::get_named(state, path, name),
-                    None => preset::get_preset(state, path), // the one selected in the interface
-                };
-                Ok((server::model_launch(inst, version, path, &values), preset::rpc_hosts(&values)))
+                // none named: the one selected in the interface
+                let name = preset.clone().unwrap_or_else(|| preset::preset_name(state, path));
+                let values = preset::get_named(state, path, &name);
+                let mut launch = server::model_launch(inst, version, path, &values);
+                server::name_preset(&mut launch, &name); // for `corral restart`
+                Ok((launch, preset::rpc_hosts(&values)))
             }
         }
     }
@@ -338,7 +353,7 @@ fn start(rest: &[String]) -> Result<ExitCode, Fail> {
     let log = s.log_path().display().to_string();
     println!("{}", trf!("starting {} · pid {} · log {log}", "avvio {} · pid {} · log {log}", launch.info.alias, s.pid));
     if in_foreground {
-        return Ok(foreground(s));
+        return Ok(foreground(s, state));
     }
     s.set_keep(true); // it outlives this command: `corral stop` or the interface stop it
     println!(
@@ -378,15 +393,30 @@ fn wait_ready(s: &mut Server) -> ExitCode {
 }
 
 /// Stay with the server until it ends, for a service manager watching this process: the
-/// server's exit code becomes ours, so a crash is a failure that gets restarted. SIGTERM (the
-/// service stopping) stops the server the graceful way first: the quit guard of `Server`.
-fn foreground(mut s: Server) -> ExitCode {
+/// server's exit code becomes ours, so a crash is a failure that gets restarted; a stop someone
+/// asked for (`corral stop`, the interface: the stop marker, see `server::stop_pid_checked`) is
+/// a success, which no service manager restarts. SIGTERM (the service stopping) stops the server
+/// the graceful way first: the quit guard of `Server`. A router's rules (pin, ttl) are applied
+/// here, the profile's as saved now and again whenever state.json changes.
+fn foreground(mut s: Server, state: State) -> ExitCode {
+    let state_file = BASE.join("state.json");
+    let modified = || fs::metadata(&state_file).and_then(|m| m.modified()).ok();
+    fleet::apply_rules(std::slice::from_mut(&mut s), &state);
+    let (mut seen, mut checked) = (modified(), Instant::now());
     let mut ready = false;
     while s.running() {
         s.pump();
         if !ready && s.dash.m.health == "ok" {
             println!("{} {}/v1", tr!("ready:", "pronto:"), s.base);
             ready = true;
+        }
+        if s.dash.info.router && checked.elapsed() >= RULES_EVERY {
+            checked = Instant::now();
+            let now = modified();
+            if now != seen {
+                seen = now;
+                fleet::apply_rules(std::slice::from_mut(&mut s), &load_state().0);
+            }
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -400,8 +430,16 @@ fn foreground(mut s: Server) -> ExitCode {
             thread::park();
         }
     }
+    if s.stop_was_asked() {
+        // Windows' stop is a kill (code 1): not a crash for the service to restart
+        eprintln!("{}", tr!("stopped on request: not restarted", "fermato su richiesta: non lo riavvio"));
+        return ExitCode::SUCCESS;
+    }
     if code == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
+
+/// How often `foreground` looks whether the rules changed in state.json.
+const RULES_EVERY: Duration = Duration::from_secs(5);
 
 /// The last `n` lines of a log file.
 fn last_lines(path: &Path, n: usize) -> Vec<String> {
@@ -413,12 +451,7 @@ fn last_lines(path: &Path, n: usize) -> Vec<String> {
 
 /// "40s", "7m", "2h05" since the unix time `t`.
 fn since(t: u64) -> String {
-    let s = unix_now().saturating_sub(t);
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        _ => format!("{}h{:02}", s / 3600, s % 3600 / 60),
-    }
+    ago(unix_now().saturating_sub(t))
 }
 
 fn status(rest: &[String]) -> Result<ExitCode, Fail> {
@@ -437,14 +470,14 @@ fn status(rest: &[String]) -> Result<ExitCode, Fail> {
         return Ok(ExitCode::SUCCESS);
     }
     if prom {
-        print!("{}", prom_text(&sample(&servers, false, true)));
+        print!("{}", prom_text(&fleet_now(), &this_host()));
         return Ok(ExitCode::SUCCESS);
     }
     if servers.is_empty() {
         println!("{}", tr!("no servers running", "nessun server attivo"));
         return Ok(ExitCode::SUCCESS);
     }
-    print!("{}", status_table(&servers, &sample(&servers, false, false)));
+    print!("{}", status_table(&servers, &sample(&servers)));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -477,7 +510,7 @@ pub(crate) fn status_table(servers: &[RunFile], live: &[Live]) -> String {
 pub fn status_json(servers: &[RunFile], state: &State) -> Value {
     let (gpus, _) = gpu::gpus(0);
     let mut rows = vec![];
-    for (r, live) in servers.iter().zip(sample(servers, false, false)) {
+    for (r, live) in servers.iter().zip(sample(servers)) {
         let health = live.health;
         // a router's models as clients see them: the other computer makes their configs
         let profile = state.routers.get(&r.info.alias).filter(|_| r.info.router);
@@ -870,24 +903,12 @@ fn stop_one(r: &RunFile) -> bool {
 
 // -- several models: ps, top, load, unload, restart, the Prometheus text -------------------------
 
-/// A running server as `ps`, `top`, `status` and `--prom` show it: what its run file says and
-/// what it answered.
+/// A running server as `status` shows it: what it answered.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Live {
-    pub pid: u32,
-    pub name: String,
-    pub url: String,
-    pub router: bool,
-    /// the model's path; a router's "3 models"
-    pub model: String,
-    pub started: u64,
     /// ok, loading, error, no-answer (as `status --json` says it)
     pub health: &'static str,
-    /// MiB its process holds on the GPUs (None = not known: no NVIDIA, or not asked)
-    pub vram: Option<u64>,
-    /// its /metrics (a single server; empty = not enabled or not asked)
-    pub prom: BTreeMap<String, f64>,
-    /// a router's models (GET /models), with the /metrics of the loaded ones when asked
+    /// a router's models (GET /models)
     pub models: Vec<router::Status>,
 }
 
@@ -896,10 +917,6 @@ fn api_get(base: &str, key: &str, path: &str) -> Option<ureq::Response> {
     let r = HTTP.get(&format!("{base}{path}")).timeout(Duration::from_secs(2));
     let r = if key.is_empty() { r } else { r.set("Authorization", &format!("Bearer {key}")) };
     r.call().ok()
-}
-
-fn api_prom(base: &str, key: &str, path: &str) -> BTreeMap<String, f64> {
-    api_get(base, key, path).and_then(|r| r.into_string().ok()).map(|t| server::parse_prom(&t)).unwrap_or_default()
 }
 
 /// The health word of `status --json` for what `server::health_of` says.
@@ -912,35 +929,15 @@ fn health_word(h: &str) -> &'static str {
     }
 }
 
-/// Ask every server in `servers`: health, a router's models; `vram`: the MiB each process holds
-/// with the processes under it; `metrics`: /metrics, a router's per loaded model.
-fn sample(servers: &[RunFile], vram: bool, metrics: bool) -> Vec<Live> {
+/// Ask every server in `servers` its health and, a router, its models.
+fn sample(servers: &[RunFile]) -> Vec<Live> {
     let mut out = vec![];
-    let mut gpus = None; // one look at the GPUs for all of them
     for r in servers {
         let health = health_word(server::health_of(&r.base, &r.api_key));
-        let mut live = Live {
-            pid: r.pid,
-            name: r.info.alias.clone(),
-            url: r.base.clone(),
-            router: r.info.router,
-            model: r.info.model.clone(),
-            started: r.started,
-            health,
-            ..Live::default()
-        };
+        let mut live = Live { health, ..Live::default() };
         if health == "ok" && r.info.router {
             let models = api_get(&r.base, &r.api_key, "/models").and_then(|resp| resp.into_json::<Value>().ok());
             live.models = models.map(|v| router::parse_models(&v)).unwrap_or_default();
-            // autoload=false: asking an unloaded model's metrics would load it
-            for m in live.models.iter_mut().filter(|m| metrics && m.state == "loaded") {
-                m.prom = api_prom(&r.base, &r.api_key, &format!("/metrics?model={}&autoload=false", m.id));
-            }
-        } else if health == "ok" && metrics {
-            live.prom = api_prom(&r.base, &r.api_key, "/metrics");
-        }
-        if vram {
-            live.vram = gpus.get_or_insert_with(gpu::sample).held(r.pid).0; // a router's models too
         }
         out.push(live);
     }
@@ -973,78 +970,6 @@ fn health_text(h: &str) -> &'static str {
     }
 }
 
-/// "5.1 GiB", "800 MiB", "n/a".
-fn vram_text(mib: Option<u64>) -> String {
-    match mib {
-        Some(m) if m >= 1024 => format!("{:.1} GiB", m as f64 / 1024.0),
-        Some(m) => format!("{m} MiB"),
-        None => tr!("n/a", "n/d").into(),
-    }
-}
-
-/// `corral ps`: one line per server, and under each router one per model it reports.
-pub(crate) fn ps_table(rows: &[Live]) -> String {
-    let head = if crate::lang::italian() {
-        ["PID", "NOME", "STATO", "INDIRIZZO", "DA", "VRAM"]
-    } else {
-        ["PID", "NAME", "STATE", "ADDRESS", "UP", "VRAM"]
-    };
-    let [pid, name, state, address, up, vram] = head;
-    let mut out = format!("{pid:<8} {name:<28} {state:<16} {address:<26} {up:<6} {vram}\n");
-    for r in rows {
-        let name = if r.router { format!("{} (router)", r.name) } else { r.name.clone() };
-        out += &format!(
-            "{:<8} {:<28} {:<16} {:<26} {:<6} {}\n",
-            r.pid,
-            clip(&name, 28),
-            health_text(r.health),
-            r.url,
-            since(r.started),
-            vram_text(r.vram)
-        );
-        for m in &r.models {
-            let name = clip(&format!("  · {}", m.id), 28);
-            match model_memory(m) {
-                // what the router measured it takes, under VRAM (GPUs and RAM together)
-                Some(mib) => {
-                    out += &format!(
-                        "{:<8} {name:<28} {:<16} {:<26} {:<6} {}\n",
-                        "",
-                        model_state(m),
-                        "",
-                        "",
-                        vram_text(Some(mib))
-                    )
-                }
-                None => out += &format!("{:<8} {name:<28} {}\n", "", model_state(m)),
-            }
-        }
-    }
-    out
-}
-
-/// `corral ps --json`.
-pub(crate) fn ps_json(rows: &[Live]) -> Value {
-    let servers: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            json!({
-                "pid": r.pid,
-                "name": r.name,
-                "url": r.url,
-                "router": r.router,
-                "model": r.model,
-                "health": r.health,
-                "started": r.started,
-                "uptime": unix_now().saturating_sub(r.started),
-                "vram_mib": r.vram,
-                "models": models_json_of(&r.models),
-            })
-        })
-        .collect();
-    json!({ "servers": servers })
-}
-
 fn models_json_of(models: &[router::Status]) -> Vec<Value> {
     let bytes = |m: &router::Status| m.memory.as_ref().and_then(|x| x.effective.as_ref()).map(|u| u.bytes());
     models
@@ -1053,10 +978,122 @@ fn models_json_of(models: &[router::Status]) -> Vec<Value> {
         .collect()
 }
 
-/// MiB a loaded router model takes, as the router measured it (only with --models-memory-margin).
-fn model_memory(m: &router::Status) -> Option<u64> {
-    let used = m.memory.as_ref()?.effective.as_ref()?.bytes();
-    (used > 0).then_some(used >> 20)
+/// The fleet of the servers running here, asked once each (`ps`, `top`, `status --prom`): the
+/// items keyed by pid, so two probes match.
+fn fleet_now() -> Fleet {
+    let (state, _) = load_state();
+    fleet::probe(&server::running_now(), &state)
+}
+
+/// What isn't known: never shown as 0.
+fn na() -> String {
+    tr!("n/a", "n/d").into()
+}
+
+/// "40s", "7m", "2h05" for a number of seconds.
+fn ago(s: u64) -> String {
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h{:02}", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// A row's name: a router's model under its router.
+fn item_name(i: &Item) -> String {
+    match i.kind {
+        Kind::Model => format!("  · {}", i.name),
+        Kind::Router => format!("{} (router)", i.name),
+        Kind::Server => i.name.clone(),
+    }
+}
+
+/// The bytes an item holds on the GPUs (`gpu`) or in RAM: "—" none there, n/a not known.
+fn mem_text(i: &Item, gpu: bool) -> String {
+    let there: Vec<&fleet::Mem> = i.memory.iter().filter(|m| (m.dev != Dev::Ram) == gpu).collect();
+    if there.is_empty() {
+        return "—".into();
+    }
+    there.iter().filter_map(|m| m.bytes).reduce(|a, b| a + b).map_or_else(na, size)
+}
+
+/// Where an item's memory figures come from, in a word.
+fn source_text(i: &Item) -> String {
+    let known = i.memory.iter().find(|m| m.bytes.is_some()).or(i.memory.first());
+    match known.map(|m| m.source) {
+        None => String::new(),
+        Some(MemSource::Measured) => "llama.cpp".into(),
+        Some(MemSource::Process) => tr!("process", "processo").into(),
+        Some(MemSource::Estimated) => tr!("estimated", "stimata").into(),
+        Some(MemSource::Unknown) => na(),
+    }
+}
+
+/// Generation tokens/s: now, else the last minutes' average, else llama-server's own average.
+fn gen_rate(i: &Item) -> Option<f64> {
+    let own = match (i.tokens_out, i.gen_secs) {
+        (Some(n), Some(s)) if s > 0.0 => Some(n as f64 / s),
+        _ => None,
+    };
+    i.gen_tps.now.or(i.gen_tps.avg).or(own)
+}
+
+/// `corral ps`: the fleet's tree (each router with its models under it), what each holds and
+/// where the figure comes from, then this computer's GPUs and RAM.
+pub(crate) fn ps_table(f: &Fleet) -> String {
+    let head = if crate::lang::italian() {
+        ["PID", "NOME", "STATO", "VRAM", "RAM", "MEMORIA DA", "CONTESTO", "SLOT", "CODA", "TOK/S", "DA"]
+    } else {
+        ["PID", "NAME", "STATE", "VRAM", "RAM", "MEMORY FROM", "CONTEXT", "SLOTS", "QUEUE", "TOK/S", "UP"]
+    };
+    let [pid, name, state, vram, ram, from, ctx, slots, queue, tps, up] = head;
+    let mut out = format!(
+        "{pid:<8} {name:<28} {state:<18} {vram:>9} {ram:>9} {from:<11} {ctx:>13} {slots:>5} {queue:>5} {tps:>6} {up}\n"
+    );
+    for i in &f.items {
+        let pid =
+            if i.kind == Kind::Model { String::new() } else { i.pids.first().map(u32::to_string).unwrap_or_default() };
+        // what only a model that holds memory has: blank for one that isn't loaded
+        let holds = i.state.holds_memory();
+        let when = |s: String| if holds { s } else { String::new() };
+        let (vram, ram) = (when(mem_text(i, true)), when(mem_text(i, false)));
+        let source = when(source_text(i));
+        let own = i.kind != Kind::Router; // a router's own process has no slots of its own
+        let ctx = match (&i.ctx[..], own) {
+            (_, false) => String::new(),
+            ([], _) => when(na()),
+            (c, _) => format!("{}/{}", c.iter().map(|c| c.used).sum::<u64>(), c.iter().map(|c| c.total).sum::<u64>()),
+        };
+        let slots = if own { when(i.slots.map_or_else(na, |(b, t)| format!("{b}/{t}"))) } else { String::new() };
+        let queue = when(i.queue.map_or_else(na, |q| q.to_string()));
+        let tps = when(gen_rate(i).map_or_else(na, |t| format!("{t:.1}")));
+        let up = i.uptime_s.map(ago).unwrap_or_default();
+        out += &format!(
+            "{pid:<8} {:<28} {:<18} {vram:>9} {ram:>9} {source:<11} {ctx:>13} {slots:>5} {queue:>5} {tps:>6} {up}\n",
+            clip(&item_name(i), 28),
+            clip(&i.state.label(), 18),
+        );
+    }
+    let gib = |mib: Option<u64>| mib.map_or_else(na, |m| size(m << 20));
+    for d in &f.devices {
+        match d.dev {
+            Some(Dev::Gpu(n)) => {
+                out += &trf!(
+                    "GPU {n} {}: {} used of {} · {} free\n",
+                    "GPU {n} {}: {} in uso su {} · {} libera\n",
+                    d.name,
+                    gib(d.used_mib),
+                    gib(d.total_mib),
+                    gib(d.free_mib)
+                )
+            }
+            Some(Dev::Ram) if d.free_mib.is_some() => {
+                out += &trf!("RAM: {} available\n", "RAM: {} disponibile\n", gib(d.free_mib))
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn list_running(rest: &[String]) -> Result<ExitCode, Fail> {
@@ -1064,50 +1101,48 @@ fn list_running(rest: &[String]) -> Result<ExitCode, Fail> {
     if let Some(extra) = words.plain.first() {
         return Err(Fail::Usage(trf!("one word too many: {extra}", "parola in più: {extra}")));
     }
-    let rows = sample(&server::running_now(), true, false);
+    let f = fleet_now();
     if words.flags.contains("--json") {
-        println!("{}", serde_json::to_string_pretty(&ps_json(&rows)).unwrap_or_default());
-    } else if rows.is_empty() {
+        println!("{}", serde_json::to_string_pretty(&f.json()).unwrap_or_default());
+    } else if f.items.is_empty() {
         println!("{}", tr!("no servers running", "nessun server attivo"));
     } else {
-        print!("{}", ps_table(&rows));
+        print!("{}", ps_table(&f));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// One line of `top`: a server, or a model of a router (`id`).
+/// One line of `top`: an item of the fleet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TopLine {
-    pub key: (u32, String),
+    /// the item's key: the same in the next probe
+    pub key: String,
     pub name: String,
     pub state: String,
     /// requests running, waiting
-    pub requests: Option<(f64, f64)>,
-    /// tokens generated so far, and the seconds spent generating them
-    pub generated: Option<(f64, f64)>,
+    pub requests: Option<(u64, u64)>,
+    /// tokens generated so far, and the seconds spent generating them (None: not known)
+    pub generated: Option<(u64, Option<f64>)>,
 }
 
-fn top_line(pid: u32, id: &str, name: String, state: String, prom: &BTreeMap<String, f64>) -> TopLine {
-    let p = |k: &str| prom.get(k).copied();
-    let requests = p("requests_processing").map(|run| (run, p("requests_deferred").unwrap_or(0.0)));
-    let generated = p("tokens_predicted_total").map(|n| (n, p("tokens_predicted_seconds_total").unwrap_or(0.0)));
-    TopLine { key: (pid, id.to_string()), name, state, requests, generated }
-}
-
-pub(crate) fn top_lines(rows: &[Live]) -> Vec<TopLine> {
-    let mut out = vec![];
-    for r in rows {
-        let name = if r.router { format!("{} (router)", r.name) } else { r.name.clone() };
-        out.push(top_line(r.pid, "", name, health_text(r.health).into(), &r.prom));
-        for m in &r.models {
-            out.push(top_line(r.pid, &m.id, format!("  · {}", m.id), model_state(m), &m.prom));
-        }
-    }
-    out
+pub(crate) fn top_lines(f: &Fleet) -> Vec<TopLine> {
+    f.items
+        .iter()
+        .map(|i| TopLine {
+            key: i.key.clone(),
+            name: item_name(i),
+            state: i.state.label(),
+            requests: match (i.processing, i.queue) {
+                (None, None) => None,
+                (run, wait) => Some((run.unwrap_or(0), wait.unwrap_or(0))),
+            },
+            generated: i.tokens_out.map(|n| (n, i.gen_secs)),
+        })
+        .collect()
 }
 
 /// `corral top`'s table: tok/s now from the tokens generated since `before` (`secs` earlier),
-/// the average from llama-server's own count. "—" where the server has no /metrics (--metrics).
+/// the average from llama-server's own count. n/a where the server doesn't say (no --metrics).
 pub(crate) fn top_table(lines: &[TopLine], before: &[TopLine], secs: f64) -> String {
     let head = if crate::lang::italian() {
         ["NOME", "STATO", "RICHIESTE", "T/S ORA", "T/S MEDIA", "GENERATI"]
@@ -1115,30 +1150,24 @@ pub(crate) fn top_table(lines: &[TopLine], before: &[TopLine], secs: f64) -> Str
         ["NAME", "STATE", "REQUESTS", "T/S NOW", "T/S AVG", "GENERATED"]
     };
     let [name, state, requests, now, avg, generated] = head;
-    let mut out = format!("{name:<30} {state:<16} {requests:>10} {now:>9} {avg:>9} {generated:>10}\n");
-    let dash = || "—".to_string();
+    let mut out = format!("{name:<30} {state:<18} {requests:>10} {now:>9} {avg:>9} {generated:>10}\n");
     for l in lines {
         let req =
-            l.requests.map_or_else(
-                dash,
-                |(run, wait)| {
-                    if wait > 0.0 { format!("{run:.0}+{wait:.0}") } else { format!("{run:.0}") }
-                },
-            );
+            l.requests.map_or_else(na, |(run, wait)| if wait > 0 { format!("{run}+{wait}") } else { run.to_string() });
         let previous = before.iter().find(|b| b.key == l.key).and_then(|b| b.generated);
         let rate = match (l.generated, previous) {
-            (Some((n, _)), Some((m, _))) if secs > 0.0 => format!("{:.1}", (n - m).max(0.0) / secs),
-            _ => dash(),
+            (Some((n, _)), Some((m, _))) if secs > 0.0 => format!("{:.1}", n.saturating_sub(m) as f64 / secs),
+            _ => na(),
         };
         let average = match l.generated {
-            Some((n, s)) if s > 0.0 => format!("{:.1}", n / s),
-            _ => dash(),
+            Some((n, Some(s))) if s > 0.0 => format!("{:.1}", n as f64 / s),
+            _ => na(),
         };
-        let total = l.generated.map_or_else(dash, |(n, _)| format!("{n:.0}"));
+        let total = l.generated.map_or_else(na, |(n, _)| n.to_string());
         out += &format!(
-            "{:<30} {:<16} {req:>10} {rate:>9} {average:>9} {total:>10}\n",
+            "{:<30} {:<18} {req:>10} {rate:>9} {average:>9} {total:>10}\n",
             clip(&l.name, 30),
-            clip(&l.state, 16)
+            clip(&l.state, 18)
         );
     }
     out
@@ -1160,7 +1189,7 @@ fn top(rest: &[String]) -> Result<ExitCode, Fail> {
     // --once: two looks a second apart, so tok/s "now" means something
     let mut looks = 0;
     loop {
-        let lines = top_lines(&sample(&server::running_now(), false, true));
+        let lines = top_lines(&fleet_now());
         let secs = then.elapsed().as_secs_f64();
         then = Instant::now();
         looks += 1;
@@ -1252,8 +1281,8 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
 }
 
 /// How a running server was started, to start it again: its profile (a router), or its model
-/// with the preset whose alias it has (the run file doesn't name the preset: the one in use
-/// wins among those with that alias).
+/// with the preset its run file names (`server::name_preset`); a run file that names none (an
+/// older Corral's, a draft never saved) the preset whose alias it has, the one in use first.
 fn restart_target(state: &State, r: &RunFile) -> Result<Target, String> {
     if r.info.router {
         if state.routers.contains_key(&r.info.alias) {
@@ -1269,9 +1298,13 @@ fn restart_target(state: &State, r: &RunFile) -> Result<Target, String> {
     if !path.is_file() {
         return Err(trf!("{}: the model is gone", "{}: il modello non c'è più", r.info.model));
     }
+    let names = preset::preset_names(state, &path);
+    let recorded = r.info.preset();
+    if names.iter().any(|n| n == recorded) {
+        return Ok(Target::Model { path, preset: Some(recorded.to_string()) });
+    }
     let current = preset::preset_name(state, &path);
     let same_alias = |name: &String| preset::get_named(state, &path, name).get("alias") == Some(&r.info.alias);
-    let names = preset::preset_names(state, &path);
     let name = if same_alias(&current) { Some(current) } else { names.into_iter().find(same_alias) };
     Ok(Target::Model { path, preset: name })
 }
@@ -1304,70 +1337,163 @@ fn label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-/// `corral status --prom`: every local server in the Prometheus text format, for a scraper
-/// (node_exporter's textfile collector, or a script behind a web server).
-pub(crate) fn prom_text(rows: &[Live]) -> String {
+/// This computer's name, for the `host` label (`localhost` when it can't be read).
+fn this_host() -> String {
+    let from_env = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|k| env::var(k).ok());
+    let from_file = || ["/proc/sys/kernel/hostname", "/etc/hostname"].iter().find_map(|p| fs::read_to_string(p).ok());
+    let from_cmd = || capture(&mut Command::new("hostname"), Duration::from_secs(2)).ok().map(|o| o.stdout);
+    let name = from_env.or_else(from_file).or_else(from_cmd).unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() { "localhost".into() } else { name.to_string() }
+}
+
+/// The word serde gives a value (a `State`'s tag, a `MemSource`, a `Dev`).
+fn word_of(v: Value) -> String {
+    match v {
+        Value::String(s) => s,
+        Value::Object(o) => match o.get("state") {
+            Some(Value::String(s)) => s.clone(),
+            _ => o.keys().next().cloned().unwrap_or_default(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// `corral status --prom`: the fleet here in the Prometheus text format, for a scraper
+/// (node_exporter's textfile collector, or a script behind a web server). Per model the labels
+/// server (the server or router), model, host (`here` for this computer); only what is known.
+pub(crate) fn prom_text(f: &Fleet, here: &str) -> String {
     let mut out = String::new();
     let mut family = |name: &str, kind: &str, help: &str, samples: Vec<(String, f64)>| {
+        // the servers' family says what it is even with nothing in it
+        if samples.is_empty() && name != "corral_server_up" {
+            return;
+        }
         out += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n");
         for (labels, v) in samples {
             out += &format!("{name}{{{labels}}} {v}\n");
         }
     };
-    let server = |r: &Live| format!("alias=\"{}\",url=\"{}\"", label(&r.name), label(&r.url));
-    let model = |r: &Live, m: &router::Status| format!("{},model=\"{}\"", server(r), label(&m.id));
+    let host = |i: &Item| label(if i.host.is_empty() { here } else { &i.host });
+    let server_name = |i: &Item| match &i.parent {
+        Some(p) => f.get(p).map_or_else(String::new, |r| r.name.clone()),
+        None => i.name.clone(),
+    };
+    let model_of = |i: &Item| if i.kind == Kind::Router { String::new() } else { i.model_id.clone() };
+    let labels = |i: &Item| {
+        format!("server=\"{}\",model=\"{}\",host=\"{}\"", label(&server_name(i)), label(&model_of(i)), host(i))
+    };
+    let servers: Vec<&Item> = f.items.iter().filter(|i| i.kind != Kind::Model).collect();
+    // a router's own row sums its models up: the models' figures alone, not counted twice
+    let models: Vec<&Item> = f.items.iter().filter(|i| i.kind != Kind::Router).collect();
     family(
         "corral_server_up",
         "gauge",
-        "1 when the server answers its health check as ready.",
-        rows.iter().map(|r| (format!("{},router=\"{}\"", server(r), r.router), f64::from(r.health == "ok"))).collect(),
+        "1 when the server (or router) answers its health check as ready.",
+        servers
+            .iter()
+            .map(|i| {
+                let l =
+                    format!("server=\"{}\",host=\"{}\",router=\"{}\"", label(&i.name), host(i), i.kind == Kind::Router);
+                (l, f64::from(i.state == fleet::State::Ready))
+            })
+            .collect(),
     );
     family(
         "corral_server_start_time_seconds",
         "gauge",
         "When the server started (unix time).",
-        rows.iter().map(|r| (server(r), r.started as f64)).collect(),
+        servers
+            .iter()
+            .filter_map(|i| {
+                let l = format!("server=\"{}\",host=\"{}\"", label(&i.name), host(i));
+                Some((l, f.at.saturating_sub(i.uptime_s?) as f64))
+            })
+            .collect(),
     );
-    // llama-server's own counters: a single server's, and each loaded model's of a router
-    let mut from_prom: Vec<(String, &BTreeMap<String, f64>)> = vec![];
-    for r in rows {
-        if !r.prom.is_empty() {
-            from_prom.push((server(r), &r.prom));
-        }
-        for m in r.models.iter().filter(|m| !m.prom.is_empty()) {
-            from_prom.push((model(r, m), &m.prom));
-        }
-    }
-    let metrics = [
-        ("requests_processing", "corral_requests_processing", "gauge", "Requests being processed."),
-        ("requests_deferred", "corral_requests_deferred", "gauge", "Requests waiting for a free slot."),
-        ("prompt_tokens_total", "corral_prompt_tokens_total", "counter", "Prompt tokens processed."),
-        ("tokens_predicted_total", "corral_tokens_predicted_total", "counter", "Tokens generated."),
-        (
-            "tokens_predicted_seconds_total",
-            "corral_tokens_predicted_seconds_total",
-            "counter",
-            "Seconds spent generating tokens.",
-        ),
+    family(
+        "corral_model_state",
+        "gauge",
+        "A model's state (the label: ready, loading, sleeping, unloaded, failed…), always 1.",
+        models.iter().map(|i| (format!("{},state=\"{}\"", labels(i), label(&word_of(json!(i.state)))), 1.0)).collect(),
+    );
+    let ctx_sum = |i: &Item, used: bool| {
+        (!i.ctx.is_empty()).then(|| i.ctx.iter().map(|c| if used { c.used } else { c.total }).sum::<u64>() as f64)
+    };
+    type Figure = fn(&Item) -> Option<f64>;
+    let figures: [(&str, &str, &str, Figure); 10] = [
+        ("corral_requests_processing", "gauge", "Requests being processed.", |i| i.processing.map(|v| v as f64)),
+        ("corral_requests_deferred", "gauge", "Requests waiting for a free slot.", |i| i.queue.map(|v| v as f64)),
+        ("corral_requests_total", "counter", "Requests answered (from the log).", |i| i.requests.map(|v| v as f64)),
+        ("corral_prompt_tokens_total", "counter", "Prompt tokens processed.", |i| i.tokens_in.map(|v| v as f64)),
+        ("corral_tokens_predicted_total", "counter", "Tokens generated.", |i| i.tokens_out.map(|v| v as f64)),
+        ("corral_tokens_predicted_seconds_total", "counter", "Seconds spent generating tokens.", |i| i.gen_secs),
+        ("corral_slots_busy", "gauge", "Slots processing a request.", |i| i.slots.map(|(b, _)| b as f64)),
+        ("corral_slots", "gauge", "Slots (parallel requests).", |i| i.slots.map(|(_, t)| t as f64)),
+        ("corral_generation_tokens_per_second", "gauge", "Generation speed now, tokens/s.", |i| i.gen_tps.now),
+        ("corral_prompt_tokens_per_second", "gauge", "Prompt processing speed of the last request, tokens/s.", |i| {
+            i.prompt_tps.now
+        }),
     ];
-    for (key, name, kind, help) in metrics {
-        let samples: Vec<(String, f64)> =
-            from_prom.iter().filter_map(|(l, p)| p.get(key).map(|v| (l.clone(), *v))).collect();
-        if !samples.is_empty() {
-            family(name, kind, help, samples);
+    for (name, kind, help, figure) in figures {
+        family(name, kind, help, models.iter().filter_map(|i| Some((labels(i), figure(i)?))).collect());
+    }
+    for (name, help, used) in [
+        ("corral_context_used_tokens", "Tokens in the slots' context, all slots together.", true),
+        ("corral_context_size_tokens", "The slots' context size, all slots together.", false),
+    ] {
+        family(name, "gauge", help, models.iter().filter_map(|i| Some((labels(i), ctx_sum(i, used)?))).collect());
+    }
+    let mut memory = vec![];
+    for i in &f.items {
+        for m in &i.memory {
+            let Some(bytes) = m.bytes else { continue };
+            let dev = match m.dev {
+                Dev::Gpu(n) => format!("gpu{n}"),
+                Dev::Gpus => "gpus".into(),
+                Dev::Ram => "ram".into(),
+            };
+            let source = word_of(json!(m.source));
+            memory.push((format!("{},device=\"{dev}\",source=\"{source}\"", labels(i)), bytes as f64));
         }
     }
-    let states: Vec<(String, f64)> = rows
-        .iter()
-        .flat_map(|r| r.models.iter().map(move |m| (r, m)))
-        .map(|(r, m)| {
-            let state = if m.failed { "failed" } else { m.state.as_str() };
-            (format!("{},state=\"{}\"", model(r, m), label(state)), 1.0)
-        })
-        .collect();
-    if !states.is_empty() {
-        family("corral_router_model_state", "gauge", "A router model's state (the label), always 1.", states);
+    family(
+        "corral_memory_bytes",
+        "gauge",
+        "Memory held, per device (gpuN, gpus, ram) and where the figure comes from (measured by llama.cpp, \
+         process from the driver/OS, estimated). A router's own process has model=\"\".",
+        memory,
+    );
+    let gpus: Vec<&fleet::Device> = f.devices.iter().filter(|d| matches!(d.dev, Some(Dev::Gpu(_)))).collect();
+    let gpu_labels = |d: &fleet::Device| {
+        let n = match d.dev {
+            Some(Dev::Gpu(n)) => n,
+            _ => 0,
+        };
+        format!("host=\"{}\",gpu=\"{n}\",name=\"{}\"", label(here), label(&d.name))
+    };
+    for (name, help, mib) in [
+        (
+            "corral_gpu_memory_used_bytes",
+            "A GPU's memory in use (all programs).",
+            (|d| d.used_mib) as fn(&fleet::Device) -> Option<u64>,
+        ),
+        ("corral_gpu_memory_total_bytes", "A GPU's memory.", |d| d.total_mib),
+    ] {
+        family(
+            name,
+            "gauge",
+            help,
+            gpus.iter().filter_map(|d| Some((gpu_labels(d), (mib(d)? << 20) as f64))).collect(),
+        );
     }
+    let ram = f.devices.iter().filter(|d| d.dev == Some(Dev::Ram)).filter_map(|d| d.free_mib);
+    family(
+        "corral_ram_available_bytes",
+        "gauge",
+        "RAM available on this computer.",
+        ram.map(|mib| (format!("host=\"{}\"", label(here)), (mib << 20) as f64)).collect(),
+    );
     out
 }
 
@@ -2003,7 +2129,7 @@ fn remove_service(_name: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn words(s: &str) -> Vec<String> {
@@ -2235,85 +2361,142 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn status(id: &str, state: &str, prom: &[(&str, f64)]) -> router::Status {
-        router::Status {
-            id: id.into(),
-            state: state.into(),
-            prom: prom.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-            ..Default::default()
+    fn status(id: &str, state: &str) -> router::Status {
+        router::Status { id: id.into(), state: state.into(), ..Default::default() }
+    }
+
+    /// What `status` asked a single server and a router with two models.
+    fn lives() -> Vec<Live> {
+        let mut failed = status("emb", "unloaded");
+        (failed.failed, failed.exit) = (true, Some(1));
+        vec![
+            Live { health: "ok", models: vec![] },
+            Live { health: "ok", models: vec![status("coder", "loaded"), failed] },
+        ]
+    }
+
+    /// A single server and a router with two models, as `fleet::probe` sees them.
+    fn fleet_of_two() -> Fleet {
+        use fleet::{Device, Mem, SlotCtx, State as S};
+        let single = Item {
+            key: "101".into(),
+            name: "qwen3-8b".into(),
+            model_id: "qwen3-8b".into(),
+            pids: vec![101],
+            uptime_s: Some(125),
+            slots: Some((1, 2)),
+            ctx: vec![SlotCtx { used: 300, total: 4096, busy: true }, SlotCtx { used: 0, total: 4096, busy: false }],
+            queue: Some(0),
+            processing: Some(1),
+            tokens_in: Some(1200),
+            tokens_out: Some(400),
+            gen_secs: Some(10.0),
+            memory: vec![
+                Mem { dev: Dev::Gpu(0), bytes: Some(5222 << 20), source: MemSource::Process },
+                Mem { dev: Dev::Ram, bytes: Some(512 << 20), source: MemSource::Process },
+            ],
+            ..Item::default()
+        };
+        let router = Item {
+            key: "202".into(),
+            kind: Kind::Router,
+            name: "lavoro \"A\"".into(),
+            pids: vec![202, 303],
+            uptime_s: Some(7_500),
+            queue: Some(1),
+            processing: Some(2),
+            tokens_out: Some(50),
+            // Windows: the driver doesn't say a process's VRAM
+            memory: vec![
+                Mem { dev: Dev::Gpus, bytes: None, source: MemSource::Process },
+                Mem { dev: Dev::Ram, bytes: Some(50 << 20), source: MemSource::Process },
+            ],
+            ..Item::default()
+        };
+        let coder = Item {
+            key: "202/coder".into(),
+            kind: Kind::Model,
+            parent: Some("202".into()),
+            name: "coder".into(),
+            model_id: "coder".into(),
+            pids: vec![303],
+            uptime_s: Some(90),
+            queue: Some(1),
+            processing: Some(2),
+            tokens_out: Some(50),
+            memory: vec![Mem { dev: Dev::Gpu(0), bytes: Some(4 << 30), source: MemSource::Measured }],
+            ..Item::default()
+        };
+        let emb = Item {
+            key: "202/emb".into(),
+            kind: Kind::Model,
+            parent: Some("202".into()),
+            name: "emb".into(),
+            model_id: "emb".into(),
+            state: S::Failed { code: Some(1) },
+            ..Item::default()
+        };
+        let gpu = Device {
+            dev: Some(Dev::Gpu(0)),
+            name: "RTX".into(),
+            total_mib: Some(12288),
+            used_mib: Some(9216),
+            free_mib: Some(3072),
+            ..Device::default()
+        };
+        let ram = Device { dev: Some(Dev::Ram), name: "RAM".into(), free_mib: Some(8192), ..Device::default() };
+        Fleet {
+            at: 1_700_000_200,
+            items: vec![single, router, coder, emb],
+            devices: vec![gpu, ram],
+            servers: 2,
+            models_up: 2,
+            queued: 1,
         }
     }
 
-    /// A single server and a router with two models, as `sample` would see them.
-    fn rows() -> Vec<Live> {
-        let single = Live {
-            pid: 101,
-            name: "qwen3-8b".into(),
-            url: "http://127.0.0.1:8080".into(),
-            model: "/m/qwen3-8b.gguf".into(),
-            started: unix_now() - 125,
-            health: "ok",
-            vram: Some(5222),
-            prom: [
-                ("requests_processing", 1.0),
-                ("tokens_predicted_total", 400.0),
-                ("tokens_predicted_seconds_total", 10.0),
+    #[test]
+    fn ps_shows_the_tree_with_memory_and_its_source() {
+        let table = ps_table(&fleet_of_two());
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 7, "{table}");
+        let cols = |l: &str| l.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            cols(lines[0]),
+            ["PID", "NOME", "STATO", "VRAM", "RAM", "MEMORIA", "DA", "CONTESTO", "SLOT", "CODA", "TOK/S", "DA"]
+        );
+        assert_eq!(
+            cols(lines[1]),
+            [
+                "101", "qwen3-8b", "pronto", "5.1", "GiB", "512.0", "MiB", "processo", "300/8192", "1/2", "0", "40.0",
+                "2m"
             ]
-            .iter()
-            .map(|(k, v)| (k.to_string(), *v))
-            .collect(),
-            ..Live::default()
-        };
-        let mut coder = status("coder", "loaded", &[("requests_processing", 2.0), ("requests_deferred", 1.0)]);
-        // what the router measured: 3 GiB of weights on a GPU, 1 GiB of context
-        let device = router::DeviceUse { model: 3 << 30, context: 1 << 30, ..Default::default() };
-        let effective = router::MemoryUse { devices: vec![device], ..Default::default() };
-        coder.memory = Some(router::Memory { effective: Some(effective), ..Default::default() });
-        let mut failed = status("emb", "unloaded", &[]);
-        (failed.failed, failed.exit) = (true, Some(1));
-        let router = Live {
-            pid: 202,
-            name: "lavoro \"A\"".into(),
-            url: "http://127.0.0.1:8081".into(),
-            router: true,
-            model: "2 modelli".into(),
-            started: unix_now() - 7_500,
-            health: "ok",
-            models: vec![coder, failed],
-            ..Live::default()
-        };
-        vec![single, router]
+        );
+        // a router: its own process (VRAM not said: n/d, never 0), no slots of its own
+        assert!(lines[2].starts_with("202      lavoro \"A\" (router)"), "{table}");
+        assert_eq!(cols(lines[2])[5..], ["n/d", "50.0", "MiB", "processo", "1", "n/d", "2h05"]);
+        // its model: what llama.cpp measured; slots and context not read (n/d), no pid of its own
+        assert!(lines[3].starts_with("           · coder"), "{table}");
+        assert_eq!(cols(lines[3])[3..], ["4.0", "GiB", "—", "llama.cpp", "n/d", "n/d", "1", "n/d", "1m"]);
+        // a model that failed holds nothing: no figures at all
+        assert_eq!(cols(lines[4]), ["·", "emb", "fallito", "(codice", "1)"]);
+        assert_eq!(lines[5], "GPU 0 RTX: 9.0 GiB in uso su 12.0 GiB · 3.0 GiB libera");
+        assert_eq!(lines[6], "RAM: 8.0 GiB disponibile");
+        // --json: the fleet as it serializes
+        let v = fleet_of_two().json();
+        assert_eq!(v["items"][2]["parent"], "202");
+        assert_eq!(v["items"][2]["memory"][0]["source"], "measured");
+        assert_eq!(v["items"][1]["memory"][0]["bytes"], Value::Null);
     }
 
     #[test]
-    fn ps_and_top_tables() {
-        let table = ps_table(&rows());
-        let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines.len(), 5, "{table}");
-        assert!(lines[0].starts_with("PID      NOME") && lines[0].ends_with("VRAM"));
-        assert!(
-            lines[1].starts_with("101      qwen3-8b") && lines[1].contains("pronto") && lines[1].ends_with("5.1 GiB")
-        );
-        assert!(lines[1].contains(" 2m "));
-        assert!(lines[2].contains("lavoro \"A\" (router)") && lines[2].ends_with("n/d") && lines[2].contains("2h05"));
-        assert!(lines[3].trim().starts_with("· coder                    caricato") && lines[3].ends_with(" 4.0 GiB"));
-        assert!(lines[4].ends_with("· emb                      fallito (codice 1)"));
-
-        let v = ps_json(&rows());
-        assert_eq!(v["servers"][0]["vram_mib"], 5222);
-        assert_eq!(v["servers"][1]["models"][0]["memory_bytes"], 4u64 << 30);
-        assert_eq!(v["servers"][1]["vram_mib"], Value::Null);
-        assert_eq!(
-            v["servers"][1]["models"][1],
-            json!({"id": "emb", "state": "unloaded", "failed": true, "exit_code": 1, "memory_bytes": null})
-        );
-        assert!(v["servers"][0]["uptime"].as_u64().is_some_and(|u| u >= 125));
-
-        let now = top_lines(&rows());
+    fn top_matches_two_probes_by_key() {
+        let now = top_lines(&fleet_of_two());
         assert_eq!(now.len(), 4);
+        assert_eq!(now[2].key, "202/coder");
         // a second look 2 s later: 100 more tokens generated
         let mut later = now.clone();
-        later[0].generated = Some((600.0, 14.0));
+        later[0].generated = Some((600, Some(14.0)));
         let table = top_table(&later, &now, 2.0);
         let lines: Vec<&str> = table.lines().collect();
         assert!(lines[0].starts_with("NOME") && lines[0].ends_with("GENERATI"));
@@ -2321,59 +2504,196 @@ mod tests {
             l.split_whitespace().rev().take(4).collect()
         }
         assert_eq!(cols(lines[1]), ["600", "42.9", "100.0", "1"]); // generated, average, now, requests
-        assert_eq!(cols(lines[2]), ["—", "—", "—", "—"]); // a router has no /metrics of its own
-        assert_eq!(cols(lines[3]), ["—", "—", "—", "2+1"]); // running + waiting
+        assert_eq!(cols(lines[2]), ["50", "n/d", "0.0", "2+1"]); // a router: its models' sum, no own average
+        assert_eq!(cols(lines[3]), ["50", "n/d", "0.0", "2+1"]); // running + waiting
+        assert_eq!(cols(lines[4]), ["n/d", "n/d", "n/d", "n/d"]);
         assert!(lines[4].contains("· emb") && lines[4].contains("fallito"));
         // the first look: no "now" yet
-        assert_eq!(cols(top_table(&now, &[], 0.0).lines().nth(1).unwrap()), ["400", "40.0", "—", "1"]);
+        assert_eq!(cols(top_table(&now, &[], 0.0).lines().nth(1).unwrap()), ["400", "40.0", "n/d", "1"]);
+        // a server that came back under the same pid but counts from 0: no negative rate
+        let mut reset = now.clone();
+        reset[0].generated = Some((10, Some(1.0)));
+        assert_eq!(cols(top_table(&reset, &now, 2.0).lines().nth(1).unwrap())[2], "0.0");
     }
 
     #[test]
     fn status_lists_router_models() {
         let servers = [run_file(101, "qwen3-8b", 8080, false), run_file(202, "lavoro", 8081, true)];
-        let table = status_table(&servers, &rows());
+        let table = status_table(&servers, &lives());
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 5, "{table}");
         assert!(lines[1].starts_with("101      qwen3-8b") && lines[1].ends_with("qwen.gguf"));
         assert_eq!(lines[3].trim(), format!("· coder{}caricato", " ".repeat(43)), "{table}");
+        assert!(lines[4].ends_with("fallito (codice 1)"));
     }
 
     #[test]
     fn prometheus_text() {
-        let mut r = rows();
-        r[0].started = 1_700_000_000;
-        r[1].started = 1_700_000_100;
-        r[1].health = "loading";
-        let expected = [
-            "# HELP corral_server_up 1 when the server answers its health check as ready.",
-            "# TYPE corral_server_up gauge",
-            r#"corral_server_up{alias="qwen3-8b",url="http://127.0.0.1:8080",router="false"} 1"#,
-            r#"corral_server_up{alias="lavoro \"A\"",url="http://127.0.0.1:8081",router="true"} 0"#,
-            "# HELP corral_server_start_time_seconds When the server started (unix time).",
-            "# TYPE corral_server_start_time_seconds gauge",
-            r#"corral_server_start_time_seconds{alias="qwen3-8b",url="http://127.0.0.1:8080"} 1700000000"#,
-            r#"corral_server_start_time_seconds{alias="lavoro \"A\"",url="http://127.0.0.1:8081"} 1700000100"#,
-            "# HELP corral_requests_processing Requests being processed.",
-            "# TYPE corral_requests_processing gauge",
-            r#"corral_requests_processing{alias="qwen3-8b",url="http://127.0.0.1:8080"} 1"#,
-            r#"corral_requests_processing{alias="lavoro \"A\"",url="http://127.0.0.1:8081",model="coder"} 2"#,
-            "# HELP corral_requests_deferred Requests waiting for a free slot.",
-            "# TYPE corral_requests_deferred gauge",
-            r#"corral_requests_deferred{alias="lavoro \"A\"",url="http://127.0.0.1:8081",model="coder"} 1"#,
-            "# HELP corral_tokens_predicted_total Tokens generated.",
-            "# TYPE corral_tokens_predicted_total counter",
-            r#"corral_tokens_predicted_total{alias="qwen3-8b",url="http://127.0.0.1:8080"} 400"#,
-            "# HELP corral_tokens_predicted_seconds_total Seconds spent generating tokens.",
-            "# TYPE corral_tokens_predicted_seconds_total counter",
-            r#"corral_tokens_predicted_seconds_total{alias="qwen3-8b",url="http://127.0.0.1:8080"} 10"#,
-            "# HELP corral_router_model_state A router model's state (the label), always 1.",
-            "# TYPE corral_router_model_state gauge",
-            r#"corral_router_model_state{alias="lavoro \"A\"",url="http://127.0.0.1:8081",model="coder",state="loaded"} 1"#,
-            r#"corral_router_model_state{alias="lavoro \"A\"",url="http://127.0.0.1:8081",model="emb",state="failed"} 1"#,
-        ];
-        assert_eq!(prom_text(&r), expected.join("\n") + "\n");
+        let text = prom_text(&fleet_of_two(), "pc \"uno\"");
+        let lines: Vec<&str> = text.lines().collect();
+        let has = |l: &str| lines.contains(&l);
+        let samples = |name: &str| lines.iter().filter(|l| l.starts_with(&format!("{name}{{"))).count();
+        assert!(has("# TYPE corral_server_up gauge"));
+        assert!(has(r#"corral_server_up{server="qwen3-8b",host="pc \"uno\"",router="false"} 1"#), "{text}");
+        assert!(has(r#"corral_server_up{server="lavoro \"A\"",host="pc \"uno\"",router="true"} 1"#));
+        assert!(has(r#"corral_server_start_time_seconds{server="lavoro \"A\"",host="pc \"uno\""} 1699992700"#));
+        // per model: server, model, host
+        let coder = r#"server="lavoro \"A\"",model="coder",host="pc \"uno\"""#;
+        let qwen = r#"server="qwen3-8b",model="qwen3-8b",host="pc \"uno\"""#;
+        assert!(has(&format!("corral_model_state{{{coder},state=\"ready\"}} 1")));
+        assert!(has(r#"corral_model_state{server="lavoro \"A\"",model="emb",host="pc \"uno\"",state="failed"} 1"#));
+        assert!(has(&format!("corral_requests_deferred{{{coder}}} 1")));
+        assert!(has(&format!("corral_requests_processing{{{qwen}}} 1")));
+        assert_eq!(samples("corral_requests_processing"), 2, "the router's sum isn't counted again");
+        assert!(has(&format!("corral_tokens_predicted_seconds_total{{{qwen}}} 10")));
+        assert!(has(&format!("corral_context_used_tokens{{{qwen}}} 300")));
+        assert!(has(&format!("corral_context_size_tokens{{{qwen}}} 8192")));
+        assert!(has(&format!("corral_slots_busy{{{qwen}}} 1")));
+        assert!(has(&format!("corral_memory_bytes{{{coder},device=\"gpu0\",source=\"measured\"}} 4294967296")));
+        assert!(has(&format!("corral_memory_bytes{{{qwen},device=\"ram\",source=\"process\"}} 536870912")));
+        // the router's own process: model ""; its VRAM not said, so not there at all
+        assert!(has(
+            r#"corral_memory_bytes{server="lavoro \"A\"",model="",host="pc \"uno\"",device="ram",source="process"} 52428800"#
+        ));
+        assert_eq!(samples("corral_memory_bytes"), 4);
+        assert!(has(r#"corral_gpu_memory_total_bytes{host="pc \"uno\"",gpu="0",name="RTX"} 12884901888"#));
+        assert!(has(r#"corral_ram_available_bytes{host="pc \"uno\""} 8589934592"#));
+        // only what is known: nothing measured nothing said
+        assert!(!text.contains("corral_requests_total") && !text.contains("corral_generation_tokens_per_second"));
+        assert!(!text.contains("n/d") && !text.contains("NaN"));
         assert_eq!(label("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
-        // no servers: the families with nothing in them still say what they are
-        assert!(prom_text(&[]).starts_with("# HELP corral_server_up"));
+        // no servers: the servers' family still says what it is
+        let empty = prom_text(&Fleet::default(), "pc");
+        assert!(empty.starts_with("# HELP corral_server_up") && !empty.contains("corral_memory_bytes"));
+        assert!(!this_host().is_empty());
+    }
+
+    /// The commands against the fake llama.cpp: what they start runs for real (a fake
+    /// llama-server, a fake router), the data folder is the tests'.
+    pub(crate) mod on_the_fake_llama_cpp {
+        use super::*;
+        use crate::fake;
+        use crate::tui::tests::{free_port, import_turn};
+
+        /// A model outside the folders Corral scans: the screens' tests count the models there.
+        pub(crate) fn model(name: &str) -> PathBuf {
+            let p = BASE.parent().expect("test folder").join("cli-models").join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, crate::fake::gguf(36, 0, 40960, 4096)).unwrap();
+            p
+        }
+
+        fn run_words(args: &[&str]) -> Option<ExitCode> {
+            run(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        }
+
+        /// Stop the servers with these aliases, even if the test fails.
+        struct Stop(&'static [&'static str]);
+
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                for r in server::running_now().into_iter().filter(|r| self.0.contains(&r.info.alias.as_str())) {
+                    server::stop_pid(r.pid, Duration::from_secs(5));
+                }
+            }
+        }
+
+        fn mine(alias: &str) -> Vec<RunFile> {
+            server::running_now().into_iter().filter(|r| r.info.alias == alias).collect()
+        }
+
+        fn wait_for(what: impl Fn() -> bool) -> bool {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(20) {
+                if what() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+
+        #[test]
+        fn ps_top_prom_and_a_restart_with_the_preset_it_ran() {
+            let _disk = fake::disk();
+            let _servers = fake::shared_servers();
+            let _stop = Stop(&["Flotta"]);
+            let _turn = import_turn();
+            let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
+            let m = model("Flotta-Q4_K_M.gguf");
+            let mut state = State { install: Some(inst.name.clone()), ..Default::default() };
+            let mut p = preset::defaults(&m);
+            p.insert("port".into(), free_port());
+            p.insert("alias".into(), "Flotta".into());
+            preset::put_named(&mut state, &m, "default", &p);
+            p.insert("ctx".into(), "8192".into());
+            preset::put_named(&mut state, &m, "veloce", &p);
+            preset::select_preset(&mut state, &m, "default");
+            save_state(&state).unwrap();
+            let ok = Some(ExitCode::SUCCESS);
+            assert_eq!(run_words(&["start", &ps(&m), "--preset", "veloce"]), ok);
+            let first = mine("Flotta");
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].info.preset(), "veloce", "the run file names the preset");
+            // the fleet as ps, top and --prom read it: keyed by pid, numbers from its API
+            let key = first[0].pid.to_string();
+            let f = fleet::probe(&server::running_now(), &state);
+            let i = f.get(&key).expect("its pid is its key");
+            assert_eq!((i.state.clone(), i.preset.as_str()), (fleet::State::Ready, "veloce"));
+            assert_eq!((i.slots, i.tokens_out, i.queue), (Some((1, 2)), Some(340), Some(0)));
+            assert_eq!(i.ctx.iter().map(|c| c.used).sum::<u64>(), 120); // prompt + generated
+            assert!(ps_table(&f).lines().any(|l| l.contains("Flotta") && l.contains("pronto")));
+            let prom = prom_text(&f, "pc");
+            assert!(prom.contains("corral_tokens_predicted_total{server=\"Flotta\",model=\"Flotta\",host=\"pc\"} 340"));
+            let again = top_lines(&fleet::probe(&server::running_now(), &state));
+            assert!(again.iter().any(|l| l.key == key && l.generated == Some((340, None))));
+            for words in [&["ps"][..], &["ps", "--json"], &["top", "--once"], &["status", "--prom"]] {
+                assert_eq!(run_words(words), ok, "{words:?}");
+            }
+            // restarted with the preset it ran, not the one selected (both have its alias)
+            assert_eq!(run_words(&["restart", "Flotta"]), ok);
+            let second = mine("Flotta");
+            assert_eq!(second.len(), 1);
+            assert_ne!(second[0].pid, first[0].pid);
+            assert_eq!(second[0].info.preset(), "veloce");
+            assert!(second[0].cmd.windows(2).any(|w| w[1] == "8192"), "{:?}", second[0].cmd);
+            assert_eq!(run_words(&["stop", "Flotta"]), ok);
+            let _ = installs::remove(&inst);
+        }
+
+        /// What a service runs: `start --foreground` applies the router's rules (a pinned model
+        /// the router has unloaded is loaded again), and a `corral stop` ends it with 0, so the
+        /// service manager (Windows: the task's script) doesn't start it again.
+        #[test]
+        fn a_service_applies_the_rules_and_a_stop_asked_for_is_not_a_crash() {
+            let _disk = fake::disk();
+            let _servers = fake::shared_servers();
+            let _stop = Stop(&["squadra"]);
+            let _turn = import_turn();
+            let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
+            let m = model("Squadra-Q4_K_M.gguf");
+            let mut state = State { install: Some(inst.name.clone()), ..Default::default() };
+            let entry = router::Entry { id: "beta".into(), model: ps(&m), ..Default::default() };
+            let mut prof = router::Profile { models: vec![entry], ..Default::default() };
+            prof.opts.insert("port".into(), free_port());
+            // the fake router lists beta unloaded
+            router::set_rule(&mut prof, "beta", router::Rule { pin: true, ttl_min: None });
+            state.routers.insert("squadra".into(), prof);
+            save_state(&state).unwrap();
+            let service = thread::spawn(|| run_words(&["start", "--profile", "squadra", "--foreground"]));
+            assert!(wait_for(|| mine("squadra").len() == 1), "the router starts");
+            let r = mine("squadra").remove(0);
+            let loaded = || server::read_tail(&r.log, 1 << 20).contains("POST /models/load");
+            assert!(wait_for(loaded), "the pin loads beta: {}", server::read_tail(&r.log, 4096));
+            // ps: the router and its models under it
+            let f = fleet::probe(&server::running_now(), &state);
+            let key = r.pid.to_string();
+            let kids: Vec<&str> = f.children(&key).map(|i| i.name.as_str()).collect();
+            assert_eq!(kids, ["alpha", "beta", "gamma"]);
+            assert!(f.get(&format!("{key}/beta")).is_some_and(|b| b.pinned));
+            assert_eq!(run_words(&["stop", &key]), Some(ExitCode::SUCCESS));
+            assert_eq!(service.join().unwrap(), Some(ExitCode::SUCCESS), "stopped on purpose: exit 0");
+            let _ = installs::remove(&inst);
+        }
     }
 }

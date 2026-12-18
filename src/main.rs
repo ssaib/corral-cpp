@@ -59,7 +59,11 @@ Corral: installs llama.cpp (prebuilt releases or source builds with
 Vulkan/CUDA/Metal/CPU/custom flags), finds and downloads GGUF models from Hugging Face,
 keeps each model's presets of llama-server parameters and starts the server
 under a live dashboard: one model, or several behind one endpoint (router),
-with recipes and configs for agents (OpenCode, Qwen Code, Python) and AI news.
+with recipes and client configs (OpenCode, Qwen Code, Open WebUI, Continue,
+Cline/Roo, aider, Python, environment variables) and AI news. Also: the arena
+(one prompt to 2-4 running models, the answers side by side), benchmarks compared
+by quantization and preset, the disk the models take (D in the models list),
+llama.cpp updates with a way back to the previous install (installs: u, z).
 Other computers' servers come in over SSH, through a tunnel (menu › remote hosts).
 Full-screen interface: keyboard and mouse.
 
@@ -71,7 +75,9 @@ usage: corral [-y]            full-screen interface
 
 data: $CORRAL_HOME (default ~/.corral; if only ~/.llama-manager exists, that one,
       $LLAMA_MANAGER_HOME works too): state.json · installs/ · models/ · logs/
-      · routers/ (INI presets of the multi-model profiles) · export/ (client configs)
+      · routers/ (INI presets of the multi-model profiles) · export/ (client configs,
+      the arena's answers) · run/ (the running servers) · history/ and events.jsonl
+      (each model's statistics, the alerts)
 language: English, or Italian with CORRAL_LANG=it (or an Italian system locale)
 colours: NO_COLOR=1 turns them off; COLORTERM=truecolor forces 24-bit colour
 gated repos on Hugging Face: a token in $HF_TOKEN or through `hf auth login`";
@@ -81,7 +87,12 @@ Corral: installa llama.cpp (release precompilate o build da sorgente con
 Vulkan/CUDA/Metal/CPU/flag custom), cerca e scarica modelli GGUF da Hugging Face,
 tiene i preset di parametri llama-server di ogni modello e avvia il server
 sotto una dashboard live: un modello, o più modelli su un solo endpoint (router),
-con ricette e config per agent (OpenCode, Qwen Code, Python) e le news del mondo IA.
+con ricette e config per i client (OpenCode, Qwen Code, Open WebUI, Continue,
+Cline/Roo, aider, Python, variabili d'ambiente) e le news del mondo IA. Inoltre:
+l'arena (un prompt a 2-4 modelli attivi, le risposte affiancate), i benchmark a
+confronto per quantizzazione e preset, il disco occupato dai modelli (D nell'elenco
+dei modelli), gli aggiornamenti di llama.cpp con il ritorno all'installazione
+precedente (installazioni: u, z).
 I server di altri computer arrivano via SSH, con un tunnel (menu › host remoti).
 Interfaccia a schermo intero: tastiera e mouse.
 
@@ -93,7 +104,9 @@ uso: corral [-y]              interfaccia a schermo intero
 
 dati: $CORRAL_HOME (default ~/.corral; se esiste solo ~/.llama-manager usa quella,
       vale anche $LLAMA_MANAGER_HOME): state.json · installs/ · models/ · logs/
-      · routers/ (preset INI dei profili multi-modello) · export/ (config dei client)
+      · routers/ (preset INI dei profili multi-modello) · export/ (config dei client,
+      le risposte dell'arena) · run/ (i server attivi) · history/ ed events.jsonl
+      (le statistiche di ogni modello, gli avvisi)
 lingua: inglese, o italiano con CORRAL_LANG=it (o un locale di sistema italiano)
 colori: NO_COLOR=1 li spegne; COLORTERM=truecolor forza i colori a 24 bit
 repo gated su Hugging Face: token in $HF_TOKEN o via `hf auth login`";
