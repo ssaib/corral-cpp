@@ -1561,6 +1561,7 @@ fn remove_run(pid: u32, mark: u64) {
     let path = run_path(pid);
     if read_run(&path).is_none_or(|r| mark == 0 || r.mark == 0 || r.mark == mark) {
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(hold_path(pid)); // its models' holds end with it
     }
 }
 
@@ -2671,6 +2672,10 @@ mod tests {
         forget_run(pid, 0); // the router ended
         assert!(holds(pid).is_empty() && !hold_path(pid).exists());
         assert!(holds(4_000_000_004).is_empty(), "none written");
+        // stopped by another process (`corral stop`): the run file goes, and the holds with it
+        set_hold(pid, "a", true);
+        remove_run(pid, 0);
+        assert!(!hold_path(pid).exists());
     }
 
     /// A server started by `corral start --foreground` says so in its run file (for `corral

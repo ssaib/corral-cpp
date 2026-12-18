@@ -52,7 +52,8 @@ commands, without the interface:
                                            (plain text, also over SSH; Ctrl+C exits)
   corral models [--json]                   the models (with their presets) and the profiles to start
   corral load <profile> <model-id>         load a model of a running multi-model profile
-  corral unload <profile> <model-id>       unload it
+  corral unload <profile> <model-id>       unload it (the model: its id, or its file's name or a
+                                           part of it, e.g. Q8_0)
   corral restart <name|port|pid> | --pid N stop a server and start it again with the preset it
                                            was started with (a router: its profile)
   corral stop <name|port|pid> | --pid N | --all
@@ -87,7 +88,8 @@ comandi, senza interfaccia:
                                            (testo semplice, anche via SSH; Ctrl+C esce)
   corral models [--json]                   i modelli (con i loro preset) e i profili da avviare
   corral load <profilo> <id-modello>       carica un modello di un profilo multi-modello attivo
-  corral unload <profilo> <id-modello>     lo scarica
+  corral unload <profilo> <id-modello>     lo scarica (il modello: il suo id, o il nome del suo
+                                           file o una sua parte, es. Q8_0)
   corral restart <nome|porta|pid> | --pid N
                                            ferma un server e lo riavvia con il preset con cui era
                                            partito (un router: il suo profilo)
@@ -1364,6 +1366,10 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
     };
     let models = api_get(&r.base, &r.api_key, "/models").and_then(|resp| resp.into_json::<Value>().ok());
     let models = models.map(|v| router::parse_models(&v)).unwrap_or_default();
+    // not an id: the model's file, as the profile names it (e.g. "Q8_0")
+    let (state, _) = load_state();
+    let entries = state.routers.get(&r.info.alias).map(|p| p.models.clone()).unwrap_or_default();
+    let id = &model_id(id, &entries)?;
     if !models.is_empty() && !models.iter().any(|m| &m.id == id) {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         return Err(trf!(
@@ -1398,6 +1404,34 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
     };
     println!("{msg}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The id of the profile's model `what` names: an id as it is; else the model whose file is
+/// called so (without .gguf), else whose file's name contains it (ignoring case). Several: an
+/// error naming them; none: `what` as it was (the router may know it).
+fn model_id(what: &str, entries: &[router::Entry]) -> Result<String, String> {
+    if entries.iter().any(|e| e.id == what) {
+        return Ok(what.into());
+    }
+    let lower = what.to_lowercase();
+    let file = |e: &router::Entry| fname(&e.model).to_lowercase();
+    let tests: [&dyn Fn(&router::Entry) -> bool; 2] =
+        [&|e| file(e).strip_suffix(".gguf") == Some(lower.as_str()), &|e| file(e).contains(&lower)];
+    for test in tests {
+        match entries.iter().filter(|e| test(e)).collect::<Vec<_>>()[..] {
+            [] => {}
+            [one] => return Ok(one.id.clone()),
+            ref many => {
+                let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).collect();
+                return Err(trf!(
+                    "«{what}» matches the files of {}: use the id",
+                    "«{what}» corrisponde ai file di {}: usa l'id",
+                    ids.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(what.into())
 }
 
 /// How a running server was started, to start it again: its profile (a router), or its model
@@ -2430,6 +2464,16 @@ pub(crate) mod tests {
         assert_eq!(pids("gemma"), [3], "a part of it");
         assert_eq!(pids("Q8_0"), [2, 3], "two files: refused");
         assert_eq!(pids("q4_k_m"), [1]);
+        // a profile's model by its file, for `corral load` / `unload`
+        let entry = |id: &str, model: &str| router::Entry { id: id.into(), model: model.into(), ..Default::default() };
+        let entries =
+            [entry("a", "/m/SmolLM2-Q4_K_M.gguf"), entry("b", "/m/SmolLM2-Q8_0.gguf"), entry("c", "/m/q8.gguf")];
+        assert_eq!(model_id("b", &entries).as_deref(), Ok("b"));
+        assert_eq!(model_id("q8_0", &entries).as_deref(), Ok("b"));
+        assert_eq!(model_id("SmolLM2-Q4_K_M", &entries).as_deref(), Ok("a"));
+        assert_eq!(model_id("Q8", &entries).as_deref(), Ok("c"), "the whole name before a part of another's");
+        assert!(model_id("smollm2", &entries).is_err_and(|e| e.contains("a, b")));
+        assert_eq!(model_id("zeta", &entries).as_deref(), Ok("zeta"));
         // --pid: that pid only, never a port or a name
         let w = |s: &str| split(&words(s), &["--pid"], &["--all"]).ok().unwrap();
         assert_eq!(one_server(&servers, &w("--pid 8080")).ok().map(|r| r.pid), Some(8080));
