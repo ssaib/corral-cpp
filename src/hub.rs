@@ -56,7 +56,7 @@ const TRUSTED: [&str; 20] = [
 const CATS: [&str; 4] = ["vision", "coding", "reasoning", "chat"];
 // Rust's regex has no look-around: the guard chars before/after are matched instead
 static RE_QUANT: LazyLock<Regex> =
-    re!(r"(?i)(?:^|[^a-z0-9])((?:UD-)?(?:I?Q\d+(?:_[a-z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?))[-.]");
+    re!(r"(?i)(?:^|[^a-z0-9])((?:UD-)?(?:[IT]?Q\d+(?:_[a-z0-9]+)*|BF16|F16|F32|FP8|(?:MX|NV)FP4(?:_MOE)?))[-.]");
 static RE_VISION: LazyLock<Regex> = re!(r"(?i)\bvl\b|-vl-|vision");
 static RE_CODING: LazyLock<Regex> = re!(r"(?i)(?:^|[^a-z])coder|(?:^|[^a-z])code(?:$|[^a-z])|devstral|codestral");
 static RE_REASONING: LazyLock<Regex> = re!(r"(?i)think|reason|-r1\b|qwq|magistral");
@@ -84,14 +84,16 @@ pub fn group_files(files: &[(String, u64)]) -> (Vec<Quant>, Vec<(String, u64)>) 
     let mut mmprojs: Vec<(String, u64)> = vec![];
     for (path, n) in files {
         let name = fname(path);
-        let Some(stem) = name.strip_suffix(".gguf") else {
+        if !name.ends_with(".gguf") {
             continue;
-        };
+        }
         if name.to_lowercase().contains("mmproj") {
             mmprojs.push((path.clone(), *n));
             continue;
         }
-        let q = quant_of(path).unwrap_or_else(|| stem.to_string());
+        // no known quant in the name: the file name, without the part number of a split model
+        let q = quant_of(path)
+            .unwrap_or_else(|| crate::preset::RE_SPLIT.replace(name, "").trim_end_matches(".gguf").into());
         match quants.iter_mut().find(|g| g.quant == q) {
             Some(g) => {
                 g.files.push((path.clone(), *n));

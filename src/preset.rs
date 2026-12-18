@@ -526,7 +526,16 @@ pub fn pairs_in(fields: &[Field], p: &Preset, only: Option<&[&str]>, flags: Opti
         let v = get(f.key);
         let unset = v.is_empty();
         let left_out = only.is_some_and(|o| !o.contains(&f.key));
-        let server_default = v == f.default && !ALWAYS.contains(&f.key);
+        // a toggle whose build lacks the other side may have another default there (a build with
+        // --jinja but no --no-jinja starts with jinja off): the wanted side is said out loud
+        let one_sided = match f.flag {
+            Toggle(on, off) if !on.is_empty() && !off.is_empty() => flags.is_some_and(|s| {
+                let (want, other) = if v == "on" { (on, off) } else { (off, on) };
+                s.contains(want) && !s.contains(other)
+            }),
+            _ => false,
+        };
+        let server_default = v == f.default && !ALWAYS.contains(&f.key) && !one_sided;
         if unset || left_out || server_default {
             continue;
         }

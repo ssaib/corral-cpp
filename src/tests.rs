@@ -17,6 +17,25 @@ fn quant_names() {
     assert_eq!(hub::quant_of("gemma-3-12b-it-f16.gguf").as_deref(), Some("F16"));
     assert_eq!(hub::quant_of("Q8_0/big-Q8_0-00001-of-00002.gguf").as_deref(), Some("Q8_0"));
     assert_eq!(hub::quant_of("Qwen3-8B.gguf"), None);
+    // ternary, FP8 and the 4-bit float formats
+    assert_eq!(hub::quant_of("BitNet-b1.58-2B-TQ1_0.gguf").as_deref(), Some("TQ1_0"));
+    assert_eq!(hub::quant_of("m-tq2_0-00001-of-00002.gguf").as_deref(), Some("TQ2_0"));
+    assert_eq!(hub::quant_of("gpt-oss-20b-MXFP4.gguf").as_deref(), Some("MXFP4"));
+    assert_eq!(hub::quant_of("Qwen3-30B-A3B-MXFP4_MOE.gguf").as_deref(), Some("MXFP4_MOE"));
+    assert_eq!(hub::quant_of("Llama-4-NVFP4.gguf").as_deref(), Some("NVFP4"));
+    assert_eq!(hub::quant_of("DeepSeek-V3-FP8-00001-of-00009.gguf").as_deref(), Some("FP8"));
+    assert_eq!(hub::quant_of("m-UD-TQ1_0.gguf").as_deref(), Some("UD-TQ1_0"));
+}
+
+#[test]
+fn unknown_quant_split_in_parts_is_one_choice() {
+    // no recognisable quant in the name: the parts still make one entry, the whole model
+    let files: Vec<(String, u64)> = [("odd-00001-of-00002.gguf", 3 * GIB), ("odd-00002-of-00002.gguf", 2 * GIB)]
+        .map(|(f, n)| (f.to_string(), n))
+        .into();
+    let (quants, _) = hub::group_files(&files);
+    assert_eq!(quants.len(), 1);
+    assert_eq!((quants[0].quant.as_str(), quants[0].size, quants[0].files.len()), ("odd", 5 * GIB, 2));
 }
 
 #[test]
@@ -1787,4 +1806,22 @@ mod fakes {
         assert!(flags.contains("--alias") && flags.contains("-fitt") && flags.contains("LLAMA_API_KEY"));
         assert!(!flags.contains("--old-thing"), "removed options are left out");
     }
+}
+
+#[test]
+fn toggles_explicit_when_the_build_lacks_the_other_side() {
+    // a build with --jinja but no --no-jinja has jinja off by default: "on" must be asked for
+    let p = defaults(Path::new("/x/m.gguf"));
+    let only = Some(&["jinja", "kv_offload", "cont_batching"][..]);
+    let only_on: preset::Flags = ["--jinja", "--kv-offload", "--no-cont-batching"].map(String::from).into();
+    // the same for any two-sided toggle; one with only the opposite side just can't be said
+    assert_eq!(preset::args(&p, only, Some(&only_on)), ["--jinja", "--kv-offload"]);
+    let both: preset::Flags = ["--jinja", "--no-jinja"].map(String::from).into();
+    assert!(preset::args(&p, only, Some(&both)).is_empty(), "both sides known: the default stays implicit");
+    assert!(preset::args(&p, only, None).is_empty(), "unknown build: nothing new");
+    // the value differs from the default: as before
+    let mut off = p.clone();
+    off.insert("jinja".into(), "off".into());
+    assert_eq!(preset::args(&off, only, Some(&both)), ["--no-jinja"]);
+    assert_eq!(preset::args(&off, only, Some(&only_on)), ["--kv-offload"], "no --no-jinja here: left out");
 }
