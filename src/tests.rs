@@ -2219,7 +2219,7 @@ mod models_w3 {
         let found = models::scan_sources(&sources);
         assert_eq!(found.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [a.clone(), s1.clone()]);
         assert_eq!((found[1].size, found[1].source, found[1].managed), (10, "HF cache", false));
-        assert_eq!(models::main_ggufs(&d.join("cache")), [s1.clone()]);
+        assert_eq!(models::main_ggufs(&d.join("cache")), std::slice::from_ref(&s1));
         assert_eq!(preset::model_size(&s1), 10, "all the parts");
         // the pickers see what the Models screen sees: the caches too
         let mut state = common::State::default();
@@ -2239,16 +2239,19 @@ mod models_w3 {
         let cmd = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
         let srv =
             cmd(&["llama-server", "-m", &ps(&m), "--mmproj", &ps(&mm), "--lora-scaled", &format!("{}:0.5", ps(&lora))]);
-        assert!(models::in_use(&m, &[srv.clone()]) && models::in_use(&part2, &[srv.clone()]), "any part of it");
-        assert!(models::in_use(&mm, &[srv.clone()]) && models::in_use(&lora, &[srv.clone()]));
-        assert!(!models::in_use(&other, &[srv.clone()]));
+        assert!(
+            models::in_use(&m, std::slice::from_ref(&srv)) && models::in_use(&part2, std::slice::from_ref(&srv)),
+            "any part of it"
+        );
+        assert!(models::in_use(&mm, std::slice::from_ref(&srv)) && models::in_use(&lora, std::slice::from_ref(&srv)));
+        assert!(!models::in_use(&other, std::slice::from_ref(&srv)));
         // a router: its models are in the INI it was started with
         let ini = d.join("p.ini");
         fs::write(&ini, format!("version = 1\n\n[x]\nmodel = {}\nmd = {}\n", ps(&other), ps(&mm))).unwrap();
         let router = cmd(&["llama-server", "--models-preset", &ps(&ini), "--port", "8080"]);
-        assert!(models::in_use(&other, &[router.clone()]));
-        assert!(!models::in_use(&lora, &[router.clone()]));
-        assert!(models::in_use_with(&lora, &[router], &[lora.clone()]), "what a router says it serves");
+        assert!(models::in_use(&other, std::slice::from_ref(&router)));
+        assert!(!models::in_use(&lora, std::slice::from_ref(&router)));
+        assert!(models::in_use_with(&lora, &[router], std::slice::from_ref(&lora)), "what a router says it serves");
         let _ = fs::remove_dir_all(d);
     }
 

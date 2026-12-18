@@ -742,6 +742,7 @@ pub fn gguf_read(r: &mut impl Read) -> Option<Gguf> {
 
 /// What a draft model must share with the model it drafts for: the tokenizer.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)] // API for the screens, not wired yet
 pub struct Vocab {
     pub arch: String,
     /// tokenizer.ggml.model ("gpt2", "llama", …) and .pre (the pre-tokenizer, "qwen2", …)
@@ -753,10 +754,12 @@ pub struct Vocab {
 }
 
 /// The tokenizer facts of a GGUF file (see `Vocab`); reads the header up to the token list.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn gguf_vocab(p: &Path) -> Option<Vocab> {
     gguf_vocab_read(&mut io::BufReader::new(fs::File::open(p).ok()?))
 }
 
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn gguf_vocab_read(r: &mut impl Read) -> Option<Vocab> {
     let mut v = Vocab::default();
     gguf_walk(r, &mut |m| match m {

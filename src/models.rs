@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::preset::{self, FIELDS, RE_SPLIT};
 use crate::{common::*, hub};
 
+pub mod disk;
+pub mod draft;
+
 pub struct Local {
     pub path: PathBuf,
     pub source: &'static str,
@@ -108,6 +111,7 @@ pub fn scan_sources(sources: &[(&'static str, PathBuf, bool)]) -> Vec<Local> {
 
 /// Every model the Models screen shows, as paths: what the pickers (router profile, agent recipes,
 /// draft model, LoRA) offer.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn all_paths(state: &State) -> Vec<PathBuf> {
     scan(state).into_iter().map(|m| m.path).collect()
 }
@@ -151,10 +155,12 @@ pub fn parts(p: &Path) -> Vec<PathBuf> {
 
 /// Flags of llama-server (and keys of a router's INI, the same without dashes) whose value is a
 /// model file; a LoRA can carry ":scale" and come in a comma-separated list.
+#[allow(dead_code)] // API for the screens, not wired yet
 const MODEL_FLAGS: &[&str] =
     &["m", "model", "mm", "mmproj", "md", "model-draft", "spec-draft-model", "lora", "lora-scaled"];
 
 /// The model files a command line names, the models of its router INI (--models-preset) included.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn files_of(cmd: &[String]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut add = |key: &str, v: &str| {
@@ -188,11 +194,13 @@ pub fn files_of(cmd: &[String]) -> Vec<PathBuf> {
 /// A running server uses `model` (any of its parts): as its model, mmproj, draft or LoRA, or as a
 /// model of a router's INI. Deleting or replacing it now fails on Windows and pulls the file from
 /// under the server elsewhere.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn in_use(model: &Path, running_cmds: &[Vec<String>]) -> bool {
     in_use_with(model, running_cmds, &[])
 }
 
 /// `in_use`, also counting `served`: the models a router serves that its command line doesn't name.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn in_use_with(model: &Path, running_cmds: &[Vec<String>], served: &[PathBuf]) -> bool {
     let mine: HashSet<PathBuf> = parts(model).iter().chain([&model.to_path_buf()]).map(|p| path_key(p)).collect();
     running_cmds.iter().flat_map(|c| files_of(c)).chain(served.iter().cloned()).any(|f| mine.contains(&path_key(&f)))

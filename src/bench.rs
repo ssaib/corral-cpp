@@ -83,6 +83,7 @@ pub fn params(p: &Preset) -> Vec<String> {
 /// `params` for this computer. llama-bench has no auto-fit: with the layers on GPU left on auto it
 /// tries them all and runs out of memory on a model bigger than the VRAM. So llama-fit-params
 /// sizes them first (and, for MoE models, which experts stay in RAM). Blocking: about a second.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<String>, String> {
     let auto = matches!(p.get("ngl").map_or("", String::as_str), "" | "auto");
     if !auto || p.get("fit").is_some_and(|f| f == "off") {
@@ -207,6 +208,7 @@ pub fn measure(
 
 /// `measure` with preset `name`'s values `p`: the layers on auto are sized first (see
 /// `fitted_params`), and the record keeps the preset's name and the build, for `compare`.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn measure_preset(
     inst: &Install,
     model: &Path,
@@ -229,6 +231,7 @@ pub fn measure_preset(
 
 /// The build a record ran on: saved since Corral 0.7; for older records the tag in a release
 /// install's name (rel-b1234-… → "b1234"), else the install's name.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn build_of(r: &Record) -> String {
     if !r.build.is_empty() {
         return r.build.clone();
@@ -237,12 +240,14 @@ pub fn build_of(r: &Record) -> String {
 }
 
 /// The build number in "b1234 · abc" / "b1234" (None = a source build's commit, an install name).
+#[allow(dead_code)] // API for the screens, not wired yet
 fn build_no(b: &str) -> Option<u64> {
     installs::tag_no(b.split(' ').next().unwrap_or(""))
 }
 
 /// The runs of one setup on one build: their averages.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // API for the screens, not wired yet
 pub struct Row {
     pub build: String,
     pub runs: usize,
@@ -255,6 +260,7 @@ pub struct Row {
 /// One setup (a model file with the same llama-bench arguments) across the builds it ran on,
 /// oldest build first.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // API for the screens, not wired yet
 pub struct Setup {
     pub model: String,
     /// the model without its quantization (`preset::base_alias`): what compares quantizations
@@ -267,6 +273,7 @@ pub struct Setup {
 
 impl Setup {
     /// The newest build against the one before, in percent: (pp, tg); None with a single build.
+    #[allow(dead_code)] // API for the screens, not wired yet
     pub fn change(&self) -> Option<(f64, f64)> {
         let [.., before, now] = &self.rows[..] else { return None };
         let pct = |a: f64, b: f64| if a > 0.0 { (b - a) / a * 100.0 } else { 0.0 };
@@ -277,6 +284,7 @@ impl Setup {
 /// The history grouped by model family, then quantization and preset, each setup across builds
 /// (builds by number; others in the order they were first run). Shows whether an update made a
 /// setup faster or slower, and how quantizations and presets of a model compare.
+#[allow(dead_code)] // API for the screens, not wired yet
 pub fn compare(history: &[Record]) -> Vec<Setup> {
     let mut setups: Vec<Setup> = vec![];
     for r in history {
