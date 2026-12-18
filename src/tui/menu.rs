@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
 use super::models::Models;
 use super::tune;
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, agent, answer, hf, hosts, installs, logs, news, router};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, agent, answer, arena, hf, hosts, installs, logs, news, router};
 use crate::common::*;
 use crate::installs as inst;
 use crate::lang::{Text, pick};
@@ -69,6 +69,15 @@ const GROUPS: [Group; 3] = [
                 [
                     "the most downloaded models that run on your hardware",
                     "i modelli più scaricati che girano sul tuo hardware",
+                ],
+            ),
+            item(
+                'r',
+                "⇶",
+                ["arena", "arena"],
+                [
+                    "one prompt to 2-4 running models, the answers side by side",
+                    "un prompt a 2-4 modelli attivi, le risposte affiancate",
                 ],
             ),
         ],
@@ -233,6 +242,7 @@ impl Menu {
                 Act::Push(Box::new(news::News::new(ctx)))
             }
             'v' => Act::Push(Box::new(crate::tui::dashboard::Servers::new())),
+            'r' => Act::Push(Box::new(arena::Arena::new(ctx))),
             'h' => Act::Push(Box::new(hosts::Hosts::new())),
             'l' => Act::Push(Box::new(logs::Logs::new())),
             _ => Act::Push(Box::new(installs::Installs::new())),
@@ -286,8 +296,13 @@ impl Menu {
                 0 => (tr!("none running", "nessuno attivo").into(), DIM),
                 up => (trf!("● {up} running", "● {up} attivi"), OK),
             },
+            'r' => match crate::arena::offers(&crate::arena::seen(&ctx.servers)).len() {
+                0 => (tr!("start 2 models first", "prima avvia 2 modelli").into(), DIM),
+                1 => (tr!("1 running: start another", "1 attivo: avviane un altro").into(), WARN),
+                n => (trf!("● {n} models to compare", "● {n} modelli da confrontare"), OK),
+            },
             'm' => (count(ctx.state.routers.len(), tr!("profile", "profilo"), tr!("profiles", "profili")), DIM),
-            'g' => ("OpenCode · Qwen · Python".into(), DIM),
+            'g' => ("OpenCode · Continue · aider…".into(), DIM),
             'h' => (count(n.hosts, tr!("ssh host", "host ssh"), tr!("ssh hosts", "host ssh")), DIM),
             'i' if n.installs == 0 => (tr!("none: install it", "nessuna: installala").into(), WARN),
             'i' => (count(n.installs, tr!("installed", "installata"), tr!("installed", "installate")), DIM),
