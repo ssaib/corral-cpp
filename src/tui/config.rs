@@ -11,13 +11,13 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::dashboard;
+use super::dashboard::{self, copy};
 use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
 use crate::common::*;
 use crate::lang::pick;
 use crate::models::draft::{self, Candidate};
-use crate::preset::{self, Choices, FIELDS, Fit, Flags, Gguf, OT_PRESETS};
+use crate::preset::{self, Choices, FIELDS, Fit, Flags, Gguf, Keys, OT_PRESETS};
 use crate::remote::{self, RpcLink};
 use crate::server::{self, Launch, Server};
 use crate::{bench, help, installs};
@@ -186,7 +186,8 @@ impl Config {
             .filter(|k| !self.preset[*k].is_empty() && !Path::new(&self.preset[*k]).exists())
             .collect();
         let install = ctx.hw.inst.as_ref().map_or(String::new(), |i| i.name.clone());
-        Shown { install, cmd: masked(&cmd, &[self.preset["api_key"].as_str()]), missing }
+        let keys = Keys::parse(&self.preset["api_key"]);
+        Shown { install, cmd: masked(&cmd, &keys.all()), missing }
     }
 
     fn edit(&mut self, row: usize, ctx: &mut Ctx) {
@@ -667,7 +668,7 @@ impl Screen for Config {
     fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
         vec![
             (KeyCode::Char('r'), "r", tr!("restart the running server", "riavvia il server attivo")),
-            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+            (KeyCode::Char('v'), "v", tr!("control room", "sala controllo")),
         ]
     }
 
@@ -754,8 +755,7 @@ impl Screen for Config {
                 let fl = &FIELDS[i];
                 let v = &self.preset[fl.key];
                 let mut shown = match (fl.key, v.is_empty()) {
-                    ("api_key", true) => "—".into(),
-                    ("api_key", false) => "••••••".into(),
+                    ("api_key", _) => keys_summary(v),
                     (_, true) => tr!("(server default)", "(default server)").into(),
                     ("mmproj" | "draft" | "lora", false) => short(v),
                     _ => v.clone(),
@@ -798,6 +798,10 @@ impl Screen for Config {
             Some(Opt::Submit(v)) => {
                 self.submit(v, ctx);
                 return Act::None;
+            }
+            Some(Opt::Open(i)) if self.rows().get(i).copied().flatten().is_some_and(|f| FIELDS[f].key == "api_key") => {
+                let scope = KeyScope::Preset { model: self.model.clone(), name: self.pname.clone() };
+                return Act::Push(Box::new(ApiKeys::new(scope)));
             }
             Some(Opt::Open(i)) => {
                 self.edit(i, ctx);
@@ -1038,6 +1042,295 @@ impl Screen for Lending {
     }
 }
 
+// -- API keys --------------------------------------------------------------------------------------
+
+/// Whose API keys `ApiKeys` edits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyScope {
+    /// preset `name` of `model`
+    Preset { model: PathBuf, name: String },
+    /// a multi-model profile's router
+    Profile(String),
+}
+
+impl KeyScope {
+    fn read(&self, state: &State) -> Keys {
+        match self {
+            Self::Preset { model, name } => preset::keys_of(state, model, name),
+            Self::Profile(n) => state.routers.get(n).map(crate::router::keys).unwrap_or_default(),
+        }
+    }
+
+    fn write(&self, ctx: &mut Ctx, keys: &Keys) {
+        match self {
+            Self::Preset { model, name } => preset::set_keys(&mut ctx.state, model, name, keys),
+            Self::Profile(n) => {
+                if let Some(p) = ctx.state.routers.get_mut(n) {
+                    crate::router::set_keys(p, keys);
+                }
+            }
+        }
+        ctx.save();
+    }
+
+    /// The running server these keys are for: it got them when it started.
+    fn running(&self, ctx: &Ctx) -> Option<u64> {
+        match self {
+            Self::Preset { model, name } => {
+                running_copy(ctx, model).filter(|s| s.preset().is_empty() || s.preset() == name).map(|s| s.id)
+            }
+            Self::Profile(n) => super::router::running(ctx, n).map(|s| s.id),
+        }
+    }
+
+    fn what(&self) -> String {
+        match self {
+            Self::Preset { model, name } => trf!("preset {name} of {}", "preset {name} di {}", fname(&ps(model))),
+            Self::Profile(n) => trf!("profile {n}", "profilo {n}"),
+        }
+    }
+}
+
+/// How the API key row of an editor reads: "••••••", "•••••• + 2 clients", "3 clients", "—".
+pub fn keys_summary(v: &str) -> String {
+    let k = Keys::parse(v);
+    let n = k.clients.len();
+    let clients = if n == 1 { tr!("1 client", "1 client").to_string() } else { trf!("{n} clients", "{n} client") };
+    match (k.general.is_empty(), n) {
+        (true, 0) => "—".into(),
+        (false, 0) => "••••••".into(),
+        (true, _) => clients,
+        (false, _) => format!("•••••• + {clients}"),
+    }
+}
+
+/// The API keys of a preset or of a profile: the general one, and one per client (an app, a
+/// device) that can be revoked without touching the others. llama-server doesn't log which key a
+/// request used: the names are for the user and for the exports, which give each client its key.
+pub struct ApiKeys {
+    scope: KeyScope,
+    list: List,
+    target: String, // the client the open question is about
+}
+
+/// Keys shown with their start only: enough to tell them apart.
+fn key_hint(k: &str) -> String {
+    format!("{}••••••", k.chars().take(4).collect::<String>())
+}
+
+/// Copy a key; the toast that says so shows only its start.
+fn copy_key(ctx: &mut Ctx, key: &str) {
+    copy(ctx, key);
+    if let Some(t) = ctx.toasts.last_mut() {
+        t.msg = t.msg.replace(key, &key_hint(key));
+    }
+}
+
+impl ApiKeys {
+    pub fn new(scope: KeyScope) -> Self {
+        Self { scope, list: List::new(0), target: String::new() }
+    }
+
+    /// The row under the cursor: None = the general key, Some(i) = client i (= len: "+ new").
+    fn row(&self) -> Option<usize> {
+        self.list.sel.checked_sub(1)
+    }
+
+    /// Store `keys`; a server running with the old ones gets them at its next start: offer it.
+    fn put(&mut self, ctx: &mut Ctx, keys: &Keys) {
+        self.scope.write(ctx, keys);
+        if self.scope.running(ctx).is_some() {
+            let q = tr!(
+                "the keys change when it starts again: restart it now? (requests in progress stop)",
+                "le chiavi cambiano quando riparte: lo riavvio ora? (le richieste in corso si interrompono)"
+            );
+            ctx.ask("restart", Modal::ask(q, false));
+        }
+    }
+
+    fn ask_new(&self, ctx: &mut Ctx) {
+        let hint = tr!(
+            "who uses it, e.g. open-webui, continue, aider, opencode, phone: the export for that client puts its key",
+            "chi la usa, es. open-webui, continue, aider, opencode, telefono: l'esportazione per quel client mette la sua chiave"
+        );
+        ctx.ask("new", Modal::prompt(tr!("new client key", "nuova chiave per un client"), hint, ""));
+    }
+
+    fn answer(&mut self, tag: &str, a: &Answer, ctx: &mut Ctx) {
+        let mut keys = self.scope.read(&ctx.state);
+        let t = std::mem::take(&mut self.target);
+        match (tag, a) {
+            ("new", Answer::Text(n)) if !n.trim().is_empty() => match keys.add(n) {
+                Ok(key) => {
+                    self.list.sel = keys.clients.len();
+                    self.put(ctx, &keys);
+                    copy_key(ctx, &key);
+                }
+                Err(e) => ctx.error(e),
+            },
+            ("rename", Answer::Text(n)) if !n.trim().is_empty() && *n != t => match keys.rename(&t, n) {
+                Ok(()) => self.put(ctx, &keys),
+                Err(e) => ctx.error(e),
+            },
+            ("revoke", Answer::Yes) => {
+                keys.revoke(&t);
+                self.put(ctx, &keys);
+                ctx.toast(trf!("key of {t} revoked", "chiave di {t} revocata"), OK);
+            }
+            ("general", Answer::Text(v)) => {
+                let typed = Keys::parse(v);
+                if !typed.clients.is_empty() {
+                    return ctx.error(tr!(
+                        "that looks like a client's key: add clients with n",
+                        "sembra la chiave di un client: i client si aggiungono con n"
+                    ));
+                }
+                keys.general = typed.general;
+                self.put(ctx, &keys);
+            }
+            ("restart", Answer::Yes) => {
+                if let Some(id) = self.scope.running(ctx)
+                    && let Err(e) = ctx.restart(id)
+                {
+                    ctx.error(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_row(&self, ctx: &mut Ctx) {
+        let keys = self.scope.read(&ctx.state);
+        let key = match self.row() {
+            None => keys.general.first().cloned(),
+            Some(i) => keys.clients.get(i).map(|c| c.1.clone()),
+        };
+        match key {
+            Some(k) => copy_key(ctx, &k),
+            None => ctx.error(tr!("no key here", "nessuna chiave qui")),
+        }
+    }
+}
+
+impl Screen for ApiKeys {
+    fn title(&self) -> String {
+        trf!("API keys · {}", "API key · {}", self.scope.what())
+    }
+
+    fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
+        vec![
+            (KeyCode::Enter, tr!("enter", "invio"), tr!("edit / new", "modifica / nuova")),
+            (KeyCode::Char('n'), "n", tr!("new client key", "nuova chiave client")),
+            (KeyCode::Char('c'), "c", tr!("copy", "copia")),
+            (KeyCode::Char('r'), "r", tr!("rename", "rinomina")),
+            (KeyCode::Char('x'), "x", tr!("revoke", "revoca")),
+            (KeyCode::Esc, "esc", tr!("back", "indietro")),
+        ]
+    }
+
+    fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
+        let keys = self.scope.read(&ctx.state);
+        let [intro, table, note] =
+            Layout::vertical([Constraint::Length(3), Constraint::Fill(1), Constraint::Length(2)]).areas(area);
+        let text = tr!(
+            "Each client (an app, a device) can have a key of its own: revoking it leaves the others working. The \
+             exports of a profile give a client its own key when one has its name (open-webui, continue, aider, \
+             opencode, qwen-code, cline, python, shell), else the general key. llama-server doesn't log which key a \
+             request used.",
+            "Ogni client (un'app, un dispositivo) può avere una chiave sua: revocarla lascia funzionare gli altri. Le \
+             esportazioni di un profilo danno a un client la sua chiave se ce n'è una col suo nome (open-webui, \
+             continue, aider, opencode, qwen-code, cline, python, shell), altrimenti la chiave generale. llama-server \
+             non scrive nel log quale chiave ha usato una richiesta."
+        );
+        f.render_widget(Paragraph::new(sp(text, st(DIM))).wrap(Wrap { trim: true }), intro);
+        let general = match keys.general.len() {
+            0 => sp(tr!("— none", "— nessuna"), st(DIM)),
+            1 => sp("••••••", bold(FG)),
+            n => sp(trf!("•••••• ({n} keys)", "•••••• ({n} chiavi)"), bold(FG)),
+        };
+        let mut rows = vec![vec![
+            sp(tr!("general", "generale"), bold(SLOT)),
+            general,
+            sp(
+                tr!("Corral and every client without its own key", "Corral e i client senza una chiave propria"),
+                st(DIM),
+            ),
+        ]];
+        for (name, key) in &keys.clients {
+            rows.push(vec![
+                sp(name.clone(), bold(FG)),
+                sp(key_hint(key), st(FG)),
+                sp(tr!("client", "client"), st(DIM)),
+            ]);
+        }
+        rows.push(vec![sp(tr!("+ new client key…", "+ nuova chiave client…"), st(CYAN))]);
+        self.list.set_len(rows.len());
+        let head = [tr!("who", "chi"), tr!("key", "chiave"), ""];
+        self.list.draw(f, table, &head, rows, ctx);
+        let mut lines = vec![];
+        if self.scope.running(ctx).is_some() {
+            lines.push(Line::from(sp(
+                tr!(
+                    "● running: a change applies when it starts again (Corral offers the restart)",
+                    "● in esecuzione: una modifica vale da quando riparte (Corral propone il riavvio)"
+                ),
+                st(WARN),
+            )));
+        }
+        lines.push(Line::from(sp(
+            tr!(
+                "at start the keys go to llama-server in a private file, never on the command line",
+                "all'avvio le chiavi arrivano a llama-server in un file privato, mai sulla riga di comando"
+            ),
+            st(DIM),
+        )));
+        f.render_widget(Paragraph::new(lines), note);
+    }
+
+    fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if let Ev::Answer(tag, a) = ev {
+            self.answer(tag, a, ctx);
+            return Act::None;
+        }
+        let keys = self.scope.read(&ctx.state);
+        let n = keys.clients.len();
+        if let Some(Hit::Open(i)) = self.list.on(ev) {
+            match i.checked_sub(1) {
+                None => {
+                    let hint = tr!(
+                        "empty = none; several separated by commas",
+                        "vuoto = nessuna; più chiavi separate da virgola"
+                    );
+                    let cur = keys.general.join(",");
+                    ctx.ask("general", Modal::prompt(tr!("general key", "chiave generale"), hint, &cur));
+                }
+                Some(i) if i < n => self.copy_row(ctx),
+                Some(_) => self.ask_new(ctx),
+            }
+            return Act::None;
+        }
+        let client = self.row().and_then(|i| keys.clients.get(i)).map(|c| c.0.clone());
+        match (key(ev), client) {
+            (Some(KeyCode::Char('n')), _) => self.ask_new(ctx),
+            (Some(KeyCode::Char('c')), _) => self.copy_row(ctx),
+            (Some(KeyCode::Char('r')), Some(name)) => {
+                ctx.ask("rename", Modal::prompt(tr!("rename the client", "rinomina il client"), "", &name));
+                self.target = name;
+            }
+            (Some(KeyCode::Char('x')), Some(name)) => {
+                let q = trf!(
+                    "revoke the key of {name}? It stops working at the next start",
+                    "revoco la chiave di {name}? Smette di funzionare dal prossimo avvio"
+                );
+                ctx.ask("revoke", Modal::ask(&q, false));
+                self.target = name;
+            }
+            _ => return Act::Pass,
+        }
+        Act::None
+    }
+}
+
 /// `corral -y`: the last model with its preset.
 pub fn launch_last(ctx: &mut Ctx) -> Result<Box<dyn Screen>, String> {
     let last = ctx.state.last_model.clone().map(PathBuf::from).filter(|p| p.exists());
@@ -1138,6 +1431,43 @@ mod tests {
         assert_eq!(h.title(), "benchmark speculative");
         h.tick();
         assert!(h.draw().contains("✖"), "the fake install has no llama-server: {}", h.draw());
+    }
+
+    #[test]
+    fn a_preset_has_a_general_key_and_one_per_client() {
+        // outside the model folders: other tests' model lists stay as they expect
+        let m = std::env::temp_dir().join(format!("corral-keys-{}", std::process::id())).join("Keyed-Q4_K_M.gguf");
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(&m, b"GGUF keyed").unwrap();
+        let c = ctx();
+        let mut h = crate::tui::models::kit::Kit::new(Box::new(Config::new(&c, &m, None)), c);
+        h.select("API key (generale").key(KeyCode::Enter);
+        assert_eq!(h.title(), "API key · preset default di Keyed-Q4_K_M.gguf", "{}", h.draw());
+        let keys = |h: &crate::tui::models::kit::Kit| preset::keys_of(&h.app.ctx.state, &m, "default");
+        // the general key: typed
+        h.key(KeyCode::Home).key(KeyCode::Enter).typed("principale").key(KeyCode::Enter);
+        assert_eq!(keys(&h).general, ["principale"]);
+        // a client's: generated (and copied)
+        h.key(KeyCode::Char('n')).typed("aider").key(KeyCode::Enter);
+        let k = keys(&h);
+        assert_eq!((k.clients.len(), k.clients[0].0.as_str(), k.clients[0].1.len()), (1, "aider", 40));
+        let screen = h.draw();
+        assert!(screen.contains("aider") && !screen.contains(&k.clients[0].1), "only its start shows: {screen}");
+        h.key(KeyCode::Char('n')).typed("Aider").key(KeyCode::Enter);
+        assert!(h.toasts().iter().any(|t| t.contains("ha già una chiave")), "{:?}", h.toasts());
+        // renamed, then revoked after a question
+        h.select("aider").key(KeyCode::Char('r')).ctrl('u').typed("telefono").key(KeyCode::Enter);
+        assert_eq!(keys(&h).clients[0].0, "telefono");
+        h.key(KeyCode::Char('x'));
+        assert!(h.draw().contains("revoco la chiave di telefono?"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        assert!(keys(&h).clients.is_empty());
+        // back in the editor: the row says what there is, the command shows no key
+        h.key(KeyCode::Char('n')).typed("phone").key(KeyCode::Enter);
+        h.key(KeyCode::Esc);
+        let screen = h.draw();
+        assert!(screen.contains("•••••• + 1 client") && !screen.contains("principale"), "{screen}");
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
     }
 
     #[test]

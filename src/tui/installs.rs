@@ -1369,6 +1369,8 @@ mod tests {
 
     #[test]
     fn delete_refused_while_a_server_runs_on_it() {
+        // before its sleeper starts: a test that adopts every server in run/ would stop it
+        let _servers = crate::fake::shared_servers();
         let i = registered("w8-busy-install", "release", None);
         let mut c = ctx();
         c.servers.push(sleeper(Info { alias: "w8-on-it".into(), install: i.name.clone(), ..Info::default() }));
@@ -1386,6 +1388,8 @@ mod tests {
 
     #[test]
     fn an_imported_folder_leaves_the_list_even_in_use() {
+        // before its sleeper starts: a test that adopts every server in run/ would stop it
+        let _servers = crate::fake::shared_servers();
         let i = registered("w8-ext-in-use", "external", None);
         let mut c = ctx();
         c.servers.push(sleeper(Info { alias: "w8-ext".into(), install: i.name.clone(), ..Info::default() }));

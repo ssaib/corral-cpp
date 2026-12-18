@@ -57,7 +57,6 @@ pub struct Rule {
     pub ttl_min: Option<u32>,
 }
 
-#[allow(dead_code)] // API for the control room, not wired yet
 impl Rule {
     pub fn is_empty(&self) -> bool {
         !self.pin && self.ttl_min.is_none()
@@ -65,7 +64,6 @@ impl Rule {
 }
 
 /// Set the rule of model `id` in profile `prof` (an empty one goes).
-#[allow(dead_code)] // API for the control room, not wired yet
 pub fn set_rule(prof: &mut Profile, id: &str, rule: Rule) {
     if rule.is_empty() {
         prof.rules.remove(id);
@@ -76,7 +74,6 @@ pub fn set_rule(prof: &mut Profile, id: &str, rule: Rule) {
 
 /// The GPUs model `id` of a profile runs on: its preset's `device` and `ts` ("" = llama.cpp
 /// decides). None: no such model.
-#[allow(dead_code)] // API for the control room, not wired yet
 pub fn model_gpu(state: &State, prof: &Profile, id: &str) -> Option<(String, String)> {
     let e = prof.models.iter().find(|e| e.id == id)?;
     let p = entry_preset(state, e);
@@ -88,7 +85,6 @@ pub fn model_gpu(state: &State, prof: &Profile, id: &str) -> Option<(String, Str
 /// split `ts` (e.g. "3,1", "" = llama.cpp's): written into the preset the entry runs with (a named
 /// preset is shared with the model's other uses), taken by the router at its next start. Returns
 /// the preset's name.
-#[allow(dead_code)] // API for the control room, not wired yet
 pub fn set_model_gpu(state: &mut State, prof: &Profile, id: &str, device: &str, ts: &str) -> Result<String, String> {
     let e = prof
         .models
@@ -121,7 +117,14 @@ use Flag::{Opt, Toggle};
 pub static OPTS: &[Field] = &[
     fld("host", ["host", "host"], "router", "127.0.0.1", Opt("--host"), Free),
     fld("port", ["port", "porta"], "router", "8080", Opt("--port"), Free),
-    fld("api_key", ["API key", "API key"], "router", "", Opt("--api-key"), Free),
+    fld(
+        "api_key",
+        ["API keys (general, per client)", "API key (generale, per client)"],
+        "router",
+        "",
+        Opt("--api-key"),
+        Free,
+    ),
     fld(
         "models_max",
         ["models loaded together (0 = no limit)", "modelli caricati insieme (0 = nessun limite)"],
@@ -196,6 +199,17 @@ pub fn opts(p: &Profile) -> Preset {
     o
 }
 
+/// The profile's API keys: the general ones and each client's (see `preset::Keys`).
+pub fn keys(p: &Profile) -> preset::Keys {
+    preset::Keys::parse(&opts(p)["api_key"])
+}
+
+pub fn set_keys(p: &mut Profile, keys: &preset::Keys) {
+    let mut o = opts(p);
+    o.insert("api_key".into(), keys.value());
+    p.opts = opts_diff(&o);
+}
+
 /// Only what differs from the defaults (what a profile stores).
 pub fn opts_diff(o: &Preset) -> Preset {
     OPTS.iter().filter_map(|f| o.get(f.key).filter(|v| *v != f.default).map(|v| (f.key.into(), v.clone()))).collect()
@@ -233,8 +247,9 @@ pub fn entry_preset(state: &State, e: &Entry) -> Preset {
     if e.preset.is_empty() { preset::get_preset(state, m) } else { preset::get_named(state, m, &e.preset) }
 }
 
-/// Keys the router sets itself for each model (it would drop them anyway).
-const OWNED: [&str; 4] = ["host", "port", "alias", "api-key"];
+/// Keys the router sets itself for each model (it would drop them anyway); the keys are the
+/// router's: its models listen on the loopback behind it.
+const OWNED: [&str; 5] = ["host", "port", "alias", "api-key", "api-key-file"];
 
 /// The router's preset INI: a section per entry (its id) with the model and its preset's flags as
 /// `flag = value` (`= true` for a bare flag). The format has no quoting: ; # and newlines can't
@@ -594,6 +609,34 @@ mod tests {
         assert!(set_model_gpu(&mut state, &prof, "two", "CUDA0", "tre").is_err(), "not a split");
         assert!(set_model_gpu(&mut state, &prof, "nope", "", "").is_err());
         assert_eq!(model_gpu(&state, &prof, "nope"), None);
+    }
+
+    #[test]
+    fn a_profiles_keys_go_to_its_router_not_to_its_models() {
+        let key = "Abcdefghij0123456789Abcdefghij0123456789";
+        let mut prof = Profile::default();
+        let mut k = keys(&prof);
+        k.general.push("main".into());
+        k.clients.push(("phone".into(), key.into()));
+        set_keys(&mut prof, &k);
+        assert_eq!(keys(&prof), k);
+        let flags: Flags = ["--models-preset", "--api-key", "--api-key-file"].iter().map(|f| f.to_string()).collect();
+        let cmd = command(Path::new("srv"), Path::new("r.ini"), &prof, Some(&flags));
+        let file = server::flag_value(&cmd, "--api-key-file").unwrap();
+        assert!(fs::read_to_string(file).unwrap().contains(key));
+        assert!(!cmd.iter().any(|a| a.contains(key)), "{cmd:?}");
+        // a model's own preset keys stay out of the INI: the router holds the keys
+        let dir = std::env::temp_dir().join(format!("corral-router-keys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Keyed-Q4_K_M.gguf");
+        fs::write(&model, b"GGUF").unwrap();
+        let mut state = State::default();
+        let p: Preset = [("api_key".to_string(), "own".to_string())].into();
+        state.presets.entry(ps(&model)).or_default().insert("k".into(), p);
+        prof.models.push(Entry { id: "keyed".into(), model: ps(&model), preset: "k".into(), startup: false });
+        let text = ini(&state, &prof, Some(&flags)).unwrap();
+        assert!(!text.contains("api-key"), "{text}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -602,7 +602,7 @@ impl Screen for RepoScreen {
         if !std::mem::replace(&mut self.refreshed, true) {
             ctx.refresh_devices(); // what fits: with the memory free now (B19)
         }
-        self.live.update(ctx);
+        let moved = self.live.update(ctx);
         if self.guard.ready(ctx).is_some() {
             self.check_disk(ctx);
         }
@@ -622,14 +622,16 @@ impl Screen for RepoScreen {
                 }
             }
         }
+        // marked once known, and again when a server starts or stops meanwhile (the cursor stays)
         if let Some(rf) = &self.files
-            && !self.marked
+            && (!self.marked || moved)
             && ctx.devices_known()
         {
-            self.marked = true;
             let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
             let rec = hub::recommend_now(&rf.quants, &self.live.room.free, true, mm);
-            self.list = List::new(rec.unwrap_or(0));
+            if !std::mem::replace(&mut self.marked, true) {
+                self.list = List::new(rec.unwrap_or(0));
+            }
             self.list.mark = rec;
         }
         let Some(d) = self.dl.as_mut() else { return Act::None };
@@ -701,6 +703,8 @@ mod tests {
 
     #[test]
     fn the_running_servers_count_in_the_search() {
+        // before its sleeper starts: a test that adopts every server in run/ would stop it
+        let _servers = crate::fake::shared_servers();
         let mut c = ctx();
         c.hw.devs.push(Device { name: "Vulkan1".into(), ..gpu() });
         let m = crate::hub::models_dir().join("test__W8Room").join("W8Room-Q4_0.gguf");
@@ -729,5 +733,11 @@ mod tests {
         k.tick();
         let s = k.draw();
         assert!(s.contains("su 2 GPU") && s.contains("●"), "{s}");
+        // another server takes the VRAM meanwhile: no quant fits on the GPUs any more
+        for d in &mut k.ctx().hw.devs {
+            d.free = 1;
+        }
+        k.tick();
+        assert!(!k.draw().contains("●"), "{}", k.draw());
     }
 }

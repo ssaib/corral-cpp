@@ -236,6 +236,7 @@ pub struct Target {
     pub name: String,
     /// http://host:port
     pub base: String,
+    /// the API key setting: a key, or the general and the clients' keys (see `preset::Keys`)
     pub key: String,
     pub models: Vec<Served>,
 }
@@ -247,8 +248,28 @@ impl Target {
     fn usage(&self, u: &str) -> Option<&Served> {
         self.models.iter().find(|m| m.usage == u)
     }
+    /// The general key (the first one), or `none`.
     fn key_or(&self, none: &str) -> String {
-        if self.key.is_empty() { none.into() } else { self.key.clone() }
+        preset::Keys::parse(&self.key).general.first().cloned().unwrap_or_else(|| none.into())
+    }
+
+    /// The key export format `i` gets: its client's own key (a client key named after it), else
+    /// the general one ("" = none).
+    pub fn client_key(&self, i: usize) -> String {
+        let keys = preset::Keys::parse(&self.key);
+        let own = CLIENTS.get(i).and_then(|names| names.iter().find_map(|n| keys.of_client(n)));
+        own.or(keys.general.first().map(String::as_str)).unwrap_or_default().to_string()
+    }
+
+    /// The server asks for keys, and neither format `i`'s client nor everyone has one.
+    pub fn lacks_key(&self, i: usize) -> bool {
+        !self.key.trim().is_empty() && self.client_key(i).is_empty()
+    }
+
+    /// The same target as format `i`'s client sees it: with its key alone.
+    fn for_client(&self, i: usize) -> Target {
+        let (name, base, models) = (self.name.clone(), self.base.clone(), self.models.clone());
+        Target { name, base, key: self.client_key(i), models }
     }
 }
 
@@ -298,8 +319,22 @@ pub const FORMATS: [Text; 8] = [
 ];
 const KEY_VAR: &str = "CORRAL_API_KEY";
 
+/// The client names of each export format whose own key it uses (see `Target::client_key`):
+/// the first one is the name a new key gets.
+pub const CLIENTS: [&[&str]; 8] = [
+    &["opencode"],
+    &["qwen-code", "qwen"],
+    &["python"],
+    &["shell", "env", "variables", "variabili"],
+    &["open-webui"],
+    &["continue"],
+    &["cline", "roo", "cline-roo"],
+    &["aider"],
+];
+
 /// Export format `i` of `t`: (file name, where it goes, text).
 pub fn render(i: usize, t: &Target) -> (String, String, String) {
+    let t = &t.for_client(i);
     match i {
         0 => ("opencode.json".into(), opencode_where(), opencode(t)),
         1 => {
@@ -826,5 +861,37 @@ fn test_rerank(base: &str, key: &str, id: &str) -> Result<String, String> {
             "il documento giusto non è in cima: è un modello reranker? (uso = rerank)"
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GEN: &str = "Abcdefghij0123456789Abcdefghij0123456789";
+
+    fn target(key: &str) -> Target {
+        let models = vec![Served { id: "m".into(), ctx: 4096, usage: "chat".into(), ..Served::default() }];
+        Target { name: "p".into(), base: "http://127.0.0.1:8080".into(), key: key.into(), models }
+    }
+
+    #[test]
+    fn each_client_gets_its_own_key_else_the_general_one() {
+        let t = target(&format!("main,second,aider={GEN},Open WebUI=Zz{GEN}"));
+        assert_eq!(t.client_key(7), GEN, "aider");
+        assert_eq!(t.client_key(4), format!("Zz{GEN}"), "open-webui, by a looser spelling");
+        assert_eq!(t.client_key(5), "main", "continue: no key of its own");
+        let (_, _, aider) = render(7, &t);
+        assert!(aider.contains(GEN) && !aider.contains("main"), "{aider}");
+        let (_, _, owui) = render(4, &t);
+        assert!(owui.contains(&format!("OPENAI_API_KEY=Zz{GEN}")), "{owui}");
+        let (_, _, cont) = render(5, &t);
+        assert!(cont.contains("apiKey: \"main\"") && !cont.contains("second"), "one key, not the list: {cont}");
+        assert!(!t.lacks_key(5));
+        // clients only: one without a key of its own can't get in
+        let t = target(&format!("aider={GEN}"));
+        assert!(t.lacks_key(5) && !t.lacks_key(7));
+        assert!(render(5, &t).2.contains("not-needed"));
+        assert!(!target("").lacks_key(5), "no keys at all: any client gets in");
     }
 }
