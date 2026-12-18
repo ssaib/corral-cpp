@@ -2366,19 +2366,21 @@ fn bench_with_layers_on_auto_is_sized_first() {
     // no llama-fit-params to size the layers: refused, with what to do
     let err = crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap_err();
     assert!(err.contains("impostali nel preset"), "{err}");
+    // a llama-bench that fits by itself (b13435's help) gets the preset's margin
+    let help =
+        "  -fitt, --fit-target <MiB>   fit model to device memory with this margin per device in MiB (default: off)";
+    assert_eq!(crate::bench::self_fit(&p, help).unwrap(), ["-fitt", "1024"]);
+    p.insert("fit_target".into(), "512,256".into());
+    assert_eq!(crate::bench::self_fit(&p, help).unwrap(), ["-fitt", "512/256"]);
+    assert!(crate::bench::self_fit(&p, "-ngl N").is_none());
     // layers set: no sizing needed
     p.insert("ngl".into(), "20".into());
     assert_eq!(crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap(), ["-ngl", "20"]);
     #[cfg(unix)]
     {
-        // the fake fit-params moves layers to the CPU for a model bigger than its 11 GiB
-        let dir = common::BASE.parent().unwrap().join("w3-bench");
-        std::fs::create_dir_all(&dir).unwrap();
-        let big = dir.join("Big-Q4_K_M.gguf");
-        std::fs::write(&big, crate::fake::gguf(80, 0, 4096, 10)).unwrap();
-        let args = crate::bench::fitted_params(&crate::fake::install(), &big, &defaults(&big)).unwrap();
-        let ngl: u32 = args.windows(2).find(|w| w[0] == "-ngl").map(|w| w[1].parse().unwrap()).unwrap();
-        assert!(ngl < 80, "{args:?}");
+        // the fake tools answer --help with llama-server's flags, -fitt among them: llama-bench fits
+        let m = Path::new("/x/m.gguf");
+        assert_eq!(crate::bench::fitted_params(&crate::fake::install(), m, &defaults(m)).unwrap(), ["-fitt", "1024"]);
     }
 }
 

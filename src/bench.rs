@@ -5,7 +5,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,19 +82,26 @@ pub fn params(p: &Preset) -> Vec<String> {
     out
 }
 
-/// `params` for this computer. llama-bench has no auto-fit: with the layers on GPU left on auto it
-/// tries them all and runs out of memory on a model bigger than the VRAM. So llama-fit-params
-/// sizes them first (and, for MoE models, which experts stay in RAM). Blocking: about a second.
+/// `params` for this computer. With the layers on GPU left on auto an older llama-bench (no -fitt)
+/// tries them all and runs out of memory on a model bigger than the VRAM: then llama-fit-params
+/// sizes them first (and, for MoE models, which experts stay in RAM). A llama-bench with -fitt
+/// fits by itself, with the preset's margin. Blocking: about a second.
 #[allow(dead_code)] // API for the screens, not wired yet
 pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<String>, String> {
     let auto = matches!(p.get("ngl").map_or("", String::as_str), "" | "auto");
     if !auto || p.get("fit").is_some_and(|f| f == "off") {
         return Ok(params(p)); // the layers are set, or the server too would load them all
     }
+    let help = capture(Command::new(installs::binary(inst, "llama-bench")).arg("--help"), Duration::from_secs(20))
+        .map(|o| o.stdout + &o.stderr)
+        .unwrap_or_default();
+    if let Some(args) = self_fit(p, &help) {
+        return Ok(args);
+    }
     let refuse = |why: String| {
         trf!(
-            "layers on GPU on auto, which llama-bench can't size: {why} · set them in the preset",
-            "layer su GPU su auto, che llama-bench non sa dimensionare: {why} · impostali nel preset"
+            "layers on GPU on auto, which this llama-bench can't size: {why} · set them in the preset",
+            "layer su GPU su auto, che questo llama-bench non sa dimensionare: {why} · impostali nel preset"
         )
     };
     let fit = crate::preset::fit_params(inst, model, p).map_err(refuse)?;
@@ -103,6 +112,20 @@ pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<Str
     let mut fitted = p.clone();
     crate::preset::apply_fit(&mut fitted, &fit.fitted);
     Ok(params(&fitted))
+}
+
+/// `params` plus -fitt (the preset's margin, else llama.cpp's 1024 MiB) when llama-bench's `help`
+/// has it; None = it can't fit by itself.
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn self_fit(p: &Preset, help: &str) -> Option<Vec<String>> {
+    if !help.contains("--fit-target") {
+        return None;
+    }
+    // llama-bench separates per-device values with '/'
+    let margin = p.get("fit_target").filter(|v| !v.is_empty()).map_or("1024".to_string(), |v| v.replace(',', "/"));
+    let mut args = params(p);
+    args.extend(["-fitt".into(), margin]);
+    Some(args)
 }
 
 /// pp / tg tokens/s from llama-bench's `-o jsonl` lines.

@@ -159,6 +159,11 @@ mod tests {
                    --spec-draft-n-max N   tokens to draft";
         assert_eq!(spec_types(new), ["none", "ngram-cache", "ngram-simple", "ngram-map-k", "ngram-mod", "draft-mtp"]);
         assert_eq!(spec_types("--spec-type none,draft-simple,ngram-mod\n"), ["none", "draft-simple", "ngram-mod"]);
+        // llama-server b13435
+        let real = "--spec-type none,draft-simple,draft-eagle3,draft-mtp,ngram-simple,ngram-mod,ngram-cache\n\
+                    \x20                                       comma-separated list of types of speculative decoding to use (default:\n\
+                    \x20                                       none)\n";
+        assert_eq!(spec_types(real)[..4], ["none", "draft-simple", "draft-eagle3", "draft-mtp"]);
         let described = "--spec-type TYPE    speculative decoding type\n\
                          \x20                  (one of: {none, eagle3, ngram-simple})\n-x  other";
         assert_eq!(spec_types(described), ["none", "eagle3", "ngram-simple"]);
