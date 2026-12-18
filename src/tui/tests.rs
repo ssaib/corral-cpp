@@ -471,6 +471,7 @@ mod installs {
     #[test]
     fn release_download_and_install() {
         let _turn = release_turn();
+        remove_b9999(); // another test's, even one that failed
         fake::serve_release();
         let mut h = Harness::new(Box::new(Installs::new()), ctx());
         h.key(KeyCode::Char('r'));
@@ -498,10 +499,7 @@ mod installs {
             h.key(KeyCode::Char('u'));
             h.toasts().iter().any(|t| t.contains("già all'ultima release") || t.contains("controllo"))
         });
-        // the other tests that install b9999 start without it
-        for i in crate::installs::all_installs().into_iter().filter(|i| i.name.starts_with("rel-b9999-")) {
-            crate::installs::remove(&i).unwrap();
-        }
+        remove_b9999(); // the other tests that install b9999 start without it
     }
 
     #[test]
@@ -599,8 +597,10 @@ mod local_models {
         let m = model("Listed-Q4_K_M.gguf");
         let ctx = ctx();
         let mut h = Harness::new(Box::new(Models::new(&ctx)), ctx);
+        // only this one: the other tests' models in the folder could push it out of view
+        h.key(KeyCode::Char('/')).typed("Listed-Q4").key(KeyCode::Enter);
         h.tick_until(|h| h.draw().contains("Listed-Q4_K_M.gguf")); // the folders, read in the background
-        h.click_on("Listed-Q4_K_M.gguf").click_on("Listed-Q4_K_M.gguf");
+        h.key(KeyCode::Enter);
         assert!(h.title().starts_with("configura · Listed-Q4_K_M.gguf"), "{}", h.title());
         h.key(KeyCode::Esc);
         h.key(KeyCode::Char('p'));
@@ -656,6 +656,14 @@ pub static RELEASE_B9999: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn release_turn() -> std::sync::MutexGuard<'static, ()> {
     RELEASE_B9999.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove the b9999 releases a test installed (or left behind when it failed): the tests that
+/// install it expect a system without it.
+pub fn remove_b9999() {
+    for i in crate::installs::all_installs().into_iter().filter(|i| i.name.starts_with("rel-b9999-")) {
+        let _ = crate::installs::remove(&i);
+    }
 }
 
 /// The tests that import the fake llama.cpp's folder take turns too: it's the same install for
@@ -800,12 +808,13 @@ mod multi_model {
     fn profile_edit_export_launch_and_router_dashboard() {
         let (ctx, _m) = super::servers::served("Routed-Q4_K_M.gguf", "");
         let mut h = Harness::new(Box::new(Profiles::new()), ctx);
-        h.key(KeyCode::Char('n')).typed("squadra").key(KeyCode::Enter);
-        assert!(h.app.ctx.state.routers.contains_key("squadra"), "{:?}", h.toasts());
+        // a name no other test uses: the CLI tests stop their servers by alias, whoever started them
+        h.key(KeyCode::Char('n')).typed("squadra-mm").key(KeyCode::Enter);
+        assert!(h.app.ctx.state.routers.contains_key("squadra-mm"), "{:?}", h.toasts());
         if h.depth() == 1 {
             h.key(KeyCode::Enter);
         }
-        assert_eq!(h.title(), "squadra");
+        assert_eq!(h.title(), "squadra-mm");
         h.key(KeyCode::Char('n'));
         assert!(h.modal_open());
         // other tests' models share the folder: scroll until this one shows
@@ -819,7 +828,7 @@ mod multi_model {
         if h.modal_open() {
             h.key(KeyCode::Enter); // a click on the row already selected (the first, if it sorts first) picks it
         }
-        assert_eq!(h.app.ctx.state.routers["squadra"].models.len(), 1, "{}", h.draw());
+        assert_eq!(h.app.ctx.state.routers["squadra-mm"].models.len(), 1, "{}", h.draw());
         // the model's actions: its preset, its id, when it loads
         h.key(KeyCode::Home).key(KeyCode::Enter);
         if h.modal_open() {
@@ -842,7 +851,7 @@ mod multi_model {
         h.key(KeyCode::PageDown).key(KeyCode::PageUp).key(KeyCode::Char('c')).key(KeyCode::Char('w'));
         h.key(KeyCode::Char('t')); // nothing running: says so
         h.key(KeyCode::Esc);
-        assert_eq!(h.title(), "squadra");
+        assert_eq!(h.title(), "squadra-mm");
         // start it: the router's dashboard with its models
         h.key(KeyCode::Char('a'));
         h.tick_until(|h| h.app.ctx.servers.first().is_some_and(|s| s.dash.m.health == "ok"));
@@ -1588,14 +1597,14 @@ mod last_flows {
             m
         };
         let fg = add(&mut state, "Fg-Q4_K_M.gguf", "Fg", "");
-        add(&mut state, "CrashCli-Q4_K_M.gguf", "crash-cli", "");
+        add(&mut state, "Crasher-Q4_K_M.gguf", "crash-cli", ""); // not "…Cli-Q4…": another test starts "Cli-Q4"
         add(&mut state, "Lending-Q4_K_M.gguf", "lending", "some-host");
         let entry = crate::router::Entry { id: "fg".into(), model: ps(&fg), preset: String::new(), startup: true };
         let mut profile = crate::router::Profile { models: vec![entry], ..Default::default() };
         profile.opts.insert("port".into(), free_port());
         state.routers.insert("gruppo".into(), profile);
         crate::common::save_state(&state).unwrap();
-        assert_eq!(run(&["start", "CrashCli"]), Some(ExitCode::FAILURE), "it ends before it's ready");
+        assert_eq!(run(&["start", "Crasher"]), Some(ExitCode::FAILURE), "it ends before it's ready");
         assert_eq!(run(&["start", "Lending"]), Some(ExitCode::FAILURE), "other hosts' GPUs want --foreground");
         assert_eq!(run(&["start", "Q4_K_M"]), Some(ExitCode::FAILURE), "more than one model matches");
         // in the foreground: until the server ends (here: `corral stop` from another thread)
@@ -1681,6 +1690,7 @@ mod last_flows {
     #[test]
     fn updating_a_release_and_a_source_install() {
         let _turn = super::release_turn();
+        super::remove_b9999(); // another test's, even one that failed: here the update installs it
         fake::serve_release();
         let variant = if cfg!(windows) { "cpu" } else { "vulkan" };
         // an older release of the same variant, and a source build
@@ -1717,6 +1727,7 @@ mod last_flows {
         h.tick_until(|h| h.draw().contains("✖ git fetch"));
         h.key(KeyCode::Esc);
         let _ = installs::remove(&src);
+        super::remove_b9999(); // the other tests that install b9999 start without it
     }
 
     #[test]
@@ -1929,6 +1940,7 @@ mod interface {
         let ctx1 = ctx();
         let models = crate::tui::models::Models::new(&ctx1);
         h.app.apply(Act::Push(Box::new(models)));
+        h.key(KeyCode::Char('/')).typed("Twice-Q4").key(KeyCode::Enter); // the other tests' models could hide it
         h.tick_until(|h| h.find("Twice-Q4_K_M.gguf").is_some());
         assert!(h.draw().contains("● :"), "{}", h.draw());
         stop(&mut h);
