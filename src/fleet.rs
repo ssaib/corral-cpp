@@ -7,7 +7,8 @@
 //!
 //! * `snapshot(&servers, &state) -> Fleet`: no I/O, from what each `Server`'s poller already
 //!   read (call it every frame). `probe(&server::running_now(), &state) -> Fleet`: the same for
-//!   a one-shot command (`corral ps`, `top`, `status --prom`), blocking, ~2 s per server at most.
+//!   a one-shot command (`corral ps`, `top`, `status --prom`), blocking, ~2 s per server at most;
+//!   there a server's key is its pid, so `top` can match the items of two probes.
 //!   A `Fleet` is `items` in tree order (a router, then its models: `Item::parent`), `devices`
 //!   (this computer's GPUs and RAM, with the items that hold memory there) and totals; it
 //!   serializes to JSON for `--json` (`Fleet::json`). Every number that isn't known is None ("n/a"
@@ -573,14 +574,15 @@ pub fn probe(runs: &[RunFile], state: &crate::common::State) -> Fleet {
     let now = Instant::now();
     let sample = crate::gpu::sample();
     let mut items = vec![];
-    for (n, r) in runs.iter().enumerate() {
+    for r in runs {
         let mut dash = Dashboard::new(r.info.clone(), r.log.clone());
         let age = std::time::Duration::from_secs(unix_now().saturating_sub(r.started));
         dash.t0 = now.checked_sub(age).unwrap_or(now);
         dash.metrics(crate::server::probe_metrics(r, &sample));
         let preset = r.info.preset().to_string();
         let o = Observed {
-            id: n as u64 + 1,
+            // the pid: the keys stay the same from one probe to the next (`corral top`)
+            id: r.pid as u64,
             pid: r.pid,
             host: "",
             dash: &dash,
@@ -779,6 +781,7 @@ mod tests {
         let run = RunFile { pid: pid.parse().unwrap(), base, info: info("real", true), ..RunFile::default() };
         let f = probe(&[run], &crate::common::State::default());
         eprintln!("{}", serde_json::to_string_pretty(&f.json()).unwrap());
+        assert_eq!(f.items[0].key, pid, "keyed by its pid: the same in the next probe");
         let loaded: Vec<&Item> = f.items.iter().filter(|i| i.kind == Kind::Model && i.state == State::Ready).collect();
         assert!(!loaded.is_empty());
         for i in loaded {
