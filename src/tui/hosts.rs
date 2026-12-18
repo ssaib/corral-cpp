@@ -9,7 +9,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, answer};
 use crate::common::*;
 use crate::remote::{self, Link, Models, Problem, Running, Status};
 use crate::server::Server;
@@ -126,16 +126,6 @@ enum Row {
     Server(Box<Running>),
     Profile(remote::Profile),
     Model(remote::Model),
-}
-
-/// The answer of a one-shot task once it's there (the task is then over).
-fn answer<T: Send + 'static>(task: &mut Option<Task<T>>) -> Option<T> {
-    let t = task.as_mut()?;
-    let out = t.poll().pop();
-    if out.is_some() || t.done {
-        *task = None;
-    }
-    out
 }
 
 pub struct Host {

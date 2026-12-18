@@ -108,6 +108,7 @@ impl Screen for Splash {
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
+        animate(); // the shimmer moves: keep the fast frame rate
         let t = self.t0.elapsed().as_secs_f64();
         let rows = title_rows();
         let logo_w = (len(&rows[0]) + 4 + len(LLAMA[0])) as u16;

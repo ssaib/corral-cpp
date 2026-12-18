@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
 use super::models::Models;
 use super::tune;
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, agent, hf, hosts, installs, logs, news, router};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, agent, answer, hf, hosts, installs, logs, news, router};
 use crate::common::*;
 use crate::installs as inst;
 use crate::lang::{Text, pick};
@@ -154,8 +154,8 @@ fn item_count() -> usize {
     items().count()
 }
 
-/// The numbers the cards show, read when the menu comes back on top (reading them every frame
-/// would walk the model folders 12 times a second).
+/// The numbers the cards show, read in the background when the menu comes back on top (the model
+/// folders can be slow to walk: never on the UI thread).
 struct Counts {
     models: usize,
     installs: usize,
@@ -166,13 +166,13 @@ struct Counts {
 }
 
 impl Counts {
-    fn read(ctx: &Ctx) -> Self {
+    fn read(state: &State) -> Self {
         Self {
-            models: models::scan(&ctx.state).len(),
+            models: models::scan(state).len(),
             installs: inst::all_installs().len(),
             hosts: crate::remote::config_hosts().len(),
             logs: log_files().len(),
-            news: crate::news::unseen(ctx.state.news_seen),
+            news: crate::news::unseen(state.news_seen),
             hf_token: crate::hub::token().is_some(),
         }
     }
@@ -185,9 +185,12 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 pub struct Menu {
     pub sel: usize,
-    cards: Vec<Rect>, // where each card was drawn (empty = not on screen)
-    counts: Option<Counts>,
-    picks: Vec<PathBuf>, // models offered by the "ottimizza" chooser
+    cards: Vec<Rect>,       // where each card was drawn (empty = not on screen)
+    counts: Option<Counts>, // the last ones read (None = never yet)
+    counting: Option<Task<Counts>>,
+    stale: bool,                                // read the counts again
+    choosing: Option<Task<Vec<models::Local>>>, // the models for the "ottimizza" chooser, being found
+    picks: Vec<PathBuf>,                        // models offered by the "ottimizza" chooser
     first_run_checked: bool,
     after_splash: bool,
 }
@@ -198,6 +201,9 @@ impl Menu {
             sel: 0,
             cards: vec![Rect::default(); item_count()],
             counts: None,
+            counting: None,
+            stale: true,
+            choosing: None,
             picks: vec![],
             first_run_checked: false,
             after_splash: true,
@@ -223,7 +229,7 @@ impl Menu {
             'c' => Act::Push(Box::new(hf::Search::new())),
             's' => Act::Push(Box::new(hf::Search::suggest(ctx))),
             'n' => {
-                self.counts = None; // the news count goes back to 0 once seen
+                self.stale = true; // the news count goes back to 0 once seen
                 Act::Push(Box::new(news::News::new(ctx)))
             }
             'v' => Act::Push(Box::new(crate::tui::dashboard::Servers::new())),
@@ -233,9 +239,15 @@ impl Menu {
         }
     }
 
-    /// "ottimizza" first asks which model (the last one used is preselected).
+    /// "ottimizza" first asks which model (the last one used is preselected): find them first.
     fn choose_model(&mut self, ctx: &mut Ctx) {
-        let found = models::scan(&ctx.state);
+        if self.choosing.is_none() {
+            let state = ctx.state.clone();
+            self.choosing = Some(Task::once(move || models::scan(&state)));
+        }
+    }
+
+    fn offer_models(&mut self, found: Vec<models::Local>, ctx: &mut Ctx) {
         if found.is_empty() {
             return ctx.toast(
                 tr!(
@@ -245,16 +257,12 @@ impl Menu {
                 WARN,
             );
         }
-        let rows = found
-            .iter()
-            .map(|m| vec![cell(fname(&ps(&m.path)).to_string()), sp(size(m.size), st(DIM)), sp(m.source, st(DIM))])
-            .collect();
+        let items: Vec<Choice> = found.iter().map(|m| (m.path.clone(), m.size, sp(m.source, st(DIM)))).collect();
         let last = ctx.state.last_model.clone();
         let sel = found.iter().position(|m| Some(ps(&m.path)) == last).unwrap_or(0);
         self.picks = found.into_iter().map(|m| m.path).collect();
         let title = tr!("optimize · which model?", "ottimizza · quale modello?");
-        let head = [tr!("model", "modello"), tr!("size", "dimensione"), tr!("source", "fonte")];
-        ctx.ask("tune", Modal::choose(title, &head, rows, sel));
+        ctx.ask("tune", model_picker(title, tr!("source", "fonte"), &items, sel));
     }
 
     /// What a card says under its description: a live count, or what's missing.
@@ -266,14 +274,18 @@ impl Menu {
             'a' | 'm' | 'o' if no_install => (tr!("needs llama.cpp (i)", "serve llama.cpp (i)").into(), WARN),
             'a' | 'o' if n.models == 0 => (tr!("no local models", "nessun modello locale").into(), WARN),
             'a' => (format!("● {}", count(n.models, tr!("model", "modello"), tr!("models", "modelli"))), OK),
+            'o' if self.choosing.is_some() => (format!("{} {}", spinner(), tr!("models…", "modelli…")), DIM),
             'o' => (tr!("estimate + benchmark", "stima + benchmark").into(), CYAN),
             'c' if n.hf_token => (tr!("✓ HF token", "✓ token HF").into(), OK),
             'c' => (tr!("no token: public ones", "senza token: pubblici").into(), DIM),
             's' if !ctx.hw.ready() => (format!("{} {}", spinner(), tr!("detecting the GPU…", "rilevo la GPU…")), DIM),
             's' if ctx.hw.budget() == 0 => (trf!("CPU only · {} RAM", "solo CPU · {} RAM", size(ctx.hw.ram)), CYAN),
             's' => (trf!("for {} of VRAM", "per {} di VRAM", size(ctx.hw.budget())), CYAN),
-            'v' if ctx.servers.is_empty() => (tr!("none running", "nessuno attivo").into(), DIM),
-            'v' => (format!("● {} attivi", ctx.servers.len()), OK),
+            // the running ones only: the list also keeps those that ended (B34)
+            'v' => match ctx.servers.iter().filter(|s| s.running()).count() {
+                0 => (tr!("none running", "nessuno attivo").into(), DIM),
+                up => (trf!("● {up} running", "● {up} attivi"), OK),
+            },
             'm' => (count(ctx.state.routers.len(), tr!("profile", "profilo"), tr!("profiles", "profili")), DIM),
             'g' => ("OpenCode · Qwen · Python".into(), DIM),
             'h' => (count(n.hosts, tr!("ssh host", "host ssh"), tr!("ssh hosts", "host ssh")), DIM),
@@ -502,8 +514,15 @@ impl Screen for Menu {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
-        if self.counts.is_none() {
-            self.counts = Some(Counts::read(ctx));
+        if std::mem::take(&mut self.stale) {
+            let state = ctx.state.clone();
+            self.counting = Some(Task::once(move || Counts::read(&state)));
+        }
+        if let Some(c) = answer(&mut self.counting) {
+            self.counts = Some(c);
+        }
+        if let Some(found) = answer(&mut self.choosing) {
+            self.offer_models(found, ctx);
         }
         // first run: offer the llama.cpp checkout next to the data dir, else the installs screen
         if self.first_run_checked || ctx.hw.step == 0 {
@@ -525,7 +544,7 @@ impl Screen for Menu {
     }
 
     fn resume(&mut self, ctx: &mut Ctx) {
-        self.counts = None; // models, installs, logs may have changed on the screen that closed
+        self.stale = true; // models, installs, logs may have changed on the screen that closed
         if std::mem::take(&mut self.after_splash) {
             return; // the splash just did the detection
         }
@@ -543,7 +562,7 @@ impl Menu {
                 ctx.toast(trf!("✓ imported {}", "✓ importata {}", i.name), OK);
                 ctx.state.install = Some(i.name);
                 ctx.save();
-                self.counts = None;
+                self.stale = true;
                 ctx.reload_hw();
             }
             Err(e) => ctx.error(e),

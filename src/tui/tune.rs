@@ -10,7 +10,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{BorderType, Paragraph, Wrap};
 
-use super::widgets::{Modal, bar, block, click, key, panel, spinner, wrapped};
+use super::widgets::{Modal, bar, block, click, command_height, command_panel, key, masked, spinner, wrapped};
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, config};
 use crate::common::*;
 use crate::installs::{self, Install};
@@ -58,6 +58,7 @@ pub struct Tune {
     last: String,
     cards: Vec<Rect>,
     launch_after_save: bool,
+    warned: bool, // the first tick: fresh VRAM figures, a word on the other servers
 }
 
 impl Tune {
@@ -74,6 +75,7 @@ impl Tune {
             last: String::new(),
             cards: vec![],
             launch_after_save: false,
+            warned: false,
         };
         t.plan(ctx);
         t.run();
@@ -116,10 +118,10 @@ impl Tune {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let model = self.model.clone();
-        let plans: Vec<Plan> = self.rows.iter().map(|r| r.plan.clone()).collect();
+        let plans: Vec<(&'static str, Plan)> = self.rows.iter().map(|r| (r.tier.name(), r.plan.clone())).collect();
         let layers = self.gguf.as_ref().map_or(0, |g| g.layers);
         self.task = Some(Task::spawn(move |tx| {
-            for (i, plan) in plans.iter().enumerate() {
+            for (i, (name, plan)) in plans.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -132,7 +134,7 @@ impl Tune {
                 let mut progress = |l: String| {
                     let _ = tx.send(Msg::Line(l));
                 };
-                let rec = bench::measure(&inst, &model, &bench::params(&p), &cancel, &mut progress);
+                let rec = bench::measure_preset(&inst, &model, name, &p, &cancel, &mut progress);
                 let _ = tx.send(Msg::Measured(i, rec.map(|r| (r.pp, r.tg))));
             }
         }));
@@ -194,10 +196,7 @@ impl Tune {
         let Some(i) = &ctx.hw.inst else { return "—".into() };
         let p = &self.rows[self.sel].preset;
         let cmd = shell_join(&preset::build_cmd(&installs::server(i), &self.model, p, None));
-        match p.get("api_key") {
-            Some(k) if !k.is_empty() => cmd.replace(k.as_str(), "•••"),
-            _ => cmd,
-        }
+        masked(&cmd, &[p.get("api_key").map_or("", |k| k.as_str())])
     }
 
     fn header(&self, ctx: &Ctx) -> Vec<Line<'static>> {
@@ -338,8 +337,7 @@ impl Screen for Tune {
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
-        let cmd = short(&self.command(ctx));
-        let cmd_rows = wrapped(&[Line::from(cmd.as_str())], area.width.saturating_sub(4)).min(5);
+        let cmd = self.command(ctx);
         // the cards as tall as the longest one, the command right under them
         let card_w = area.width.saturating_sub(2) / 3;
         let text_w = card_w.saturating_sub(4);
@@ -347,7 +345,7 @@ impl Screen for Tune {
         let [head, cards, cmd_area, _] = Layout::vertical([
             Constraint::Length(4),
             Constraint::Length(card_rows + 2),
-            Constraint::Length(cmd_rows + 2),
+            Constraint::Length(command_height(&cmd, area.width, 5)),
             Constraint::Fill(1),
         ])
         .areas(area);
@@ -367,11 +365,14 @@ impl Screen for Tune {
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(blk), *slot);
         }
         let title = trf!("command · {}", "comando · {}", self.rows[self.sel].tier.name());
-        let p = Paragraph::new(sp(cmd, st(LOAD))).wrap(Wrap { trim: false }).block(panel(&title, DIM));
-        f.render_widget(p, cmd_area);
+        command_panel(f, cmd_area, &title, &cmd);
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if let Ev::Answer(config::ALREADY, Answer::Pick(i)) = ev {
+            let p = self.rows[self.sel].preset.clone();
+            return config::on_already(ctx, *i, &self.model, &p);
+        }
         if let Ev::Answer("replace", a) = ev {
             if *a != Answer::Yes {
                 return Act::None;
@@ -405,7 +406,11 @@ impl Screen for Tune {
         Act::None
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) -> Act {
+    fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.warned, true) {
+            ctx.refresh_devices();
+            warn_others(ctx);
+        }
         let Some(t) = self.task.as_mut() else { return Act::None };
         let msgs = t.poll();
         let done = t.done;
@@ -451,12 +456,18 @@ impl Tune {
             return Act::None;
         }
         let p = self.rows[self.sel].preset.clone();
-        match config::launch(ctx, &self.model, &p) {
-            Ok(s) => Act::Push(s),
-            Err(e) => {
-                ctx.error(e);
-                Act::None
-            }
-        }
+        config::start(ctx, &self.model, &p)
+    }
+}
+
+/// Measuring with other servers running here: they hold VRAM and share the GPU (B19).
+pub(crate) fn warn_others(ctx: &mut Ctx) {
+    let n = ctx.others_running(None);
+    if n > 0 {
+        let msg = trf!(
+            "⚠ {n} other server(s) running here: they use VRAM and the GPU, the results come out lower",
+            "⚠ {n} altri server attivi qui: usano VRAM e GPU, i risultati vengono più bassi"
+        );
+        ctx.toast(msg, WARN);
     }
 }
