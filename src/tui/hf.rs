@@ -1,6 +1,6 @@
 //! Hugging Face: search / suggestions, then quant + mmproj choice and the download.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,8 +14,133 @@ use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Fetch, Key, Screen, Task};
 use crate::common::*;
 use crate::hub::{self, OVERHEAD, Repo, RepoFiles};
+use crate::server::Server;
 
 type Found = Result<Vec<(&'static str, Repo)>, String>;
+
+// -- what fits now (B19) -----------------------------------------------------------------------------
+
+/// The memory a new model is sized with: free now on each GPU (llama.cpp spreads a model over all
+/// of them by default, so they add up), the RAM available, and what the servers running here hold
+/// (what stopping each would give back).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Room {
+    /// bytes free per GPU
+    pub free: Vec<u64>,
+    pub ram: u64,
+    /// (name, bytes) per server running here
+    pub held: Vec<(String, u64)>,
+}
+
+/// The GPUs' free memory, the RAM, and each server's (id, running, VRAM): when it changes, `Room`
+/// is read again.
+type RoomKey = (Vec<u64>, u64, Vec<(u64, bool, Option<u64>)>);
+
+/// What a running server holds: its VRAM as measured (NVIDIA), else the size of its model files
+/// (a router: of the models it has loaded).
+fn held_by(ctx: &Ctx, s: &Server) -> u64 {
+    if let Some(mib) = s.dash.m.vram.filter(|&v| v > 0) {
+        return mib << 20;
+    }
+    let size = |m: &str| if m.is_empty() { 0 } else { crate::preset::model_size(Path::new(m)) };
+    let info = &s.dash.info;
+    if !info.router {
+        return size(&info.model) + size(&info.mmproj);
+    }
+    let loaded = |id: &str| s.dash.m.models.iter().any(|m| m.id == id && m.state == "loaded");
+    let entries = ctx.state.routers.get(&info.alias).map_or(&[][..], |p| &p.models);
+    entries.iter().filter(|e| loaded(&e.id)).map(|e| size(&e.model)).sum()
+}
+
+impl Room {
+    /// Reads the sizes of the running servers' files: call it when they change, not every frame.
+    pub fn now(ctx: &Ctx) -> Self {
+        let held = ctx
+            .servers
+            .iter()
+            .filter(|s| s.running() && s.host().is_none())
+            .map(|s| (s.dash.alias().to_string(), held_by(ctx, s)))
+            .collect();
+        Self { free: ctx.hw.devs.iter().map(|d| d.free << 20).collect(), ram: ctx.hw.ram, held }
+    }
+
+    /// What tells whether `now` would say something else: the GPUs' free memory and the servers.
+    pub fn key(ctx: &Ctx) -> RoomKey {
+        let servers = ctx.servers.iter().map(|s| (s.id, s.running(), s.dash.m.vram)).collect();
+        (ctx.hw.devs.iter().map(|d| d.free).collect(), ctx.hw.ram, servers)
+    }
+
+    pub fn budget(&self) -> u64 {
+        hub::budget(&self.free, true)
+    }
+
+    fn held_total(&self) -> u64 {
+        self.held.iter().map(|h| h.1).sum()
+    }
+
+    /// Too big even with every server here stopped.
+    pub fn too_big(&self, need: u64) -> bool {
+        hub::too_big(need, self.budget() + self.held_total(), self.ram)
+    }
+
+    /// Where a model needing `need` bytes runs now, next to what's running; when it fits on the
+    /// GPUs only once some servers stop, which (the fewest, the biggest first).
+    pub fn label(&self, need: u64) -> (String, u32) {
+        let (label, color) = hub::fits_now(need, &self.free, true, self.ram);
+        if color == OK || self.held.is_empty() {
+            return (label.into(), color);
+        }
+        let mut held = self.held.clone();
+        held.sort_by_key(|h| std::cmp::Reverse(h.1));
+        let (mut freed, mut names) = (0, vec![]);
+        for (name, bytes) in held {
+            freed += bytes;
+            names.push(name);
+            if need <= self.budget() + freed {
+                let who = names.join(", ");
+                return (trf!("GPU after stopping {who}", "GPU fermando {who}"), SLOT);
+            }
+        }
+        (label.into(), color)
+    }
+
+    /// The line above the lists: free memory now, and that it's next to the running models.
+    pub fn summary(&self) -> String {
+        let gpus = match self.free.len() {
+            0 => tr!("no GPU", "nessuna GPU").to_string(),
+            1 => trf!("{} of VRAM free", "VRAM libera {}", size(self.budget())),
+            n => trf!("{} of VRAM free on {n} GPUs", "VRAM libera {} su {n} GPU", size(self.budget())),
+        };
+        let ram = trf!("{} of RAM available", "RAM disponibile {}", size(self.ram));
+        match self.held.len() {
+            0 => format!("{gpus} · {ram}"),
+            n => trf!(
+                "{gpus} · {ram} · next to the {n} models running here",
+                "{gpus} · {ram} · accanto ai {n} modelli attivi qui"
+            ),
+        }
+    }
+}
+
+/// A screen's `Room`, read again when the GPUs or the servers change.
+#[derive(Default)]
+pub(crate) struct Live {
+    pub room: Room,
+    key: Option<RoomKey>,
+}
+
+impl Live {
+    /// Call from `tick`; true = it changed.
+    pub fn update(&mut self, ctx: &Ctx) -> bool {
+        let k = Room::key(ctx);
+        if self.key.as_ref() == Some(&k) {
+            return false;
+        }
+        self.key = Some(k);
+        let room = Room::now(ctx);
+        std::mem::replace(&mut self.room, room) != self.room
+    }
+}
 
 pub struct Search {
     suggest: bool,
@@ -28,6 +153,7 @@ pub struct Search {
     /// the suggestions wait for the free VRAM read again (other servers may hold some now)
     wait_hw: bool,
     refreshed: bool,
+    live: Live,
 }
 
 impl Search {
@@ -42,6 +168,7 @@ impl Search {
             shown: String::new(),
             wait_hw: false,
             refreshed: false,
+            live: Live::default(),
         }
     }
 
@@ -104,13 +231,12 @@ impl Screen for Search {
             }
             self.input.draw(f, inner, self.typing);
         }
-        let (budget, ram) = (ctx.hw.budget(), ctx.hw.ram);
+        let room = &self.live.room;
         let mut l = vec![Line::from(sp(
             trf!(
-                "{} of VRAM free · {} of RAM available · 'Q4 on' = where the Q4_K_M version fits",
-                "VRAM libera {} · RAM disponibile {} · 'Q4 su' = dove sta la versione Q4_K_M",
-                size(budget),
-                size(ram)
+                "{} · 'Q4 on' = where the Q4_K_M version fits",
+                "{} · 'Q4 su' = dove sta la versione Q4_K_M",
+                room.summary()
             ),
             st(DIM),
         ))];
@@ -133,7 +259,7 @@ impl Screen for Search {
             .results
             .iter()
             .map(|(cat, m)| {
-                let (fit, color) = hub::repo_need(m).map_or(("?", DIM), |n| hub::fit_label(n, budget, ram));
+                let (fit, color) = hub::repo_need(m).map_or(("?".to_string(), DIM), |n| room.label(n));
                 let mut row = if self.suggest { vec![sp(*cat, st(SLOT))] } else { vec![] };
                 row.extend([
                     sp(m.id.clone(), bold(FG)),
@@ -197,9 +323,10 @@ impl Screen for Search {
         if !std::mem::replace(&mut self.refreshed, true) {
             ctx.refresh_devices(); // what fits: with the VRAM free now (B19)
         }
+        self.live.update(ctx);
         if self.wait_hw && ctx.devices_known() {
             self.wait_hw = false;
-            let (budget, ram) = (ctx.hw.budget(), ctx.hw.ram);
+            let (budget, ram) = (self.live.room.budget(), self.live.room.ram);
             self.task = Some(Task::once(move || hub::suggest(budget, ram)));
         }
         if let Some(t) = self.task.as_mut()
@@ -242,6 +369,11 @@ pub struct RepoScreen {
     quant: usize,
     mmproj: Option<usize>,
     dl: Option<Download>,
+    live: Live,
+    refreshed: bool,
+    /// the recommended quant is marked once both the files and the free memory are known
+    marked: bool,
+    guard: super::models::Guard,
 }
 
 impl RepoScreen {
@@ -256,6 +388,10 @@ impl RepoScreen {
             quant: 0,
             mmproj: None,
             dl: None,
+            live: Live::default(),
+            refreshed: false,
+            marked: false,
+            guard: Default::default(),
         }
     }
 
@@ -265,8 +401,25 @@ impl RepoScreen {
     }
 
     fn check_disk(&mut self, ctx: &mut Ctx) {
-        let total: u64 = self.todo().iter().map(|f| f.1).sum();
         let dest = hub::repo_dir(&self.repo);
+        // downloading a file again over the one a server has open (an update): not while it runs
+        let users: Vec<(u64, String)> = self
+            .todo()
+            .iter()
+            .map(|f| hub::local(&dest, &f.0))
+            .filter(|p| p.exists())
+            .flat_map(|p| super::models::model_users(ctx, &p))
+            .fold(vec![], |mut v, u| {
+                if !v.contains(&u) {
+                    v.push(u);
+                }
+                v
+            });
+        let what = self.todo().first().map_or(String::new(), |f| fname(&f.0).to_string());
+        if !self.guard.free(ctx, &what, users, "download") {
+            return;
+        }
+        let total: u64 = self.todo().iter().map(|f| f.1).sum();
         let _ = std::fs::create_dir_all(&dest);
         match disk_free(&dest) {
             Some(free) if total > free => ctx.ask(
@@ -344,13 +497,13 @@ impl Screen for RepoScreen {
         let dl_h = if self.dl.is_some() { 7 } else { 0 };
         let [info, table, dl] =
             Layout::vertical([Constraint::Length(2), Constraint::Fill(1), Constraint::Length(dl_h)]).areas(area);
-        let budget = ctx.hw.budget();
+        let room = &self.live.room;
         let mm_size = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
         let mut l = vec![Line::from(sp(
             trf!(
-                "{} of VRAM free · estimate = file{} + {} (KV ~8k ctx)",
-                "VRAM libera {} · stima = file{} + {} (KV ~8k ctx)",
-                size(budget),
+                "{} · estimate = file{} + {} (KV ~8k ctx)",
+                "{} · stima = file{} + {} (KV ~8k ctx)",
+                room.summary(),
                 if rf.mmprojs.is_empty() { "" } else { " + mmproj" },
                 size(OVERHEAD)
             ),
@@ -369,7 +522,7 @@ impl Screen for RepoScreen {
             .iter()
             .map(|q| {
                 let need = q.size + mm_size + OVERHEAD;
-                let (label, color) = hub::fit_label(need, budget, ctx.hw.ram);
+                let (label, color) = room.label(need);
                 let parts = if q.files.len() > 1 { trf!("{} parts", "{} parti", q.files.len()) } else { String::new() };
                 vec![
                     sp(q.quant.clone(), bold(FG)),
@@ -392,6 +545,9 @@ impl Screen for RepoScreen {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if self.guard.on(ev, ctx) {
+            return Act::None;
+        }
         match ev {
             Ev::Answer("mmproj", Answer::Pick(i)) => {
                 let n = self.files.as_ref().map_or(0, |r| r.mmprojs.len());
@@ -443,6 +599,23 @@ impl Screen for RepoScreen {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.refreshed, true) {
+            ctx.refresh_devices(); // what fits: with the memory free now (B19)
+        }
+        self.live.update(ctx);
+        if self.guard.ready(ctx).is_some() {
+            self.check_disk(ctx);
+        }
+        if let Some(rf) = &self.files
+            && !self.marked
+            && ctx.devices_known()
+        {
+            self.marked = true;
+            let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
+            let rec = hub::recommend_now(&rf.quants, &self.live.room.free, true, mm);
+            self.list = List::new(rec.unwrap_or(0));
+            self.list.mark = rec;
+        }
         if let Some(t) = self.task.as_mut()
             && let Some(r) = t.poll().pop()
         {
@@ -451,10 +624,6 @@ impl Screen for RepoScreen {
                 Ok(rf) => {
                     let names: Vec<&String> = rf.mmprojs.iter().map(|m| &m.0).collect();
                     self.mm_default = hub::best_mmproj(&names);
-                    let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
-                    let rec = hub::recommend(&rf.quants, ctx.hw.budget(), mm);
-                    self.list = List::new(rec.unwrap_or(0));
-                    self.list.mark = rec;
                     self.files = Some(rf);
                 }
                 Err(e) => {

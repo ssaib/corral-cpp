@@ -155,12 +155,10 @@ pub fn parts(p: &Path) -> Vec<PathBuf> {
 
 /// Flags of llama-server (and keys of a router's INI, the same without dashes) whose value is a
 /// model file; a LoRA can carry ":scale" and come in a comma-separated list.
-#[allow(dead_code)] // API for the screens, not wired yet
 const MODEL_FLAGS: &[&str] =
     &["m", "model", "mm", "mmproj", "md", "model-draft", "spec-draft-model", "lora", "lora-scaled"];
 
 /// The model files a command line names, the models of its router INI (--models-preset) included.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn files_of(cmd: &[String]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut add = |key: &str, v: &str| {
@@ -200,10 +198,65 @@ pub fn in_use(model: &Path, running_cmds: &[Vec<String>]) -> bool {
 }
 
 /// `in_use`, also counting `served`: the models a router serves that its command line doesn't name.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn in_use_with(model: &Path, running_cmds: &[Vec<String>], served: &[PathBuf]) -> bool {
     let mine: HashSet<PathBuf> = parts(model).iter().chain([&model.to_path_buf()]).map(|p| path_key(p)).collect();
     running_cmds.iter().flat_map(|c| files_of(c)).chain(served.iter().cloned()).any(|f| mine.contains(&path_key(&f)))
+}
+
+// -- favorites, tags, search ---------------------------------------------------------------------
+
+pub fn is_favorite(state: &State, model: &Path) -> bool {
+    state.favorites.contains(&ps(model))
+}
+
+/// Star or unstar `model`; true = it is a favorite now. The caller saves the state.
+pub fn toggle_favorite(state: &mut State, model: &Path) -> bool {
+    let key = ps(model);
+    let was = state.favorites.contains(&key);
+    if was {
+        state.favorites.retain(|f| *f != key);
+    } else {
+        state.favorites.push(key);
+    }
+    !was
+}
+
+pub fn tags_of<'a>(state: &'a State, model: &Path) -> &'a [String] {
+    state.tags.get(&ps(model)).map_or(&[], Vec::as_slice)
+}
+
+/// Set `model`'s tags from what the user typed (commas or spaces between them; a leading # is
+/// dropped, the same tag once); none left = no tags. The caller saves the state.
+pub fn set_tags(state: &mut State, model: &Path, text: &str) {
+    let mut tags: Vec<String> = vec![];
+    for t in text.split([',', ' ', ';']).map(|t| t.trim().trim_start_matches('#')).filter(|t| !t.is_empty()) {
+        if !tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            tags.push(t.to_string());
+        }
+    }
+    if tags.is_empty() {
+        state.tags.remove(&ps(model));
+    } else {
+        state.tags.insert(ps(model), tags);
+    }
+}
+
+/// The list's filter: every word of `query` is in the model's file name, folder, source, quant or
+/// one of its tags (case doesn't matter; "" = every model).
+pub fn matches(state: &State, m: &Local, query: &str) -> bool {
+    let name = fname(&ps(&m.path)).to_lowercase();
+    let quant = hub::quant_of(&name).unwrap_or_default().to_lowercase();
+    let mut hay = vec![name, m.folder.to_lowercase(), m.source.to_lowercase(), quant];
+    hay.extend(tags_of(state, &m.path).iter().map(|t| t.to_lowercase()));
+    query.to_lowercase().split_whitespace().all(|w| hay.iter().any(|h| h.contains(w.trim_start_matches('#'))))
+}
+
+/// The order the list shows `models` in: favorites first, otherwise as found; only the ones
+/// matching `query`. Indexes into `models`.
+pub fn listed(state: &State, models: &[Local], query: &str) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..models.len()).filter(|&i| matches(state, &models[i], query)).collect();
+    v.sort_by_key(|&i| !is_favorite(state, &models[i].path)); // stable: the scan's order within each
+    v
 }
 
 pub fn total_size(models: &[Local]) -> u64 {
@@ -249,14 +302,17 @@ fn forget(state: &mut State, model: &str) {
     state.presets.remove(model);
     state.preset_sel.remove(model);
     state.last_used.remove(model);
+    state.favorites.retain(|f| f != model);
+    state.tags.remove(model);
     if state.last_model.as_deref() == Some(model) {
         state.last_model = None;
     }
 }
 
-/// Models with saved presets / last use whose file is gone.
+/// Models with saved presets / last use / a star / tags whose file is gone.
 pub fn orphans(state: &State) -> Vec<String> {
     let keys = state.presets.keys().chain(state.last_used.keys()).chain(state.preset_sel.keys());
+    let keys = keys.chain(&state.favorites).chain(state.tags.keys());
     let mut v: Vec<String> = keys.filter(|k| !Path::new(k.as_str()).exists()).cloned().collect();
     v.sort();
     v.dedup();
@@ -465,6 +521,7 @@ pub fn add_import(state: &mut State, model: &Path, imp: &Imported) -> Result<(),
 /// Import a preset file for `model` as a new preset (name made unique), without selecting it and
 /// without its sensitive values (see `SENSITIVE`; they count as dropped): what can't be shown and
 /// confirmed isn't taken. The screens that confirm use `read_import` + `add_import`.
+#[allow(dead_code)] // for a non-interactive import; the presets screen confirms instead
 pub fn import_preset(state: &mut State, model: &Path, file: &Path) -> Result<(String, usize), String> {
     let mut imp = read_import(state, model, file)?;
     let before = imp.values.len();
@@ -483,4 +540,48 @@ pub fn unique(name: &str, taken: &[String]) -> String {
 /// Short summary of a preset's changed values: "ctx=32768 ngl=all".
 pub fn summary(values: &Preset) -> String {
     values.iter().filter(|(k, _)| *k != "api_key").map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(p: &str, folder: &str) -> Local {
+        Local { path: PathBuf::from(p), source: "corral", folder: folder.into(), size: 1, managed: true }
+    }
+
+    #[test]
+    fn favorites_tags_and_the_filter() {
+        let mut s = State::default();
+        let all = [
+            local("/m/Qwen3-8B-Q4_K_M.gguf", "unsloth/Qwen3-8B-GGUF"),
+            local("/m/gemma-3-12b-it-Q8_0.gguf", "ggml-org/gemma-3-12b-it-GGUF"),
+            local("/m/Coder-30B-Q4_K_M.gguf", "bartowski/Coder"),
+        ];
+        assert_eq!(listed(&s, &all, ""), [0, 1, 2]);
+        assert!(toggle_favorite(&mut s, &all[2].path));
+        assert_eq!(listed(&s, &all, ""), [2, 0, 1], "favorites first, the rest as found");
+        set_tags(&mut s, &all[1].path, "#vision, chat  vision;");
+        assert_eq!(tags_of(&s, &all[1].path), ["vision", "chat"]);
+        assert_eq!(listed(&s, &all, "VISION"), [1]);
+        assert_eq!(listed(&s, &all, "q4_k_m"), [2, 0], "by quant");
+        assert_eq!(listed(&s, &all, "unsloth 8b"), [0], "every word, folder too");
+        assert_eq!(listed(&s, &all, "#chat"), [1]);
+        assert!(listed(&s, &all, "nothing-like-it").is_empty());
+        set_tags(&mut s, &all[1].path, " , ");
+        assert!(s.tags.is_empty(), "no tags left: no entry");
+        assert!(!toggle_favorite(&mut s, &all[2].path));
+        assert!(s.favorites.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_model_loses_its_star_and_tags() {
+        let mut s = State::default();
+        let gone = Path::new("/nonexistent/corral-test/Gone-Q4_0.gguf");
+        toggle_favorite(&mut s, gone);
+        set_tags(&mut s, gone, "old");
+        assert_eq!(orphans(&s), [ps(gone)]);
+        forget(&mut s, &ps(gone));
+        assert!(s.favorites.is_empty() && s.tags.is_empty() && orphans(&s).is_empty());
+    }
 }

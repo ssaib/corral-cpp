@@ -1,8 +1,6 @@
 //! Disk space taken by models: how much each source holds, the same file kept in several places
 //! (and joining the copies with a hard link), models not used for a while. Pure logic (hashing is
 //! slow on big files: run it in a thread).
-// the screens that use it come with the next release
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -68,6 +66,7 @@ pub fn usage(sources: &[(&'static str, PathBuf, bool)]) -> Vec<Usage> {
 }
 
 /// `usage` of the state's sources.
+#[allow(dead_code)] // the disk screen reads the sources once for usage and the rest
 pub fn usage_of(state: &State) -> Vec<Usage> {
     usage(&sources(state))
 }

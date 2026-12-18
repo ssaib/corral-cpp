@@ -10,14 +10,142 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, answer, config, hf};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, answer, config, disk, hf};
 use crate::common::*;
-use crate::models::{self, Local, Update};
-use crate::preset;
+use crate::installs::{self as inst, Install};
+use crate::models::{self, Imported, Local, Update};
+use crate::server::Server;
+use crate::{preset, router};
 
 type Checked = Result<(String, Update), String>;
 /// The models found, and whether each has an mmproj next to it.
 type Found = (Vec<Local>, Vec<bool>);
+
+// -- in use: the servers running here that hold a file (B14) ----------------------------------------
+
+/// The command lines of this computer's running servers, program first, as `installs::in_use` and
+/// `models::in_use` read them: (server id, its name, command).
+// TODO(Server::command): once server.rs has `Server::command()`, `command_of` is that call; this
+// rebuilds the command from what the dashboard knows (install, model, mmproj, the preset's draft
+// and LoRA, a router's INI and profile).
+pub(crate) fn running_cmds(ctx: &Ctx) -> Vec<(u64, String, Vec<String>)> {
+    let insts = inst::all_installs();
+    ctx.servers
+        .iter()
+        .filter(|s| s.running() && s.host().is_none())
+        .map(|s| (s.id, s.dash.alias().to_string(), command_of(ctx, s, &insts)))
+        .collect()
+}
+
+fn command_of(ctx: &Ctx, s: &Server, insts: &[Install]) -> Vec<String> {
+    let info = &s.dash.info;
+    let prog = insts.iter().find(|i| i.name == info.install).map_or_else(String::new, |i| ps(&inst::server(i)));
+    let mut cmd = vec![prog];
+    let files = |cmd: &mut Vec<String>, p: &Preset| {
+        for (key, flag) in [("mmproj", "--mmproj"), ("draft", "-md"), ("lora", "--lora")] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_empty()) {
+                cmd.extend([flag.to_string(), v.clone()]);
+            }
+        }
+    };
+    if info.router {
+        // the INI written at its start names its models; the profile too, should the file be gone
+        for e in ctx.state.routers.get(&info.alias).map_or(&[][..], |p| &p.models) {
+            files(&mut cmd, &router::entry_preset(&ctx.state, e));
+            cmd.extend(["-m".to_string(), e.model.clone()]);
+        }
+        cmd.extend(["--models-preset".to_string(), ps(&router::ini_path(&info.alias))]);
+        return cmd;
+    }
+    files(&mut cmd, &preset::get_preset(&ctx.state, Path::new(&info.model)));
+    cmd.extend(["-m".to_string(), info.model.clone()]);
+    if !info.mmproj.is_empty() {
+        cmd.extend(["--mmproj".to_string(), info.mmproj.clone()]);
+    }
+    cmd
+}
+
+/// The servers running here that use model `m` (any of its files): (id, name).
+pub(crate) fn model_users(ctx: &Ctx, m: &Path) -> Vec<(u64, String)> {
+    let cmds = running_cmds(ctx);
+    let uses = |c: &Vec<String>| models::in_use_with(m, std::slice::from_ref(c), &[]);
+    cmds.into_iter().filter(|(_, _, c)| uses(c)).map(|(id, name, _)| (id, name)).collect()
+}
+
+/// The servers running here started from install `i`: (id, name).
+pub(crate) fn install_users(ctx: &Ctx, i: &Install) -> Vec<(u64, String)> {
+    let cmds = running_cmds(ctx);
+    let uses = |c: &Vec<String>| inst::in_use(i, std::slice::from_ref(c));
+    cmds.into_iter().filter(|(_, _, c)| uses(c)).map(|(id, name, _)| (id, name)).collect()
+}
+
+/// The question a `Guard` asks.
+pub(crate) const STOP_USERS: &str = "stop-users";
+
+/// The in-use guard of a screen that deletes or replaces files a server may hold open (B14): while
+/// servers of this computer use them the action is refused, with the offer to stop those servers;
+/// once they have all ended the screen gets the action back (`ready`) to ask again.
+#[derive(Default)]
+pub(crate) struct Guard {
+    asked: Vec<u64>,            // the servers the question names
+    waiting: Vec<u64>,          // asked to stop, not ended yet
+    then: Option<&'static str>, // the action to offer again
+}
+
+impl Guard {
+    /// true = nobody uses `what`: go on. Otherwise says who does and asks to stop them.
+    pub fn free(&mut self, ctx: &mut Ctx, what: &str, users: Vec<(u64, String)>, then: &'static str) -> bool {
+        if users.is_empty() {
+            return true;
+        }
+        let mut body = vec![Line::from(sp(
+            tr!(
+                "servers running here use it: deleting or replacing it now would fail, or pull it from under them",
+                "lo usano server attivi qui: cancellarlo o sostituirlo ora fallirebbe, o glielo toglierebbe da sotto"
+            ),
+            st(FG),
+        ))];
+        for (id, name) in &users {
+            let at = ctx.servers.iter().find(|s| s.id == *id).map_or("", |s| s.dash.endpoint());
+            body.push(Line::from(vec![sp("  ● ", st(OK)), sp(name.clone(), bold(FG)), sp(format!("  {at}"), st(DIM))]));
+        }
+        body.push(Line::default());
+        body.push(Line::from(sp(tr!("Stop them? (then I ask again)", "Li fermo? (poi te lo richiedo)"), st(FG))));
+        let title = trf!("{what} is in use", "{what} è in uso");
+        ctx.ask(STOP_USERS, Modal::confirm(&title, body, false).with_color(ERR));
+        self.asked = users.into_iter().map(|u| u.0).collect();
+        self.then = Some(then);
+        false
+    }
+
+    /// The answer to the question; true = it was this guard's.
+    pub fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> bool {
+        let Ev::Answer(STOP_USERS, a) = ev else { return false };
+        let asked = std::mem::take(&mut self.asked);
+        if *a != Answer::Yes {
+            self.then = None;
+            return true;
+        }
+        for s in ctx.servers.iter_mut().filter(|s| asked.contains(&s.id)) {
+            s.stop();
+        }
+        let n = asked.len();
+        ctx.toast(trf!("stopping {n} servers…", "fermo {n} server…"), WARN);
+        self.waiting = asked;
+        true
+    }
+
+    /// The action to offer again once every server asked to stop has ended (call it from `tick`).
+    pub fn ready(&mut self, ctx: &Ctx) -> Option<&'static str> {
+        if self.waiting.is_empty() || ctx.servers.iter().any(|s| self.waiting.contains(&s.id) && s.running()) {
+            return None;
+        }
+        self.waiting.clear();
+        self.then.take()
+    }
+}
+
+// -- the list ---------------------------------------------------------------------------------------
 
 pub struct Models {
     list: List,
@@ -26,9 +154,12 @@ pub struct Models {
     scan: Option<Task<Found>>, // the folders and caches being read (they can be slow, P6)
     scanned: bool,             // rows holds a finished scan
     check: Option<Task<Checked>>,
-    plan: Vec<PathBuf>, // files the pending delete removes
-    repo: String,       // repo of the pending update
-    dir: usize,         // extra folder pending removal
+    plan: Vec<PathBuf>,      // files the pending delete removes
+    target: Option<PathBuf>, // the model of the pending delete / update
+    repo: String,            // repo of the pending update
+    dir: usize,              // extra folder pending removal
+    filter: String,          // `/`: words to look for in name, folder, quant, tags
+    guard: Guard,
 }
 
 impl Models {
@@ -41,8 +172,11 @@ impl Models {
             scanned: false,
             check: None,
             plan: vec![],
+            target: None,
             repo: String::new(),
             dir: 0,
+            filter: String::new(),
+            guard: Guard::default(),
         };
         s.reload(ctx);
         s
@@ -58,24 +192,40 @@ impl Models {
         }));
     }
 
-    fn scanned(&mut self, (rows, vision): Found, ctx: &Ctx) {
-        let sel = self.rows.get(self.list.sel).map(|r| r.path.clone());
-        let last = rows.iter().position(|r| Some(ps(&r.path)) == ctx.state.last_model);
-        (self.rows, self.vision, self.scanned) = (rows, vision, true);
-        self.list.set_len(self.rows.len());
-        self.list.mark = last;
-        // the one selected before, or (first time) the last used
-        let keep = sel.and_then(|p| self.rows.iter().position(|r| r.path == p));
-        self.list.sel = keep.or(last).unwrap_or(0).min(self.rows.len().saturating_sub(1));
+    /// The rows shown, in their order (favorites first, the filter applied): indexes into `rows`.
+    fn view(&self, ctx: &Ctx) -> Vec<usize> {
+        models::listed(&ctx.state, &self.rows, &self.filter)
     }
 
-    fn selected(&self) -> Option<&Local> {
-        self.rows.get(self.list.sel)
+    /// Select the row of `path`, if it's shown.
+    fn select(&mut self, ctx: &Ctx, path: &Path) -> bool {
+        let view = self.view(ctx);
+        self.list.set_len(view.len());
+        match view.iter().position(|&i| self.rows[i].path == path) {
+            Some(at) => {
+                self.list.sel = at;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn scanned(&mut self, (rows, vision): Found, ctx: &Ctx) {
+        let sel = self.selected(ctx).map(|r| r.path.clone());
+        (self.rows, self.vision, self.scanned) = (rows, vision, true);
+        let last = ctx.state.last_model.as_ref().map(PathBuf::from);
+        // the one selected before, or (first time) the last used
+        if !sel.is_some_and(|p| self.select(ctx, &p)) && !last.is_some_and(|p| self.select(ctx, &p)) {
+            self.list.sel = 0;
+        }
+    }
+
+    fn selected(&self, ctx: &Ctx) -> Option<&Local> {
+        self.view(ctx).get(self.list.sel).map(|&i| &self.rows[i])
     }
 
     /// Enter: a model with several presets opens their list, otherwise the editor.
-    fn open(&self, i: usize, ctx: &Ctx) -> Act {
-        let m = &self.rows[i].path;
+    fn open(&self, m: &Path, ctx: &Ctx) -> Act {
         if preset::preset_names(&ctx.state, m).len() > 1 {
             Act::Push(Box::new(Presets::new(m)))
         } else {
@@ -83,8 +233,8 @@ impl Models {
         }
     }
 
-    fn ask_delete(&mut self, ctx: &mut Ctx) {
-        let Some((path, managed, source)) = self.selected().map(|m| (m.path.clone(), m.managed, m.source)) else {
+    fn ask_delete(&mut self, ctx: &mut Ctx, path: &Path) {
+        let Some((managed, source)) = self.rows.iter().find(|m| m.path == path).map(|m| (m.managed, m.source)) else {
             return;
         };
         if !managed {
@@ -96,12 +246,16 @@ impl Models {
                 WARN,
             );
         }
-        self.plan = models::delete_plan(&ctx.state, &path, &self.rows);
+        self.target = Some(path.to_path_buf());
+        if !self.guard.free(ctx, fname(&ps(path)), model_users(ctx, path), "delete") {
+            return;
+        }
+        self.plan = models::delete_plan(&ctx.state, path, &self.rows);
         let total: u64 = self.plan.iter().map(|f| std::fs::metadata(f).map_or(0, |x| x.len())).sum();
         let mut body: Vec<Line<'static>> =
             self.plan.iter().map(|f| Line::from(cell(format!("  {}", short(&ps(f)))))).collect();
-        let n = preset::preset_names(&ctx.state, &path).len();
-        let saved = ctx.state.presets.contains_key(&ps(&path));
+        let n = preset::preset_names(&ctx.state, path).len();
+        let saved = ctx.state.presets.contains_key(&ps(path));
         body.push(Line::default());
         if saved {
             body.push(Line::from(sp(trf!("and its presets ({n})", "e i suoi preset ({n})"), st(DIM))));
@@ -113,6 +267,15 @@ impl Models {
         );
         body.push(Line::from(sp(question, st(FG))));
         ctx.ask("delete", Modal::confirm(tr!("delete model", "elimina modello"), body, false));
+    }
+
+    /// Open the repo to download the model again, unless a server holds the file now.
+    fn update(&mut self, ctx: &mut Ctx) -> Act {
+        let Some(m) = self.target.clone() else { return Act::None };
+        if !self.guard.free(ctx, fname(&ps(&m)), model_users(ctx, &m), "update") {
+            return Act::None;
+        }
+        Act::Push(Box::new(hf::RepoScreen::new(&self.repo)))
     }
 
     fn ask_dirs(&self, ctx: &mut Ctx) {
@@ -127,14 +290,27 @@ impl Models {
     fn answer(&mut self, tag: &str, a: &Answer, ctx: &mut Ctx) -> Act {
         match (tag, a) {
             ("delete", Answer::Yes) => {
-                let Some(m) = self.selected().map(|m| m.path.clone()) else { return Act::None };
+                let Some(m) = self.target.take() else { return Act::None };
                 match models::delete(&mut ctx.state, &m, &self.plan) {
                     Ok(()) => ctx.toast(trf!("deleted {}", "eliminato {}", fname(&ps(&m))), OK),
                     Err(e) => ctx.error(e),
                 }
                 self.reload(ctx);
             }
-            ("update", Answer::Yes) => return Act::Push(Box::new(hf::RepoScreen::new(&self.repo))),
+            ("update", Answer::Yes) => return self.update(ctx),
+            ("filter", Answer::Text(t)) => {
+                let sel = self.selected(ctx).map(|r| r.path.clone());
+                self.filter = t.trim().to_string();
+                if !sel.is_some_and(|p| self.select(ctx, &p)) {
+                    self.list.sel = 0;
+                }
+            }
+            ("tags", Answer::Text(t)) => {
+                if let Some(m) = self.target.take() {
+                    models::set_tags(&mut ctx.state, &m, t);
+                    ctx.save();
+                }
+            }
             ("dirs", Answer::Pick(i)) if *i < ctx.state.model_dirs.len() => {
                 self.dir = *i;
                 let dir = &ctx.state.model_dirs[*i];
@@ -185,6 +361,53 @@ impl Models {
         }
         Act::None
     }
+
+    fn favorite(&mut self, ctx: &mut Ctx) {
+        let Some(m) = self.selected(ctx).map(|m| m.path.clone()) else { return };
+        let on = models::toggle_favorite(&mut ctx.state, &m);
+        ctx.save();
+        self.select(ctx, &m); // it moved: the selection follows it
+        let name = fname(&ps(&m)).to_string();
+        let msg = if on {
+            trf!("★ {name}: favorite, listed first", "★ {name}: preferito, in cima alla lista")
+        } else {
+            trf!("{name}: no longer a favorite", "{name}: non più preferito")
+        };
+        ctx.toast(msg, OK);
+    }
+
+    fn ask_tags(&mut self, ctx: &mut Ctx) {
+        let Some(m) = self.selected(ctx).map(|m| m.path.clone()) else { return };
+        let now = models::tags_of(&ctx.state, &m).join(", ");
+        let title = trf!("tags of {}", "etichette di {}", fname(&ps(&m)));
+        let hint = tr!(
+            "words of your own, with commas between them (empty = none); / finds them",
+            "parole tue, separate da virgole (vuoto = nessuna); / le trova"
+        );
+        self.target = Some(m);
+        ctx.ask("tags", Modal::prompt(&title, hint, &now));
+    }
+
+    fn orphans(ctx: &mut Ctx) {
+        let o = models::orphans(&ctx.state);
+        if o.is_empty() {
+            return ctx.toast(tr!("no orphaned presets", "nessun preset orfano"), OK);
+        }
+        let mut body: Vec<Line<'static>> =
+            o.iter().take(12).map(|m| Line::from(cell(format!("  {}", short(m))))).collect();
+        if o.len() > 12 {
+            body.push(Line::from(sp(trf!("  … and {} more", "  … e altri {}", o.len() - 12), st(DIM))));
+        }
+        body.push(Line::default());
+        body.push(Line::from(sp(
+            tr!(
+                "these files are gone: remove their presets, last use, star and tags?",
+                "questi file non esistono più: tolgo i loro preset, l'ultimo uso, la stella e le etichette?"
+            ),
+            st(FG),
+        )));
+        ctx.ask("orphans", Modal::confirm(tr!("orphaned presets", "preset orfani"), body, false));
+    }
 }
 
 impl Screen for Models {
@@ -198,10 +421,19 @@ impl Screen for Models {
             (KeyCode::Char('p'), "p", tr!("presets", "preset")),
             (KeyCode::Char('u'), "u", tr!("updates", "aggiornamenti")),
             (KeyCode::Char('x'), "x", tr!("delete", "elimina")),
-            (KeyCode::Char('f'), "f", tr!("folders", "cartelle")),
-            (KeyCode::Char('X'), "X", tr!("orphans", "orfani")),
+            (KeyCode::Char('/'), "/", tr!("filter", "filtra")),
+            (KeyCode::Char('*'), "*", tr!("favorite", "preferito")),
+            (KeyCode::Char('t'), "t", tr!("tags", "etichette")),
+            (KeyCode::Char('D'), "D", tr!("disk", "disco")),
             (KeyCode::Char('c'), "c", tr!("search HF", "cerca su HF")),
             (KeyCode::Esc, "esc", tr!("back", "indietro")),
+        ]
+    }
+
+    fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
+        vec![
+            (KeyCode::Char('f'), "f", tr!("extra model folders", "cartelle modelli extra")),
+            (KeyCode::Char('X'), "X", tr!("orphaned presets", "preset orfani")),
         ]
     }
 
@@ -235,6 +467,8 @@ impl Screen for Models {
             return;
         }
         let [info, table] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
+        let view = self.view(ctx);
+        self.list.mark = view.iter().position(|&i| Some(ps(&self.rows[i].path)) == ctx.state.last_model);
         let mine: u64 = self.rows.iter().filter(|r| r.managed).map(|r| r.size).sum();
         let status = if self.check.is_some() {
             sp(
@@ -244,7 +478,7 @@ impl Screen for Models {
         } else {
             sp("", st(DIM))
         };
-        let head = Line::from(vec![
+        let mut head = vec![
             sp(
                 trf!(
                     "{} models · {} on disk",
@@ -262,15 +496,30 @@ impl Screen for Models {
                 ),
                 st(DIM),
             ),
-            status,
-        ]);
-        f.render_widget(Paragraph::new(head), info);
+        ];
+        if !self.filter.is_empty() {
+            head.push(sp(
+                trf!(
+                    "   / «{}»: {} shown (esc clears)",
+                    "   / «{}»: {} mostrati (esc azzera)",
+                    self.filter,
+                    view.len()
+                ),
+                bold(CYAN),
+            ));
+        }
+        head.push(status);
+        f.render_widget(Paragraph::new(Line::from(head)), info);
+        if view.is_empty() {
+            let msg = trf!("nothing matches «{}»", "nessun modello per «{}»", self.filter);
+            f.render_widget(Paragraph::new(sp(msg, st(WARN))), table);
+            return;
+        }
         let tick = |b: bool| sp(if b { "✓" } else { "" }, st(OK));
-        let rows = self
-            .rows
+        let rows = view
             .iter()
-            .zip(&self.vision)
-            .map(|(r, v)| {
+            .map(|&i| {
+                let (r, v) = (&self.rows[i], self.vision[i]);
                 let key = ps(&r.path);
                 let names = preset::preset_names(&ctx.state, &r.path);
                 let saved =
@@ -287,20 +536,26 @@ impl Screen for Models {
                     let port = s.dash.info.endpoint.rsplit(':').next().unwrap_or("");
                     format!("● :{port}")
                 });
+                let star = if models::is_favorite(&ctx.state, &r.path) { "★" } else { "" };
+                let tags: Vec<String> = models::tags_of(&ctx.state, &r.path).iter().map(|t| format!("#{t}")).collect();
                 vec![
+                    sp(star, bold(WARN)),
                     sp(fname(&key).to_string(), bold(FG)),
+                    sp(tags.join(" "), st(CYAN)),
                     sp(up, bold(OK)),
                     sp(r.source, st(if r.managed { SIDE } else { CYAN })),
                     sp(r.folder.clone(), st(DIM)),
                     cell(size(r.size)),
                     cell(used),
                     cell(pre),
-                    tick(*v),
+                    tick(v),
                 ]
             })
             .collect();
         let head = [
+            "★",
             tr!("model", "modello"),
+            tr!("tags", "etichette"),
             tr!("running", "attivo"),
             tr!("source", "sorgente"),
             tr!("folder", "cartella"),
@@ -313,21 +568,27 @@ impl Screen for Models {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if self.guard.on(ev, ctx) {
+            return Act::None;
+        }
         if let Ev::Answer(tag, a) = ev {
             return self.answer(tag, a, ctx);
         }
-        if let Some(Hit::Open(i)) = self.list.on(ev) {
-            return self.open(i, ctx);
+        self.list.set_len(self.view(ctx).len());
+        if let Some(Hit::Open(_)) = self.list.on(ev) {
+            let Some(m) = self.selected(ctx).map(|m| m.path.clone()) else { return Act::None };
+            return self.open(&m, ctx);
         }
         match key(ev) {
             Some(KeyCode::Char('c')) => return Act::Push(Box::new(hf::Search::new())),
+            Some(KeyCode::Char('D')) => return Act::Push(Box::new(disk::Disk::new(ctx))),
             Some(KeyCode::Char('p')) => {
-                if let Some(m) = self.selected() {
+                if let Some(m) = self.selected(ctx) {
                     return Act::Push(Box::new(Presets::new(&m.path)));
                 }
             }
             Some(KeyCode::Char('u')) if self.check.is_none() => {
-                if let Some(m) = self.selected() {
+                if let Some(m) = self.selected(ctx) {
                     if models::hf_origin(&m.path).is_none() {
                         ctx.toast(
                             tr!(
@@ -338,33 +599,28 @@ impl Screen for Models {
                         );
                     } else {
                         let p = m.path.clone();
+                        self.target = Some(p.clone());
                         self.check = Some(Task::once(move || models::check_update(&p)));
                     }
                 }
             }
-            Some(KeyCode::Char('x')) => self.ask_delete(ctx),
-            Some(KeyCode::Char('f')) => self.ask_dirs(ctx),
-            Some(KeyCode::Char('X')) => {
-                let o = models::orphans(&ctx.state);
-                if o.is_empty() {
-                    ctx.toast(tr!("no orphaned presets", "nessun preset orfano"), OK);
-                } else {
-                    let mut body: Vec<Line<'static>> =
-                        o.iter().take(12).map(|m| Line::from(cell(format!("  {}", short(m))))).collect();
-                    if o.len() > 12 {
-                        body.push(Line::from(sp(trf!("  … and {} more", "  … e altri {}", o.len() - 12), st(DIM))));
-                    }
-                    body.push(Line::default());
-                    body.push(Line::from(sp(
-                        tr!(
-                            "these files are gone: remove their presets and last use?",
-                            "questi file non esistono più: tolgo i loro preset e l'ultimo uso?"
-                        ),
-                        st(FG),
-                    )));
-                    ctx.ask("orphans", Modal::confirm(tr!("orphaned presets", "preset orfani"), body, false));
+            Some(KeyCode::Char('x')) => {
+                if let Some(m) = self.selected(ctx).map(|m| m.path.clone()) {
+                    self.ask_delete(ctx, &m);
                 }
             }
+            Some(KeyCode::Char('/')) => ctx.ask("filter", filter_prompt(&self.filter)),
+            Some(KeyCode::Char('*')) => self.favorite(ctx),
+            Some(KeyCode::Char('t')) => self.ask_tags(ctx),
+            Some(KeyCode::Esc) if !self.filter.is_empty() => {
+                let sel = self.selected(ctx).map(|r| r.path.clone());
+                self.filter.clear();
+                if let Some(p) = sel {
+                    self.select(ctx, &p);
+                }
+            }
+            Some(KeyCode::Char('f')) => self.ask_dirs(ctx),
+            Some(KeyCode::Char('X')) => Self::orphans(ctx),
             _ => return Act::Pass,
         }
         Act::None
@@ -373,6 +629,15 @@ impl Screen for Models {
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
         if let Some(found) = answer(&mut self.scan) {
             self.scanned(found, ctx);
+        }
+        match self.guard.ready(ctx) {
+            Some("delete") => {
+                if let Some(m) = self.target.clone() {
+                    self.ask_delete(ctx, &m);
+                }
+            }
+            Some("update") => return self.update(ctx),
+            _ => {}
         }
         if let Some(t) = self.check.as_mut()
             && let Some(r) = t.poll().pop()
@@ -420,11 +685,76 @@ pub struct Presets {
     model: PathBuf,
     list: List,
     names: Vec<String>,
+    /// a preset file read for import, waiting for the user to confirm what it sets (B16)
+    importing: Option<Imported>,
 }
 
 impl Presets {
     pub fn new(model: &Path) -> Self {
-        Self { model: model.into(), list: List::new(0), names: vec![] }
+        Self { model: model.into(), list: List::new(0), names: vec![], importing: None }
+    }
+
+    /// Read a preset file; one that sets values beyond how the model runs (flags of its own, who
+    /// can reach the server, its key, other computers, files) shows them and asks first.
+    fn import(&mut self, ctx: &mut Ctx, file: &Path) {
+        let imp = match models::read_import(&ctx.state, &self.model, file) {
+            Ok(imp) => imp,
+            Err(e) => return ctx.error(e),
+        };
+        if imp.sensitive.is_empty() && imp.missing.is_empty() {
+            return self.add(ctx, imp);
+        }
+        let cur = preset::preset_name(&ctx.state, &self.model);
+        let mut body: Vec<Line<'static>> = vec![];
+        if !imp.sensitive.is_empty() {
+            body.push(Line::from(sp(
+                tr!(
+                    "it sets values that change more than how the model runs:",
+                    "imposta valori che cambiano più di come gira il modello:"
+                ),
+                st(FG),
+            )));
+            for (k, v) in &imp.sensitive {
+                let path = models::PATH_KEYS.contains(&k.as_str());
+                let shown = if k == "api_key" { "••••••".to_string() } else { v.clone() };
+                let mut l = vec![sp(format!("  {k} = "), bold(if path { FG } else { WARN })), sp(shown, st(FG))];
+                if path {
+                    l.push(sp(tr!("  (a file of this computer)", "  (un file di questo computer)"), st(DIM)));
+                }
+                body.push(Line::from(l));
+            }
+        }
+        for m in &imp.missing {
+            body.push(Line::from(sp(format!("  ✖ {m}"), st(DIM))));
+        }
+        if imp.dropped > 0 {
+            let n = imp.dropped;
+            body.push(Line::from(sp(
+                trf!("  {n} unknown or invalid values left out", "  {n} valori sconosciuti o non validi tralasciati"),
+                st(DIM),
+            )));
+        }
+        body.push(Line::default());
+        body.push(Line::from(sp(
+            trf!(
+                "Import it as «{}»? It won't be selected: the model keeps «{cur}».",
+                "Lo importo come «{}»? Non viene selezionato: il modello resta con «{cur}».",
+                imp.name
+            ),
+            st(FG),
+        )));
+        let title = trf!("import «{}»", "importa «{}»", imp.name);
+        self.importing = Some(imp);
+        ctx.ask("import-ok", Modal::confirm(&title, body, false));
+    }
+
+    fn add(&mut self, ctx: &mut Ctx, imp: Imported) {
+        let r = models::add_import(&mut ctx.state, &self.model, &imp);
+        let left = imp.dropped + imp.missing.len();
+        let skipped =
+            if left > 0 { trf!(" · {left} values ignored", " · {left} valori ignorati") } else { String::new() };
+        let name = imp.name;
+        self.done(ctx, r, trf!("✓ imported \"{name}\"{skipped}", "✓ importato \"{name}\"{skipped}"));
     }
 
     fn name(&self) -> String {
@@ -476,17 +806,13 @@ impl Presets {
                     Err(e) => ctx.error(e),
                 }
             }
-            ("import", Answer::Text(t)) if !t.is_empty() => match models::import_preset(s, &m, &expand(t)) {
-                Ok((name, dropped)) => {
-                    let skipped = if dropped > 0 {
-                        trf!(" · {dropped} values ignored", " · {dropped} valori ignorati")
-                    } else {
-                        String::new()
-                    };
-                    self.done(ctx, Ok(()), trf!("✓ imported \"{name}\"{skipped}", "✓ importato \"{name}\"{skipped}"));
+            ("import", Answer::Text(t)) if !t.is_empty() => self.import(ctx, &expand(t)),
+            ("import-ok", Answer::Yes) => {
+                if let Some(imp) = self.importing.take() {
+                    self.add(ctx, imp);
                 }
-                Err(e) => ctx.error(e),
-            },
+            }
+            ("import-ok", _) => self.importing = None,
             _ => {}
         }
     }

@@ -545,7 +545,6 @@ fn swap_in(new: &Path, dest: &Path) -> Result<(), String> {
 /// A running server uses `inst`: the program of one of `running_cmds` (each a command line,
 /// program first) is in the install's folders. Deleting or reinstalling it now would fail (Windows)
 /// or pull the files from under the server.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn in_use(inst: &Install, running_cmds: &[Vec<String>]) -> bool {
     let dirs: Vec<PathBuf> = [PathBuf::from(&inst.bin_dir), install_dir(inst)]
         .iter()
@@ -711,7 +710,6 @@ pub fn install_dir(inst: &Install) -> PathBuf {
 /// The newest bNNNN release newer than release install `inst` with a build of its variant for this
 /// platform (`os`, `arch` as in `platform`). Tags that aren't bNNNN (the vX.Y.Z ones, which carry
 /// no binaries) never count.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn update_for(inst: &Install, rels: &[Release], os: &str, arch: &str) -> Option<(String, Variant)> {
     let variant = release_variant(inst).filter(|_| inst.kind == "release")?;
     let current = inst.git_ref.as_deref().and_then(tag_no)?;
@@ -725,7 +723,6 @@ pub fn update_for(inst: &Install, rels: &[Release], os: &str, arch: &str) -> Opt
 
 /// A newer build of the active install's variant, from GitHub (blocking). None = up to date, or the
 /// active install isn't a release.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn check_update(state: &State) -> Result<Option<(String, Variant)>, String> {
     let Some(inst) = active(state) else { return Ok(None) };
     let Some((os, arch)) = platform() else { return Ok(None) };
@@ -737,7 +734,6 @@ pub fn check_update(state: &State) -> Result<Option<(String, Variant)>, String> 
 
 /// A quick check that an install works: `llama-server --version` exits 0 and names its build.
 /// Ok = the version as `version` shows it.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn verify(inst: &Install) -> Result<String, String> {
     let out = capture(Command::new(server(inst)).arg("--version"), Duration::from_secs(20))?;
     let text = out.stdout + &out.stderr;
@@ -757,29 +753,66 @@ pub fn verify(inst: &Install) -> Result<String, String> {
 /// Install the newer build of the active install's variant as a new install (the active one is not
 /// touched) and verify it; a build that doesn't start is removed again. Blocking. None = nothing
 /// newer. Switching to it is `activate`'s job.
-#[allow(dead_code)] // API for the screens, not wired yet
+#[allow(dead_code)] // the screen checks first and then calls `install_verified` itself
 pub fn update(state: &State, on: &mut dyn FnMut(&str, Dl) -> bool) -> Result<Option<Install>, String> {
     let Some((tag, v)) = check_update(state)? else { return Ok(None) };
-    let inst = install_release(&tag, &v, on)?;
-    if let Err(e) = verify(&inst) {
-        discard(&inst.name);
-        return Err(e);
+    install_verified(&tag, &v, on, &mut || {}).map(|(inst, _)| Some(inst))
+}
+
+/// `install_release`, then `verify` (`checking` is called in between): a build that doesn't start
+/// is removed again. Ok = the install and its version. Blocking.
+pub fn install_verified(
+    tag: &str,
+    v: &Variant,
+    on: &mut dyn FnMut(&str, Dl) -> bool,
+    checking: &mut dyn FnMut(),
+) -> Result<(Install, String), String> {
+    let inst = install_release(tag, v, on)?;
+    checking();
+    match verify(&inst) {
+        Ok(version) => Ok((inst, version)),
+        Err(e) => {
+            discard(&inst.name);
+            Err(e)
+        }
     }
-    Ok(Some(inst))
+}
+
+/// How long a download leaves its staging folder untouched at most while it's alive.
+const STAGING_QUIET: Duration = Duration::from_secs(120);
+
+/// Some Corral (this one or another) is downloading release install `name` right now: its staging
+/// folder is there and was written to lately (one left by a crash goes quiet).
+pub fn downloading(name: &str) -> bool {
+    if !is_plain_name(name) {
+        return false;
+    }
+    let staging = installs_dir().join(format!(".{name}.new"));
+    let fresh = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a < STAGING_QUIET)
+    };
+    let inside = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let mut all = vec![staging.clone()];
+    for p in inside(&staging) {
+        all.extend(inside(&p));
+        all.push(p);
+    }
+    all.iter().any(|p| fresh(p))
 }
 
 /// The installs that were active before, oldest first (installs/history.json).
-#[allow(dead_code)] // API for the screens, not wired yet
 fn history_file() -> PathBuf {
     installs_dir().join("history.json")
 }
 
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn history() -> Vec<String> {
     fs::read_to_string(history_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-#[allow(dead_code)] // API for the screens, not wired yet
 fn save_history(h: &[String]) -> Result<(), String> {
     let _ = fs::create_dir_all(installs_dir());
     fs::write(history_file(), serde_json::to_string_pretty(h).unwrap_or_default())
@@ -788,7 +821,6 @@ fn save_history(h: &[String]) -> Result<(), String> {
 
 /// Make `name` the active install (saves the state), remembering the one it replaces so that
 /// `rollback` can go back to it.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn activate(state: &mut State, name: &str) -> Result<(), String> {
     if !all_installs().iter().any(|i| i.name == name) {
         return Err(trf!("no install named «{name}»", "nessuna installazione «{name}»"));
@@ -805,7 +837,6 @@ pub fn activate(state: &mut State, name: &str) -> Result<(), String> {
 }
 
 /// The install `rollback` goes back to: the last one replaced that is still there.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn previous(state: &State) -> Option<Install> {
     let all = all_installs();
     let current = active(state).map(|i| i.name);
@@ -818,7 +849,6 @@ pub fn previous(state: &State) -> Option<Install> {
 
 /// Go back to the install that was active before this one (saves the state); a second rollback
 /// goes one further back. The newer install stays (to delete, or to activate again).
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn rollback(state: &mut State) -> Result<Install, String> {
     let prev = previous(state)
         .ok_or(tr!("no earlier install to go back to", "nessuna installazione precedente a cui tornare"))?;

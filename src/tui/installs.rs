@@ -13,17 +13,52 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use regex::Regex;
 
+use super::models::{Guard, install_users};
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Fetch, Key, Screen, Task};
+use super::{Act, Answer, Ctx, Ev, Fetch, Key, Screen, Task, answer};
 use crate::common::*;
 use crate::installs::{self as inst, Install, Progress, Release, Variant};
 
-/// Make `i` the active install.
+/// Make `i` the active install, remembering the one it replaces (`z` goes back to it).
 fn activate(ctx: &mut Ctx, i: &Install) {
-    ctx.state.install = Some(i.name.clone());
-    ctx.save();
+    let old = ctx.hw.inst.clone();
+    if inst::activate(&mut ctx.state, &i.name).is_err() {
+        // not registered on disk (yet): the name alone
+        ctx.state.install = Some(i.name.clone());
+        ctx.save();
+    }
     ctx.reload_hw();
+    if let Some(o) = old.filter(|o| o.name != i.name) {
+        warn_users(ctx, &o);
+    }
 }
+
+/// Servers keep the install they started from: say so when the active one changes under them.
+fn warn_users(ctx: &mut Ctx, old: &Install) {
+    let n = install_users(ctx, old).len();
+    if n > 0 {
+        ctx.toast(
+            trf!(
+                "⚠ {n} servers still run on {}: they keep it until you restart them",
+                "⚠ {n} server girano ancora su {}: la tengono finché non li riavvii",
+                old.name
+            ),
+            WARN,
+        );
+    }
+}
+
+/// Messages of an update: the download, the check, the end.
+enum UpMsg {
+    File(String),
+    Prog(Dl),
+    Checking,
+    Done(Result<(Install, String), String>),
+}
+
+/// The newest release tag, and a newer build of the active install's variant (both None when
+/// unknown).
+type Latest = (Option<String>, Option<(String, Variant)>);
 
 pub struct Installs {
     list: List,
@@ -31,7 +66,19 @@ pub struct Installs {
     versions: Vec<String>,
     vtask: Task<(usize, String)>,
     latest: Option<String>,
-    ltask: Option<Task<Option<String>>>,
+    ltask: Option<Task<Latest>>,
+    /// a newer build of the active install's variant (★★★: one key installs it, checks it, switches)
+    update: Option<(String, Variant)>,
+    /// what `z` goes back to: the install active before this one, while it's still there
+    prev: Option<Install>,
+    /// the update under way: messages, cancel, progress, checking
+    job: Option<(Task<UpMsg>, Arc<AtomicBool>, Transfer, bool)>,
+    /// the install of the pending delete / rebuild
+    pending: Option<Install>,
+    guard: Guard,
+    started: bool,
+    /// the active install when the check for a newer build started
+    checked_for: Option<String>,
 }
 
 impl Installs {
@@ -45,8 +92,49 @@ impl Installs {
         });
         let mut list = List::new(0);
         list.set_len(insts.len());
-        let ltask = insts.iter().any(|i| i.kind == "release").then(|| Task::once(inst::latest_tag));
-        Self { versions: vec![String::new(); insts.len()], insts, list, vtask, latest: None, ltask }
+        Self {
+            versions: vec![String::new(); insts.len()],
+            insts,
+            list,
+            vtask,
+            latest: None,
+            ltask: None,
+            update: None,
+            prev: None,
+            job: None,
+            pending: None,
+            guard: Guard::default(),
+            started: false,
+            checked_for: None,
+        }
+    }
+
+    /// What `z` goes back to, the active install selected, and the check for a newer build.
+    fn start(&mut self, ctx: &Ctx) {
+        self.started = true;
+        self.prev = inst::previous(&ctx.state);
+        if let Some(i) = self.active(ctx) {
+            self.list.sel = self.insts.iter().position(|x| x.name == i.name).unwrap_or(0);
+        }
+        self.check(ctx);
+    }
+
+    /// Ask GitHub (in the background) for the newest build and, for the active release install, a
+    /// newer build of its variant.
+    fn check(&mut self, ctx: &Ctx) {
+        if !self.insts.iter().any(|i| i.kind == "release") {
+            return;
+        }
+        self.checked_for = self.active(ctx).map(|i| i.name.clone());
+        let state = ctx.state.clone();
+        self.ltask = Some(Task::once(move || {
+            let latest = inst::latest_tag();
+            let current = inst::active(&state);
+            // the whole list (GitHub's rate limit) only when a newer build exists at all
+            let newer = latest.as_ref().is_some_and(|l| current.is_some_and(|c| inst::newer_release(&c, l)));
+            let update = if newer { inst::check_update(&state).ok().flatten() } else { None };
+            (latest, update)
+        }));
     }
 
     /// The newest release tag when it is newer than install `i`.
@@ -57,6 +145,322 @@ impl Installs {
     fn selected(&self) -> Option<&Install> {
         self.insts.get(self.list.sel)
     }
+
+    fn active(&self, ctx: &Ctx) -> Option<&Install> {
+        self.insts.iter().find(|i| Some(&i.name) == ctx.state.install.as_ref()).or(self.insts.first())
+    }
+
+    /// The question before the update: what happens, and to the servers running.
+    fn ask_update(&mut self, ctx: &mut Ctx) {
+        let (Some((tag, v)), Some(cur)) = (self.update.clone(), self.active(ctx).cloned()) else { return };
+        let name = inst::release_name(&tag, &v.variant);
+        if inst::downloading(&name) {
+            return ctx.toast(
+                trf!(
+                    "{name} is being downloaded right now (here or by another Corral): wait for it",
+                    "{name} si sta scaricando proprio ora (qui o da un altro Corral): aspetta che finisca"
+                ),
+                WARN,
+            );
+        }
+        if inst::exists(&name) {
+            let q = trf!(
+                "{name} is already installed: make it the active one? ({} stays: z goes back to it)",
+                "{name} è già installata: la rendo attiva? ({} resta: z torna lì)",
+                cur.name
+            );
+            return ctx.ask("switch", Modal::ask(&q, true));
+        }
+        let mut body = vec![
+            Line::from(vec![
+                sp("1  ", bold(SIDE)),
+                sp(
+                    trf!(
+                        "download {name} ({}) as a new install",
+                        "scarico {name} ({}) come nuova installazione",
+                        size(v.size)
+                    ),
+                    st(FG),
+                ),
+            ]),
+            Line::from(vec![
+                sp("2  ", bold(SIDE)),
+                sp(
+                    tr!(
+                        "check that it starts (llama-server --version): if not, it goes away",
+                        "controllo che parta (llama-server --version): se no, la tolgo"
+                    ),
+                    st(FG),
+                ),
+            ]),
+            Line::from(vec![
+                sp("3  ", bold(SIDE)),
+                sp(
+                    trf!(
+                        "make it the active one; {} stays, and z goes back to it",
+                        "la rendo attiva; {} resta, e z torna lì",
+                        cur.name
+                    ),
+                    st(FG),
+                ),
+            ]),
+        ];
+        let n = install_users(ctx, &cur).len();
+        if n > 0 {
+            body.push(Line::default());
+            body.push(Line::from(sp(
+                trf!(
+                    "{n} servers run on {}: they keep running on it until you restart them",
+                    "{n} server girano su {}: continuano lì finché non li riavvii",
+                    cur.name
+                ),
+                st(WARN),
+            )));
+        }
+        body.push(Line::default());
+        body.push(Line::from(sp(tr!("Update?", "Aggiorno?"), st(FG))));
+        let title = trf!("update to {tag}", "aggiorna a {tag}");
+        ctx.ask("update", Modal::confirm(&title, body, true));
+    }
+
+    fn start_update(&mut self) {
+        let Some((tag, v)) = self.update.clone() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let task = Task::spawn(move |tx| {
+            let mut last = String::new();
+            let progress = |file: &str, p: Dl| {
+                if file != last {
+                    last = file.to_string();
+                    let _ = tx.send(UpMsg::File(last.clone()));
+                }
+                let _ = tx.send(UpMsg::Prog(p));
+                !stop.load(Ordering::Relaxed)
+            };
+            let r = inst::install_verified(&tag, &v, &mut { progress }, &mut || drop(tx.send(UpMsg::Checking)));
+            let _ = tx.send(UpMsg::Done(r));
+        });
+        self.job = Some((task, cancel, Transfer::new(""), false));
+    }
+
+    /// Make install `name` the active one (after an update, or one already there).
+    fn switch_to(&mut self, ctx: &mut Ctx, name: &str, version: Option<String>) {
+        let old = self.active(ctx).cloned();
+        if let Err(e) = inst::activate(&mut ctx.state, name) {
+            return ctx.error(e);
+        }
+        ctx.reload_hw();
+        let v = version.map_or(String::new(), |v| format!(" ({v})"));
+        let back = old.as_ref().map_or(String::new(), |o| trf!(" · z goes back to {}", " · z torna a {}", o.name));
+        ctx.toast(trf!("✓ now on {name}{v}{back}", "✓ ora su {name}{v}{back}"), OK);
+        if let Some(o) = old {
+            warn_users(ctx, &o);
+        }
+        self.resume(ctx);
+    }
+
+    fn ask_rollback(&mut self, ctx: &mut Ctx) {
+        let Some(p) = self.prev.clone() else {
+            return ctx.toast(
+                tr!("no earlier install to go back to", "nessuna installazione precedente a cui tornare"),
+                WARN,
+            );
+        };
+        let cur = self.active(ctx).map_or(String::new(), |i| i.name.clone());
+        let q = trf!(
+            "go back to {}? ({cur} stays: enter on it switches again)",
+            "torno a {}? ({cur} resta: invio su di essa per ripassarci)",
+            p.name
+        );
+        ctx.ask("rollback", Modal::ask(&q, true));
+    }
+
+    fn rollback(&mut self, ctx: &mut Ctx) {
+        let cur = self.active(ctx).cloned();
+        match inst::rollback(&mut ctx.state) {
+            Ok(p) => {
+                ctx.reload_hw();
+                ctx.toast(trf!("↩ back on {}", "↩ di nuovo su {}", p.name), OK);
+                if let Some(c) = cur {
+                    warn_users(ctx, &c);
+                }
+                self.resume(ctx);
+            }
+            Err(e) => ctx.error(e),
+        }
+    }
+
+    fn ask_remove(&mut self, ctx: &mut Ctx, i: Install) {
+        // an imported folder only leaves the list: its files stay where the servers use them
+        if i.kind != "external" && !self.guard.free(ctx, &i.name, install_users(ctx, &i), "remove") {
+            self.pending = Some(i);
+            return;
+        }
+        let q = if i.kind == "external" {
+            trf!(
+                "remove {} from the list? (the original folder isn't touched)",
+                "tolgo {} dall'elenco? (la cartella originale non viene toccata)",
+                i.name
+            )
+        } else {
+            trf!("delete {} and all its files?", "elimino {} e tutti i suoi file?", inst::install_dir(&i).display())
+        };
+        ctx.ask("remove", Modal::ask(&q, i.kind == "external"));
+        self.pending = Some(i);
+    }
+
+    fn ask_rebuild(&mut self, ctx: &mut Ctx, i: Install) {
+        if !self.guard.free(ctx, &i.name, install_users(ctx, &i), "rebuild") {
+            self.pending = Some(i);
+            return;
+        }
+        let r = i.git_ref.clone().unwrap_or("master".into());
+        ctx.ask("ref", Modal::prompt(&trf!("update {}", "aggiorna {}", i.name), "branch / tag / commit", &r));
+        self.pending = Some(i);
+    }
+
+    fn on_update_key(&mut self, ctx: &mut Ctx) {
+        let Some(i) = self.selected().cloned() else { return };
+        let is_active = self.active(ctx).is_some_and(|a| a.name == i.name);
+        match i.kind.as_str() {
+            "source" => self.ask_rebuild(ctx, i),
+            "release" if is_active && self.update.is_some() => self.ask_update(ctx),
+            "release" => match (self.newer(&i), inst::release_variant(&i)) {
+                (Some(l), Some(v)) => {
+                    let q = trf!(
+                        "install {} next to {} and make it the active one? (the old one stays as a fallback)",
+                        "installo {} accanto a {} e la rendo attiva? (la vecchia resta come fallback)",
+                        inst::release_name(l, &v),
+                        i.name
+                    );
+                    ctx.ask("upgrade", Modal::ask(&q, true));
+                }
+                (Some(_), None) => ctx.toast(
+                    tr!(
+                        "unknown variant: install the new release with r",
+                        "variante sconosciuta: installa la nuova release con r"
+                    ),
+                    WARN,
+                ),
+                (None, _) if self.ltask.is_some() => {
+                    ctx.toast(tr!("checking the latest release…", "controllo l'ultima release…"), WARN)
+                }
+                (None, _) => match &self.latest {
+                    Some(l) => {
+                        ctx.toast(trf!("already on the latest release ({l})", "già all'ultima release ({l})"), OK)
+                    }
+                    None => ctx.toast(
+                        tr!(
+                            "latest release unknown (GitHub unreachable?): use r",
+                            "ultima release sconosciuta (GitHub non raggiungibile?): usa r"
+                        ),
+                        WARN,
+                    ),
+                },
+            },
+            _ => ctx.toast(
+                tr!(
+                    "imported folders are updated by hand: I don't touch them",
+                    "le cartelle importate si aggiornano a mano, non le tocco"
+                ),
+                WARN,
+            ),
+        }
+    }
+
+    fn answer(&mut self, tag: &str, a: &Answer, ctx: &mut Ctx) -> Act {
+        match (tag, a) {
+            ("import", Answer::Text(t)) if !t.is_empty() => match inst::import_dir(&expand(t)) {
+                Ok(i) => {
+                    ctx.toast(trf!("✓ imported {} ({})", "✓ importata {} ({})", i.name, i.backend), OK);
+                    activate(ctx, &i);
+                    self.resume(ctx);
+                }
+                Err(e) => ctx.error(e),
+            },
+            ("remove", Answer::Yes) => {
+                if let Some(i) = self.pending.take() {
+                    match inst::remove(&i) {
+                        Ok(()) => ctx.toast(trf!("deleted {}", "eliminata {}", i.name), OK),
+                        Err(e) => ctx.error(e),
+                    }
+                    if ctx.state.install.as_ref() == Some(&i.name) {
+                        ctx.state.install = None;
+                        ctx.save();
+                    }
+                    ctx.reload_hw();
+                    self.resume(ctx);
+                }
+            }
+            ("update", Answer::Yes) => self.start_update(),
+            ("switch", Answer::Yes) => {
+                if let Some((tag, v)) = self.update.clone() {
+                    self.switch_to(ctx, &inst::release_name(&tag, &v.variant), None);
+                }
+            }
+            ("rollback", Answer::Yes) => self.rollback(ctx),
+            ("stop", Answer::Yes) => {
+                if let Some((_, c, _, _)) = &self.job {
+                    c.store(true, Ordering::Relaxed);
+                }
+            }
+            ("upgrade", Answer::Yes) => {
+                if let Some(i) = self.selected()
+                    && let (Some(tag), Some(v)) = (self.latest.clone(), inst::release_variant(i))
+                {
+                    return Act::Push(Box::new(ReleaseScreen::upgrade(tag, v)));
+                }
+            }
+            ("ref", Answer::Text(r)) if !r.is_empty() => {
+                if let Some(mut i) = self.pending.take() {
+                    i.git_ref = Some(r.clone());
+                    return Act::Push(Box::new(Build::update(i)));
+                }
+            }
+            _ => {}
+        }
+        Act::None
+    }
+
+    /// The notes above the list: a newer build of the active install, what `z` goes back to.
+    fn notes(&self, ctx: &Ctx) -> Vec<Line<'static>> {
+        let mut out = vec![];
+        let active = self.active(ctx);
+        if let (Some((tag, v)), Some(a)) = (&self.update, active) {
+            out.push(Line::from(sp(
+                trf!(
+                    "↑ {tag} is out for {}: u on {} installs it next to it, checks it and switches (z goes back)",
+                    "↑ è uscita la {tag} per {}: u su {} la installa accanto, la prova e ci passa (z torna indietro)",
+                    v.variant,
+                    a.name
+                ),
+                bold(WARN),
+            )));
+        } else {
+            let have_latest = self.insts.iter().any(|i| i.git_ref.is_some() && i.git_ref == self.latest);
+            let outdated = self.insts.iter().any(|i| self.newer(i).is_some());
+            if let Some(l) = self.latest.as_ref().filter(|_| outdated && !have_latest) {
+                out.push(Line::from(sp(
+                    trf!(
+                        "↑ new release {l} available: select a release and press u (the old one stays)",
+                        "↑ nuova release {l} disponibile: seleziona una release e premi u (la vecchia resta)"
+                    ),
+                    st(WARN),
+                )));
+            }
+        }
+        if let Some(p) = &self.prev {
+            out.push(Line::from(sp(
+                trf!(
+                    "↩ before it: {} · z goes back to it (until you delete it)",
+                    "↩ prima c'era: {} · z ci torna (finché non la elimini)",
+                    p.name
+                ),
+                st(DIM),
+            )));
+        }
+        out
+    }
 }
 
 impl Screen for Installs {
@@ -65,15 +469,21 @@ impl Screen for Installs {
     }
 
     fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
-        vec![
+        if self.job.is_some() {
+            return vec![(KeyCode::Esc, "esc", tr!("stop the update", "interrompi l'aggiornamento"))];
+        }
+        let mut k = vec![
             (KeyCode::Enter, tr!("enter", "invio"), tr!("activate", "attiva")),
             (KeyCode::Char('r'), "r", "release"),
             (KeyCode::Char('b'), "b", "build"),
             (KeyCode::Char('i'), "i", tr!("import", "importa")),
             (KeyCode::Char('u'), "u", tr!("update", "aggiorna")),
-            (KeyCode::Char('x'), "x", tr!("delete", "elimina")),
-            (KeyCode::Esc, "esc", tr!("back", "indietro")),
-        ]
+        ];
+        if self.prev.is_some() {
+            k.push((KeyCode::Char('z'), "z", tr!("go back", "torna indietro")));
+        }
+        k.extend([(KeyCode::Char('x'), "x", tr!("delete", "elimina")), (KeyCode::Esc, "esc", tr!("back", "indietro"))]);
+        k
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
@@ -106,19 +516,13 @@ impl Screen for Installs {
             f.render_widget(Paragraph::new(t), area);
             return;
         }
-        let mut area = area;
-        let have_latest = self.insts.iter().any(|i| i.git_ref.is_some() && i.git_ref == self.latest);
-        let outdated = self.insts.iter().any(|i| self.newer(i).is_some());
-        if let Some(l) = self.latest.as_ref().filter(|_| outdated && !have_latest) {
-            let [note, rest] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-            let msg = trf!(
-                "↑ new release {l} available: select a release and press u (the old one stays)",
-                "↑ nuova release {l} disponibile: seleziona una release e premi u (la vecchia resta)"
-            );
-            f.render_widget(Paragraph::new(sp(msg, st(WARN))), note);
-            area = rest;
-        }
-        let active = ctx.state.install.clone().or(self.insts.first().map(|i| i.name.clone()));
+        let notes = self.notes(ctx);
+        let job_h = if self.job.is_some() { 7 } else { 0 };
+        let notes_h = if notes.is_empty() { 0 } else { notes.len() as u16 + 1 };
+        let [note, table, job] =
+            Layout::vertical([Constraint::Length(notes_h), Constraint::Fill(1), Constraint::Length(job_h)]).areas(area);
+        f.render_widget(Paragraph::new(notes), note);
+        let active = self.active(ctx).map(|i| i.name.clone());
         self.list.mark = self.insts.iter().position(|i| Some(&i.name) == active.as_ref());
         let rows = self
             .insts
@@ -130,13 +534,12 @@ impl Screen for Installs {
                     Some(l) => sp(format!("{v} ↑ {l}"), st(WARN)),
                     None => cell(v.clone()),
                 };
-                vec![
-                    sp(i.name.clone(), bold(FG)),
-                    cell(i.kind.clone()),
-                    cell(i.backend.clone()),
-                    v,
-                    sp(short(&i.bin_dir), st(DIM)),
-                ]
+                let name = if self.prev.as_ref().is_some_and(|p| p.name == i.name) {
+                    sp(format!("{} ↩", i.name), bold(FG))
+                } else {
+                    sp(i.name.clone(), bold(FG))
+                };
+                vec![name, cell(i.kind.clone()), cell(i.backend.clone()), v, sp(short(&i.bin_dir), st(DIM))]
             })
             .collect();
         let head = [
@@ -146,55 +549,42 @@ impl Screen for Installs {
             tr!("version", "versione"),
             tr!("binaries", "binari"),
         ];
-        self.list.draw(f, area, &head, rows, ctx);
+        self.list.draw(f, table, &head, rows, ctx);
+        if let Some((_, _, t, checking)) = &self.job {
+            let blk = panel(tr!("update", "aggiornamento"), LOAD);
+            let inner = blk.inner(job);
+            f.render_widget(blk, job);
+            let mut lines = t.lines(inner.width as usize);
+            if *checking {
+                lines = vec![Line::from(sp(
+                    format!("{} {}", spinner(), tr!("checking that it starts…", "controllo che parta…")),
+                    st(LOAD),
+                ))];
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+        }
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
-        if let Ev::Answer(tag, a) = ev {
-            match (*tag, a) {
-                ("import", Answer::Text(t)) if !t.is_empty() => match inst::import_dir(&expand(t)) {
-                    Ok(i) => {
-                        ctx.toast(trf!("✓ imported {} ({})", "✓ importata {} ({})", i.name, i.backend), OK);
-                        activate(ctx, &i);
-                        self.resume(ctx);
-                    }
-                    Err(e) => ctx.error(e),
-                },
-                ("remove", Answer::Yes) => {
-                    if let Some(i) = self.selected().cloned() {
-                        match inst::remove(&i) {
-                            Ok(()) => ctx.toast(trf!("deleted {}", "eliminata {}", i.name), OK),
-                            Err(e) => ctx.error(e),
-                        }
-                        if ctx.state.install.as_ref() == Some(&i.name) {
-                            ctx.state.install = None;
-                            ctx.save();
-                        }
-                        ctx.reload_hw();
-                        self.resume(ctx);
-                    }
-                }
-                ("upgrade", Answer::Yes) => {
-                    if let Some(i) = self.selected()
-                        && let (Some(tag), Some(v)) = (self.latest.clone(), inst::release_variant(i))
-                    {
-                        return Act::Push(Box::new(ReleaseScreen::upgrade(tag, v)));
-                    }
-                }
-                ("ref", Answer::Text(r)) if !r.is_empty() => {
-                    if let Some(mut i) = self.selected().cloned() {
-                        i.git_ref = Some(r.clone());
-                        return Act::Push(Box::new(Build::update(i)));
-                    }
-                }
-                _ => {}
-            }
+        if self.guard.on(ev, ctx) {
             return Act::None;
+        }
+        if let Ev::Answer(tag, a) = ev {
+            return self.answer(tag, a, ctx);
+        }
+        if self.job.is_some() {
+            // nothing else while a build is downloaded and switched to
+            if matches!(key(ev), Some(KeyCode::Esc | KeyCode::Char('q'))) {
+                ctx.ask("stop", Modal::ask(tr!("stop the update?", "interrompo l'aggiornamento?"), false));
+                return Act::None;
+            }
+            return if matches!(ev, Ev::Key(_)) { Act::Pass } else { Act::None };
         }
         if let Some(Hit::Open(i)) = self.list.on(ev) {
             let i = self.insts[i].clone();
             ctx.toast(trf!("active: {}", "attiva: {}", i.name), OK);
             activate(ctx, &i);
+            self.prev = inst::previous(&ctx.state);
             return Act::None;
         }
         match key(ev) {
@@ -216,73 +606,16 @@ impl Screen for Installs {
                 Act::None
             }
             Some(KeyCode::Char('u')) => {
-                match self.selected() {
-                    Some(i) if i.kind == "source" => {
-                        let r = i.git_ref.clone().unwrap_or("master".into());
-                        ctx.ask(
-                            "ref",
-                            Modal::prompt(&trf!("update {}", "aggiorna {}", i.name), "branch / tag / commit", &r),
-                        );
-                    }
-                    Some(i) if i.kind == "release" => match (self.newer(i), inst::release_variant(i)) {
-                        (Some(l), Some(v)) => {
-                            let q = trf!(
-                                "install {} next to {} and make it the active one? (the old one stays as a fallback)",
-                                "installo {} accanto a {} e la rendo attiva? (la vecchia resta come fallback)",
-                                inst::release_name(l, &v),
-                                i.name
-                            );
-                            ctx.ask("upgrade", Modal::ask(&q, true));
-                        }
-                        (Some(_), None) => ctx.toast(
-                            tr!(
-                                "unknown variant: install the new release with r",
-                                "variante sconosciuta: installa la nuova release con r"
-                            ),
-                            WARN,
-                        ),
-                        (None, _) if self.ltask.is_some() => {
-                            ctx.toast(tr!("checking the latest release…", "controllo l'ultima release…"), WARN)
-                        }
-                        (None, _) => match &self.latest {
-                            Some(l) => ctx
-                                .toast(trf!("already on the latest release ({l})", "già all'ultima release ({l})"), OK),
-                            None => ctx.toast(
-                                tr!(
-                                    "latest release unknown (GitHub unreachable?): use r",
-                                    "ultima release sconosciuta (GitHub non raggiungibile?): usa r"
-                                ),
-                                WARN,
-                            ),
-                        },
-                    },
-                    Some(_) => ctx.toast(
-                        tr!(
-                            "imported folders are updated by hand: I don't touch them",
-                            "le cartelle importate si aggiornano a mano, non le tocco"
-                        ),
-                        WARN,
-                    ),
-                    None => {}
-                }
+                self.on_update_key(ctx);
+                Act::None
+            }
+            Some(KeyCode::Char('z')) => {
+                self.ask_rollback(ctx);
                 Act::None
             }
             Some(KeyCode::Char('x')) => {
-                if let Some(i) = self.selected() {
-                    let q = if i.kind == "external" {
-                        trf!(
-                            "remove {} from the list? (the original folder isn't touched)",
-                            "tolgo {} dall'elenco? (la cartella originale non viene toccata)",
-                            i.name
-                        )
-                    } else {
-                        trf!(
-                            "delete {} and all its files?",
-                            "elimino {} e tutti i suoi file?",
-                            inst::install_dir(i).display()
-                        )
-                    };
-                    ctx.ask("remove", Modal::ask(&q, i.kind == "external"));
+                if let Some(i) = self.selected().cloned() {
+                    self.ask_remove(ctx, i);
                 }
                 Act::None
             }
@@ -290,24 +623,63 @@ impl Screen for Installs {
         }
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) -> Act {
-        if let Some(t) = self.ltask.as_mut()
-            && let Some(l) = t.poll().pop()
-        {
-            (self.latest, self.ltask) = (l, None);
+    fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !self.started {
+            self.start(ctx);
+        }
+        if let Some((l, u)) = answer(&mut self.ltask) {
+            (self.latest, self.update) = (l, u);
         }
         for (i, v) in self.vtask.poll() {
             if let Some(slot) = self.versions.get_mut(i) {
                 *slot = v;
             }
         }
+        match (self.guard.ready(ctx), self.pending.clone()) {
+            (Some("remove"), Some(i)) => self.ask_remove(ctx, i),
+            (Some("rebuild"), Some(i)) => self.ask_rebuild(ctx, i),
+            _ => {}
+        }
+        let Some((task, _, bar, checking)) = self.job.as_mut() else { return Act::None };
+        let mut done = None;
+        for m in task.poll() {
+            match m {
+                UpMsg::File(f) => *bar = Transfer::new(&f),
+                UpMsg::Prog(p) => bar.update(p),
+                UpMsg::Checking => *checking = true,
+                UpMsg::Done(r) => done = Some(r),
+            }
+        }
+        match done {
+            Some(Ok((i, version))) => {
+                self.job = None;
+                super::notify(&trf!("updated to {}", "aggiornato a {}", i.name));
+                self.switch_to(ctx, &i.name, Some(version));
+            }
+            Some(Err(e)) => {
+                self.job = None;
+                super::notify(tr!("llama.cpp update failed", "aggiornamento di llama.cpp non riuscito"));
+                ctx.error(trf!("update failed: {e}", "aggiornamento non riuscito: {e}"));
+            }
+            None => {}
+        }
         Act::None
     }
 
-    fn resume(&mut self, _ctx: &mut Ctx) {
+    fn resume(&mut self, ctx: &mut Ctx) {
         let sel = self.list.sel;
-        *self = Self::new();
+        let old = std::mem::replace(self, Self::new());
+        self.started = true;
+        self.prev = inst::previous(&ctx.state);
         self.list.sel = sel.min(self.insts.len().saturating_sub(1));
+        // what GitHub said still holds while the active install is the same
+        if old.checked_for.is_some() && old.checked_for.as_ref() == self.active(ctx).map(|i| &i.name) {
+            (self.latest, self.update, self.ltask, self.checked_for) =
+                (old.latest, old.update, old.ltask, old.checked_for);
+        } else {
+            self.latest = old.latest;
+            self.check(ctx);
+        }
     }
 }
 
@@ -324,6 +696,7 @@ pub struct ReleaseScreen {
     list: List,
     job: Option<(Task<Fetch<Install>>, Arc<AtomicBool>, Transfer)>,
     upgrade: Option<(String, String)>, // (tag, variant) to install right after loading
+    guard: Guard,
 }
 
 impl ReleaseScreen {
@@ -337,6 +710,7 @@ impl ReleaseScreen {
             list: List::new(0),
             job: None,
             upgrade: None,
+            guard: Guard::default(),
         }
     }
 
@@ -357,7 +731,7 @@ impl ReleaseScreen {
         match self.variants.iter().position(|v| v.variant == variant) {
             Some(i) => {
                 self.list.sel = i;
-                self.start();
+                self.install(ctx);
             }
             None => ctx.toast(
                 trf!("{tag} has no {variant} variant: pick one", "{tag} non ha la variante {variant}: scegline una"),
@@ -388,6 +762,28 @@ impl ReleaseScreen {
         self.variants = v;
         self.list = List::new(rec);
         self.list.mark = Some(rec);
+    }
+
+    /// Install the selected variant; one already there is asked about first, and refused while it
+    /// is being downloaded or a server runs on it.
+    fn install(&mut self, ctx: &mut Ctx) {
+        let name = inst::release_name(&self.releases[self.tag].tag_name, &self.variants[self.list.sel].variant);
+        if inst::downloading(&name) {
+            return ctx.toast(
+                trf!(
+                    "{name} is being downloaded right now (here or by another Corral): wait for it",
+                    "{name} si sta scaricando proprio ora (qui o da un altro Corral): aspetta che finisca"
+                ),
+                WARN,
+            );
+        }
+        let Some(old) = inst::all_installs().into_iter().find(|i| i.name == name) else { return self.start() };
+        if self.guard.free(ctx, &name, install_users(ctx, &old), "reinstall") {
+            ctx.ask(
+                "reinstall",
+                Modal::ask(&trf!("{name} already exists, install it again?", "{name} esiste già, reinstallo?"), false),
+            );
+        }
     }
 
     fn start(&mut self) {
@@ -503,6 +899,9 @@ impl Screen for ReleaseScreen {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if self.guard.on(ev, ctx) {
+            return Act::None;
+        }
         match ev {
             Ev::Answer("reinstall", Answer::Yes) => {
                 self.start();
@@ -528,18 +927,7 @@ impl Screen for ReleaseScreen {
             if self.variants.is_empty() {
                 self.pick_tag(i, ctx);
             } else {
-                let name = inst::release_name(&self.releases[self.tag].tag_name, &self.variants[i].variant);
-                if inst::exists(&name) {
-                    ctx.ask(
-                        "reinstall",
-                        Modal::ask(
-                            &trf!("{name} already exists, install it again?", "{name} esiste già, reinstallo?"),
-                            false,
-                        ),
-                    );
-                } else {
-                    self.start();
-                }
+                self.install(ctx);
             }
             return Act::None;
         }
@@ -552,6 +940,9 @@ impl Screen for ReleaseScreen {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if self.guard.ready(ctx).is_some() && !self.variants.is_empty() && self.job.is_none() {
+            self.install(ctx);
+        }
         if let Some(t) = self.load.as_mut()
             && let Some(r) = t.poll().pop()
         {
@@ -631,6 +1022,7 @@ pub struct Build {
     pct: usize,
     log: VecDeque<Line<'static>>,
     t0: Instant,
+    guard: Guard,
 }
 
 impl Build {
@@ -654,6 +1046,7 @@ impl Build {
             pct: 0,
             log: VecDeque::new(),
             t0: Instant::now(),
+            guard: Guard::default(),
         }
     }
 
@@ -716,20 +1109,7 @@ impl Build {
             ("name", Answer::Text(n)) if !n.is_empty() => {
                 let n = inst::sanitize(n);
                 self.inst = Some(Install { name: n.clone(), ..placeholder() });
-                if inst::exists(&n) {
-                    ctx.ask(
-                        "overwrite",
-                        Modal::ask(
-                            &trf!(
-                                "{n} already exists, delete it and build again?",
-                                "{n} esiste già, la cancello e ricompilo?"
-                            ),
-                            false,
-                        ),
-                    );
-                } else {
-                    self.create(ctx, &n);
-                }
+                self.ask_overwrite(ctx);
             }
             ("overwrite", Answer::Yes) => {
                 let n = self.inst.as_ref().map(|i| i.name.clone()).unwrap_or_default();
@@ -737,6 +1117,27 @@ impl Build {
             }
             ("stop", Answer::Yes) => self.cancel.store(true, Ordering::Relaxed),
             _ => {}
+        }
+    }
+
+    /// A name already taken is asked about first, and refused while a server runs on that install.
+    fn ask_overwrite(&mut self, ctx: &mut Ctx) {
+        let n = self.inst.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        match inst::all_installs().into_iter().find(|i| i.name == n) {
+            Some(old) if !self.guard.free(ctx, &n, install_users(ctx, &old), "overwrite") => {}
+            _ if inst::exists(&n) => {
+                ctx.ask(
+                    "overwrite",
+                    Modal::ask(
+                        &trf!(
+                            "{n} already exists, delete it and build again?",
+                            "{n} esiste già, la cancello e ricompilo?"
+                        ),
+                        false,
+                    ),
+                );
+            }
+            _ => self.create(ctx, &n),
         }
     }
 }
@@ -814,6 +1215,9 @@ impl Screen for Build {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if self.guard.on(ev, ctx) {
+            return Act::None;
+        }
         if let Ev::Answer(tag, a) = ev {
             self.answer(tag, a, ctx);
             return Act::None;
@@ -846,6 +1250,9 @@ impl Screen for Build {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if self.guard.ready(ctx).is_some() {
+            self.ask_overwrite(ctx);
+        }
         if let Some(l) = self.lines.as_mut() {
             for p in l.poll() {
                 match p {
