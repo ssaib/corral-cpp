@@ -21,6 +21,12 @@ pub struct Record {
     pub args: String, // the preset-derived llama-bench arguments
     pub pp: f64,      // prompt processing, tokens/s
     pub tg: f64,      // generation, tokens/s
+    /// the preset's name ("" = runs from before it was saved, or not from a preset)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset: String,
+    /// llama.cpp's build as `installs::version` shows it ("" = before it was saved: see `build_of`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build: String,
 }
 
 pub fn history_path() -> PathBuf {
@@ -74,6 +80,30 @@ pub fn params(p: &Preset) -> Vec<String> {
     out
 }
 
+/// `params` for this computer. llama-bench has no auto-fit: with the layers on GPU left on auto it
+/// tries them all and runs out of memory on a model bigger than the VRAM. So llama-fit-params
+/// sizes them first (and, for MoE models, which experts stay in RAM). Blocking: about a second.
+pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<String>, String> {
+    let auto = matches!(p.get("ngl").map_or("", String::as_str), "" | "auto");
+    if !auto || p.get("fit").is_some_and(|f| f == "off") {
+        return Ok(params(p)); // the layers are set, or the server too would load them all
+    }
+    let refuse = |why: String| {
+        trf!(
+            "layers on GPU on auto, which llama-bench can't size: {why} · set them in the preset",
+            "layer su GPU su auto, che llama-bench non sa dimensionare: {why} · impostali nel preset"
+        )
+    };
+    let fit = crate::preset::fit_params(inst, model, p).map_err(refuse)?;
+    if !fit.ok {
+        let last = fit.tail.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+        return Err(refuse(clip(last.trim(), 100)));
+    }
+    let mut fitted = p.clone();
+    crate::preset::apply_fit(&mut fitted, &fit.fitted);
+    Ok(params(&fitted))
+}
+
 /// pp / tg tokens/s from llama-bench's `-o jsonl` lines.
 pub fn parse(lines: &[String]) -> Option<(f64, f64)> {
     let (mut pp, mut tg) = (None, None);
@@ -86,6 +116,17 @@ pub fn parse(lines: &[String]) -> Option<(f64, f64)> {
         }
     }
     Some((pp?, tg?))
+}
+
+/// The build llama-bench's jsonl lines name ("build_number", "build_commit"), as `installs::version`
+/// shows it.
+pub fn build_in(lines: &[String]) -> Option<String> {
+    let v = lines.iter().find_map(|l| serde_json::from_str::<Value>(l).ok())?;
+    let commit = v["build_commit"].as_str().unwrap_or("");
+    match v["build_number"].as_u64() {
+        Some(n) if n > 1 => Some(format!("b{n} · {commit}")),
+        _ => (!commit.is_empty()).then(|| commit.to_string()),
+    }
 }
 
 pub fn history() -> Vec<Record> {
@@ -106,9 +147,8 @@ pub fn command(inst: &Install, model: &Path, args: &[String]) -> Vec<String> {
     c
 }
 
-/// Run llama-bench (see `command`) with its output in logs/, and add the result to the history.
-/// Blocking: run it in a thread. `on_line` gets its progress lines; `cancel` stops it.
-pub fn measure(
+/// llama-bench once (see `command`), its output in logs/; the record isn't saved yet.
+fn run(
     inst: &Install,
     model: &Path,
     args: &[String],
@@ -135,7 +175,147 @@ pub fn measure(
     let Some((pp, tg)) = parse(&json) else {
         return Err(trf!("no results · log: {}", "nessun risultato · log: {}", log.display()));
     };
-    let rec = Record { date: stamp(), model: ps(model), install: inst.name.clone(), args: args.join(" "), pp, tg };
+    let rec = Record {
+        date: stamp(),
+        model: ps(model),
+        install: inst.name.clone(),
+        args: args.join(" "),
+        pp,
+        tg,
+        preset: String::new(),
+        build: build_in(&json).unwrap_or_default(),
+    };
+    Ok(rec)
+}
+
+/// Run llama-bench (see `command`) with its output in logs/, and add the result to the history.
+/// Blocking: run it in a thread. `on_line` gets its progress lines; `cancel` stops it.
+pub fn measure(
+    inst: &Install,
+    model: &Path,
+    args: &[String],
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<Record, String> {
+    let mut rec = run(inst, model, args, cancel, on_line)?;
+    if rec.build.is_empty() {
+        rec.build = installs::version(inst);
+    }
     append(&rec)?;
     Ok(rec)
+}
+
+/// `measure` with preset `name`'s values `p`: the layers on auto are sized first (see
+/// `fitted_params`), and the record keeps the preset's name and the build, for `compare`.
+pub fn measure_preset(
+    inst: &Install,
+    model: &Path,
+    name: &str,
+    p: &Preset,
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<Record, String> {
+    let args = fitted_params(inst, model, p)?;
+    let mut rec = run(inst, model, &args, cancel, on_line)?;
+    rec.preset = name.into();
+    if rec.build.is_empty() {
+        rec.build = installs::version(inst);
+    }
+    append(&rec)?;
+    Ok(rec)
+}
+
+// -- comparisons ---------------------------------------------------------------------------------------
+
+/// The build a record ran on: saved since Corral 0.7; for older records the tag in a release
+/// install's name (rel-b1234-… → "b1234"), else the install's name.
+pub fn build_of(r: &Record) -> String {
+    if !r.build.is_empty() {
+        return r.build.clone();
+    }
+    r.install.strip_prefix("rel-").and_then(|t| t.split('-').next()).map_or(r.install.clone(), String::from)
+}
+
+/// The build number in "b1234 · abc" / "b1234" (None = a source build's commit, an install name).
+fn build_no(b: &str) -> Option<u64> {
+    installs::tag_no(b.split(' ').next().unwrap_or(""))
+}
+
+/// The runs of one setup on one build: their averages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub build: String,
+    pub runs: usize,
+    pub pp: f64,
+    pub tg: f64,
+    /// the date of the latest run
+    pub last: String,
+}
+
+/// One setup (a model file with the same llama-bench arguments) across the builds it ran on,
+/// oldest build first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setup {
+    pub model: String,
+    /// the model without its quantization (`preset::base_alias`): what compares quantizations
+    pub family: String,
+    pub quant: String,
+    pub preset: String,
+    pub args: String,
+    pub rows: Vec<Row>,
+}
+
+impl Setup {
+    /// The newest build against the one before, in percent: (pp, tg); None with a single build.
+    pub fn change(&self) -> Option<(f64, f64)> {
+        let [.., before, now] = &self.rows[..] else { return None };
+        let pct = |a: f64, b: f64| if a > 0.0 { (b - a) / a * 100.0 } else { 0.0 };
+        Some((pct(before.pp, now.pp), pct(before.tg, now.tg)))
+    }
+}
+
+/// The history grouped by model family, then quantization and preset, each setup across builds
+/// (builds by number; others in the order they were first run). Shows whether an update made a
+/// setup faster or slower, and how quantizations and presets of a model compare.
+pub fn compare(history: &[Record]) -> Vec<Setup> {
+    let mut setups: Vec<Setup> = vec![];
+    for r in history {
+        let model = Path::new(&r.model);
+        let preset = if r.preset.is_empty() { "?".to_string() } else { r.preset.clone() };
+        let i = match setups.iter().position(|s| s.model == r.model && s.args == r.args) {
+            Some(i) => i,
+            None => {
+                setups.push(Setup {
+                    model: r.model.clone(),
+                    family: crate::preset::base_alias(model),
+                    quant: crate::hub::quant_of(&r.model).unwrap_or_default(),
+                    preset,
+                    args: r.args.clone(),
+                    rows: vec![],
+                });
+                setups.len() - 1
+            }
+        };
+        let s = &mut setups[i];
+        if s.preset == "?" && !r.preset.is_empty() {
+            s.preset = r.preset.clone();
+        }
+        let build = build_of(r);
+        match s.rows.iter_mut().find(|row| row.build == build) {
+            Some(row) => {
+                let n = row.runs as f64;
+                row.pp = (row.pp * n + r.pp) / (n + 1.0);
+                row.tg = (row.tg * n + r.tg) / (n + 1.0);
+                row.runs += 1;
+                row.last = r.date.clone();
+            }
+            None => s.rows.push(Row { build, runs: 1, pp: r.pp, tg: r.tg, last: r.date.clone() }),
+        }
+    }
+    for s in &mut setups {
+        // stable: builds without a number keep the order they were first run in
+        s.rows.sort_by_key(|row| build_no(&row.build).unwrap_or(u64::MAX));
+    }
+    setups.sort_by(|a, b| (&a.family, &a.quant, &a.preset, &a.args).cmp(&(&b.family, &b.quant, &b.preset, &b.args)));
+    setups
 }

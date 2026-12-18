@@ -2312,3 +2312,69 @@ fn memory_estimate_counts_mmproj_and_draft() {
     assert!(cmd.windows(2).any(|w| w[0] == "--mmproj") && cmd.windows(2).any(|w| w[0] == "-md"), "{cmd:?}");
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn bench_history_across_builds() {
+    use crate::bench::{self, Record};
+    let rec = |model: &str, install: &str, build: &str, preset: &str, pp: f64, tg: f64| Record {
+        date: "2026-12-18 10:00:00".into(),
+        model: model.into(),
+        install: install.into(),
+        args: "-fa on".into(),
+        pp,
+        tg,
+        preset: preset.into(),
+        build: build.into(),
+    };
+    let h = [
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13000-vulkan", "", "", 1000.0, 40.0), // before builds were saved
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13435-vulkan", "b13435 · 0c93da0", "normal", 900.0, 44.0),
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13435-vulkan", "b13435 · 0c93da0", "normal", 1100.0, 46.0),
+        rec("/m/Qwen3-8B-Q8_0.gguf", "my-build", "", "max", 800.0, 30.0),
+    ];
+    let c = bench::compare(&h);
+    assert_eq!(c.len(), 2);
+    let q4 = &c[0];
+    assert_eq!((q4.family.as_str(), q4.quant.as_str(), q4.preset.as_str()), ("Qwen3-8B", "Q4_K_M", "normal"));
+    assert_eq!(q4.rows.iter().map(|r| r.build.as_str()).collect::<Vec<_>>(), ["b13000", "b13435 · 0c93da0"]);
+    assert_eq!((q4.rows[1].runs, q4.rows[1].pp, q4.rows[1].tg), (2, 1000.0, 45.0));
+    let (pp, tg) = q4.change().unwrap();
+    assert!(pp.abs() < 1e-9 && (tg - 12.5).abs() < 1e-9, "{pp} {tg}");
+    assert_eq!(c[1].rows[0].build, "my-build");
+    assert!(c[1].change().is_none());
+    // the build in llama-bench's own output
+    let line = r#"{"build_commit": "0c93da0d7", "build_number": 13435, "n_prompt": 512}"#.to_string();
+    assert_eq!(bench::build_in(&[line]).as_deref(), Some("b13435 · 0c93da0d7"));
+}
+
+#[test]
+fn bench_with_layers_on_auto_is_sized_first() {
+    use crate::installs::Install;
+    let none = Install {
+        name: "w3-nofit".into(),
+        kind: "external".into(),
+        backend: "cpu".into(),
+        bin_dir: common::ps(&common::BASE.join("nowhere")),
+        git_ref: None,
+        flags: vec![],
+        src_dir: None,
+    };
+    let mut p = defaults(Path::new("/x/m.gguf"));
+    // no llama-fit-params to size the layers: refused, with what to do
+    let err = crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap_err();
+    assert!(err.contains("impostali nel preset"), "{err}");
+    // layers set: no sizing needed
+    p.insert("ngl".into(), "20".into());
+    assert_eq!(crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap(), ["-ngl", "20"]);
+    #[cfg(unix)]
+    {
+        // the fake fit-params moves layers to the CPU for a model bigger than its 11 GiB
+        let dir = common::BASE.parent().unwrap().join("w3-bench");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("Big-Q4_K_M.gguf");
+        std::fs::write(&big, crate::fake::gguf(80, 0, 4096, 10)).unwrap();
+        let args = crate::bench::fitted_params(&crate::fake::install(), &big, &defaults(&big)).unwrap();
+        let ngl: u32 = args.windows(2).find(|w| w[0] == "-ngl").map(|w| w[1].parse().unwrap()).unwrap();
+        assert!(ngl < 80, "{args:?}");
+    }
+}
