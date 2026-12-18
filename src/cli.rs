@@ -41,6 +41,9 @@ commands, without the interface:
                                            running already is the one it stays with
                  --another                 start it even if it's running already (on another
                                            port); without it, a running one is an error
+                 --service NAME            what a Windows service's task runs: --foreground,
+                                           tried again 3 times a minute apart after a crash,
+                                           no console, its output in logs/service-NAME.log
   corral status [--json | --prom]          the running servers (and each router's models);
                                            --prom: in the Prometheus text format, per model
                                            (labels server, pid, model, host), only what is known
@@ -62,7 +65,11 @@ commands, without the interface:
                                            all of them; a service's isn't started again
   corral service install <model> [--preset NAME] | --profile NAME
                                            start it with the computer, and again if it crashes
-                                           (Windows: a Task Scheduler task)
+                                           (Windows: a Task Scheduler task that starts corral.exe
+                                           at logon; a console window may flash then. Windows
+                                           Defender may flag an unsigned corral.exe that registers
+                                           itself to start at logon: if it does, use a signed
+                                           release or build your own, or don't use the service)
   corral service list                      the installed services
   corral service remove <name>             remove a service (and stop its server)
   <model>: the file's path, or its name or a part of it (e.g. qwen3-8b)";
@@ -77,6 +84,9 @@ comandi, senza interfaccia:
                                            se è già attivo resta con quello
                  --another                 avvialo anche se è già attivo (su un'altra porta);
                                            senza, uno già attivo è un errore
+                 --service NOME            ciò che esegue l'attività di un servizio Windows:
+                                           --foreground, riprova 3 volte a un minuto di distanza
+                                           se cade, senza console, output in logs/service-NOME.log
   corral status [--json | --prom]          i server attivi (e i modelli di ogni router);
                                            --prom: nel formato testo di Prometheus, per modello
                                            (etichette server, pid, model, host), solo ciò che si sa
@@ -99,7 +109,12 @@ comandi, senza interfaccia:
                                            o tutti; quello di un servizio non riparte
   corral service install <modello> [--preset NOME] | --profile NOME
                                            lo avvia con il computer e lo riavvia se cade
-                                           (Windows: un'attività dell'Utilità di pianificazione)
+                                           (Windows: un'attività dell'Utilità di pianificazione che
+                                           avvia corral.exe all'accesso; una finestra di console può
+                                           comparire per un attimo. Windows Defender può segnalare
+                                           un corral.exe non firmato che si registra per partire
+                                           all'accesso: se succede, usa una release firmata o
+                                           compilala tu, o non usare il servizio)
   corral service list                      i servizi installati
   corral service remove <nome>             toglie un servizio (e ferma il suo server)
   <modello>: il percorso del file, o il nome o una sua parte (es. qwen3-8b)";
@@ -349,12 +364,89 @@ fn or_none(names: &[&str]) -> String {
 // -- start / status / stop ---------------------------------------------------------------------
 
 fn start(rest: &[String]) -> Result<ExitCode, Fail> {
-    let words = split(rest, &["--preset", "--profile"], &["--foreground", "--another"])?;
+    let words = split(rest, &["--preset", "--profile", "--service"], &["--foreground", "--another"])?;
+    match words.values.get("--service") {
+        Some(name) => {
+            leave_console(name);
+            service_loop(|| start_once(&words), SERVICE_RETRY_WAIT)
+        }
+        None => start_once(&words),
+    }
+}
+
+/// A service's crashes in a row before it gives up (its task's script did this before, see
+/// `service_loop`), and the wait before each new try.
+const SERVICE_RETRIES: usize = 3;
+const SERVICE_RETRY_WAIT: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(60) };
+
+/// `start … --foreground --service NAME`, what a Windows service's task runs: `once` (the
+/// server, in the foreground) again after a crash or a failed start, `SERVICE_RETRIES` times at
+/// most, `wait` apart; a stop asked for (or a server that ended with 0) ends it with success, not
+/// tried again. The Task Scheduler's own "restart on failure" only covers a task that couldn't
+/// start at all.
+fn service_loop(mut once: impl FnMut() -> Result<ExitCode, Fail>, wait: Duration) -> Result<ExitCode, Fail> {
+    let mut failures = 0;
+    loop {
+        match once() {
+            Ok(code) if code == ExitCode::SUCCESS => return Ok(code),
+            Ok(_) => {}
+            Err(Fail::Usage(e)) => return Err(Fail::Usage(e)), // wrong words: no use trying again
+            Err(Fail::Error(e)) => eprintln!("corral start: {e}"),
+        }
+        failures += 1;
+        if failures > SERVICE_RETRIES {
+            eprintln!(
+                "{}",
+                trf!(
+                    "failed {failures} times in a row: not tried again",
+                    "fallito {failures} volte di fila: non riprovo"
+                )
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        eprintln!(
+            "{}",
+            trf!(
+                "trying again in {}s ({failures}/{SERVICE_RETRIES})",
+                "riprovo fra {}s ({failures}/{SERVICE_RETRIES})",
+                wait.as_secs()
+            )
+        );
+        thread::sleep(wait);
+    }
+}
+
+/// A service's corral.exe, started by the Task Scheduler at logon, gets a console window of its
+/// own (a console program): it lets go of it at once (the window may flash), and what it says
+/// goes to logs/service-NAME.log. No hidden-window tricks (conhost --headless, scripts): Windows
+/// Defender took them for malware persistence. Elsewhere, or in the tests: nothing.
+fn leave_console(name: &str) {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+        unsafe { FreeConsole() };
+        let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let path = logs().join(format!("service-{name}.log"));
+        if let Ok(file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            // std looks the handles up at every write; never closed: the process's output to the end
+            let h = file.into_raw_handle();
+            unsafe {
+                SetStdHandle(STD_OUTPUT_HANDLE, h);
+                SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    let _ = name;
+}
+
+fn start_once(words: &Words) -> Result<ExitCode, Fail> {
     let (mut state, problem) = load_state();
     if let Some(p) = problem {
         eprintln!("{} {p}", tr!("warning:", "attenzione:"));
     }
-    let target = target(&state, &words)?;
+    let target = target(&state, words)?;
     let inst = installs::active(&state).ok_or(tr!(
         "no llama.cpp install: add one from `corral`",
         "nessuna installazione di llama.cpp: aggiungine una da `corral`"
@@ -366,7 +458,7 @@ fn start(rest: &[String]) -> Result<ExitCode, Fail> {
     if let Err(e) = save_state(&state) {
         eprintln!("{} {e}", tr!("warning:", "attenzione:"));
     }
-    let in_foreground = words.flags.contains("--foreground");
+    let in_foreground = words.flags.contains("--foreground") || words.values.contains_key("--service");
     // running already: a second copy only when asked for; a service started again stays with it
     if !words.flags.contains("--another")
         && let Some(r) = target.running(server::running_now())
@@ -2015,7 +2107,9 @@ fn remove_service(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-// the Task Scheduler (Windows); the Startup folder held the services before
+// the Task Scheduler (Windows). Older kinds, still found, replaced and removed: a task that ran a
+// script (services/NAME.cmd) through conhost --headless and cmd.exe (Windows Defender flagged it as
+// Behavior:Win32/Persistence), and before it (0.6) a script in the Startup folder.
 
 /// A text for the task's XML.
 #[cfg(any(windows, test))]
@@ -2023,60 +2117,35 @@ fn xml_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// Words for cmd.exe: between double quotes it takes every character as it is, except % (doubled
-/// in a script). None: a word with a " (cmd.exe can't quote it).
+/// A word on a Windows command line as programs split it (Corral, through Rust's std, among them):
+/// as it is when it has no space; else in double quotes, the backslashes before the closing quote
+/// doubled. None: a word with a " (no service needs one).
 #[cfg(any(windows, test))]
-fn cmd_words(cmd: &[String]) -> Option<Vec<String>> {
-    let quote =
-        |s: &str| (!s.contains('"')).then(|| format!("\"{}\"", s.replace('%', "%%").replace(['\r', '\n'], " ")));
-    cmd.iter().map(|w| quote(w)).collect()
+fn win_word(s: &str) -> Option<String> {
+    if s.contains('"') {
+        return None;
+    }
+    if !s.is_empty() && !s.contains([' ', '\t']) {
+        return Some(s.into());
+    }
+    let trailing = s.len() - s.trim_end_matches('\\').len();
+    Some(format!("\"{s}{}\"", "\\".repeat(trailing)))
 }
 
-/// The script a service's task runs: `cmd` (corral start … --foreground) with the data in `home`;
-/// a crash (an exit other than 0) starts it again, 3 times at most, a minute apart: the Task
-/// Scheduler's own "restart on failure" only covers a task that couldn't start. None: a word
-/// with a ".
+/// What a service's task runs: `exe` (corral.exe) itself, with the data folder first (`--home`:
+/// a task can't set CORRAL_HOME) and then `words` (start … --foreground --service NAME). None: a
+/// word with a ". The Task Scheduler expands %VARIABLES% in it, as in any task.
 #[cfg(any(windows, test))]
-pub fn task_script(cmd: &[String], home: &Path) -> Option<String> {
-    let words = cmd_words(cmd)?;
-    let home = cmd_words(&[format!("CORRAL_HOME={}", ps(home))])?.remove(0);
-    let lines = [
-        "@echo off".to_string(),
-        tr!(
-            "rem written by `corral service install`, run by the Task Scheduler; `corral service remove` removes it",
-            "rem scritto da `corral service install`, eseguito dall'Utilità di pianificazione; si toglie con `corral service remove`"
-        )
-        .into(),
-        "chcp 65001 > nul".into(), // the lines below are UTF-8 (a path with accents)
-        format!("set {home}"),
-        "set tries=0".into(),
-        ":again".into(),
-        words.join(" "),
-        "if not errorlevel 1 exit /b 0".into(),
-        "set /a tries+=1".into(),
-        "if %tries% geq 4 exit /b 1".into(),
-        tr!("rem a minute, then again", "rem un minuto, poi di nuovo").into(),
-        "ping -n 61 127.0.0.1 > nul".into(),
-        "goto again".into(),
-    ];
-    Some(lines.join("\r\n") + "\r\n")
+pub fn task_arguments(home: &Path, words: &[String]) -> Option<String> {
+    let all = ["--home".to_string(), ps(home)].into_iter().chain(words.iter().cloned());
+    Some(all.map(|w| win_word(&w)).collect::<Option<Vec<_>>>()?.join(" "))
 }
 
-/// The Task Scheduler's task (its XML) that runs `script` when `user` logs in: in no window when
-/// `headless` (conhost --headless, Windows 10 1809 and later), with no time limit, on battery too,
-/// at normal priority, restarted 3 times a minute apart if it can't start. cmd.exe runs the script
-/// by its name from its folder: conhost passes its words on without their quotes, so a path with
-/// a space would break (a service's name never has one).
+/// The Task Scheduler's task (its XML) that runs `exe` with `arguments` in `workdir` when `user`
+/// logs in, with no time limit, on battery too, at normal priority, restarted 3 times a minute
+/// apart if it can't start (a crash of the server: `service_loop`).
 #[cfg(any(windows, test))]
-pub fn task_xml(description: &str, script: &Path, user: &str, headless: bool) -> String {
-    let cmd_exe = r"%SystemRoot%\System32\cmd.exe";
-    let run = format!("/d /c {}", fname(&ps(script)));
-    let (command, arguments) = if headless {
-        (r"%SystemRoot%\System32\conhost.exe".to_string(), format!("--headless {cmd_exe} {run}"))
-    } else {
-        (cmd_exe.to_string(), run)
-    };
-    let workdir = script.parent().map(ps).unwrap_or_default();
+pub fn task_xml(description: &str, exe: &str, arguments: &str, workdir: &Path, user: &str) -> String {
     let user = xml_text(user);
     let lines = [
         r#"<?xml version="1.0" encoding="UTF-16"?>"#.to_string(),
@@ -2111,14 +2180,63 @@ pub fn task_xml(description: &str, script: &Path, user: &str, headless: bool) ->
         "  </Settings>".into(),
         r#"  <Actions Context="Author">"#.into(),
         "    <Exec>".into(),
-        format!("      <Command>{}</Command>", xml_text(&command)),
-        format!("      <Arguments>{}</Arguments>", xml_text(&arguments)),
-        format!("      <WorkingDirectory>{}</WorkingDirectory>", xml_text(&workdir)),
+        format!("      <Command>{}</Command>", xml_text(exe)),
+        format!("      <Arguments>{}</Arguments>", xml_text(arguments)),
+        format!("      <WorkingDirectory>{}</WorkingDirectory>", xml_text(&ps(workdir))),
         "    </Exec>".into(),
         "  </Actions>".into(),
         "</Task>".into(),
     ];
     lines.join("\r\n") + "\r\n"
+}
+
+/// The kinds of Corral services Windows may hold.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WinService {
+    /// a task that runs corral.exe (`task_xml`)
+    Task,
+    /// an older task that ran services/NAME.cmd through cmd.exe (and conhost --headless)
+    ScriptTask,
+    /// 0.6: a script in the Startup folder
+    #[cfg_attr(not(windows), allow(dead_code))] // found by the Windows code only
+    Startup,
+}
+
+/// The kind of a task, from its XML (as `schtasks /Query /XML` gives it, or Corral's copy): one
+/// whose action is cmd.exe or conhost.exe is the older kind. None: not a Corral service's.
+#[cfg(any(windows, test))]
+fn task_kind(xml: &str) -> Option<WinService> {
+    let tag = |t: &str| {
+        let from = xml.find(&format!("<{t}>"))? + t.len() + 2;
+        let to = from + xml[from..].find(&format!("</{t}>"))?;
+        Some(xml[from..to].to_lowercase())
+    };
+    let (command, arguments) = (tag("Command")?, tag("Arguments").unwrap_or_default());
+    if ["cmd.exe", "conhost.exe"].iter().any(|p| command.ends_with(p)) && arguments.contains(".cmd") {
+        return Some(WinService::ScriptTask);
+    }
+    arguments.split_whitespace().any(|w| w == "--service").then_some(WinService::Task)
+}
+
+/// An older Corral's service script (the task's, or the Startup folder's): its first lines say
+/// `corral service install` wrote it, and it runs `… "start" …`. Another program's file by the
+/// same name is left alone.
+#[cfg(any(windows, test))]
+fn is_service_script(text: &str) -> bool {
+    text.contains("corral service install") && text.contains("\"start\"")
+}
+
+/// UTF-16 text (with its byte order mark) as schtasks reads and writes it.
+#[cfg(any(windows, test))]
+fn utf16(text: &str) -> Vec<u8> {
+    [0xFEFFu16].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(any(windows, test))]
+fn from_utf16(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    String::from_utf16_lossy(units.strip_prefix(&[0xFEFF]).unwrap_or(&units))
 }
 
 /// The task's name in the Task Scheduler: in a folder of Corral's own.
@@ -2127,7 +2245,8 @@ fn task_name(name: &str) -> String {
     format!(r"Corral\{name}")
 }
 
-/// Where the tasks' scripts live (one per service: how `list` finds them).
+/// Where Corral keeps a copy of each task it registered (NAME.xml: how `list` finds them), and
+/// where the older kind's scripts were (NAME.cmd).
 #[cfg(windows)]
 fn task_dir() -> PathBuf {
     BASE.join("services")
@@ -2143,7 +2262,7 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
     if out.ok { Ok(out.stdout) } else { Err(format!("schtasks {}: {}", args.join(" "), out.stderr.trim())) }
 }
 
-/// The Startup folder, where an older Corral put its services (a script that didn't restart).
+/// The Startup folder, where 0.6 put its services (a script that didn't restart).
 #[cfg(windows)]
 fn startup_dir() -> PathBuf {
     if cfg!(test) {
@@ -2154,76 +2273,121 @@ fn startup_dir() -> PathBuf {
     appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Startup")
 }
 
+/// Service `name`'s kinds found here, each with its file: the task (by Corral's copy of its XML,
+/// or the task itself as the Task Scheduler has it), the older task's script, the Startup script.
+#[cfg(windows)]
+fn service_kinds(name: &str) -> Vec<(WinService, PathBuf)> {
+    let read = |p: &Path| fs::read_to_string(p).unwrap_or_default();
+    let mut out = vec![];
+    let copy = task_dir().join(format!("{name}.xml"));
+    let script = task_dir().join(format!("{name}.cmd"));
+    let registered = schtasks(&["/Query", "/TN", &task_name(name), "/XML", "ONE"]).unwrap_or_default();
+    let kind = task_kind(&registered).or_else(|| fs::read(&copy).ok().and_then(|b| task_kind(&from_utf16(&b))));
+    match kind {
+        Some(WinService::ScriptTask) => out.push((WinService::ScriptTask, script.clone())),
+        Some(k) => out.push((k, copy)),
+        None => {}
+    }
+    if script.is_file() && is_service_script(&read(&script)) && kind != Some(WinService::ScriptTask) {
+        out.push((WinService::ScriptTask, script));
+    }
+    let startup = startup_dir().join(format!("{name}.cmd"));
+    if startup.is_file() && is_service_script(&read(&startup)) {
+        out.push((WinService::Startup, startup));
+    }
+    out
+}
+
+/// Stop a service's corral.exe and its server: the server by its stop marker first (the service
+/// then ends with success, not tried again), what is left of the task's processes after (an older
+/// task's cmd.exe with its tree), then the task. A Startup script's server: `corral stop`.
+#[cfg(windows)]
+fn stop_task(name: &str) {
+    if !cfg!(test) {
+        // its processes, by their command line: `--service NAME` (this kind), `NAME.cmd` (cmd.exe,
+        // the older kind); names are [a-z0-9-]
+        let find = format!(
+            "Get-CimInstance Win32_Process | Where-Object {{ $w = @($_.CommandLine -split '\\s+' | \
+             ForEach-Object {{ $_.Trim('\"') }}); ($w -contains '--service' -and $w -contains '{name}') -or \
+             ($_.Name -eq 'cmd.exe' -and $w -contains '{name}.cmd') }} | ForEach-Object {{ $_.ProcessId }}"
+        );
+        let mut query = Command::new("powershell");
+        query.args(["-NoProfile", "-NonInteractive", "-Command", &find]);
+        let out = capture(&mut query, Duration::from_secs(60)).map(|o| o.stdout).unwrap_or_default();
+        let pids: Vec<u32> = out.lines().filter_map(|l| l.trim().parse().ok()).collect();
+        for r in server::running_now().iter().filter(|r| pids.contains(&r.owner)) {
+            let _ = server::stop_pid_checked(r.pid, Duration::from_secs(10));
+        }
+        for pid in pids.iter().filter(|p| pid_alive(**p)) {
+            let _ =
+                capture(Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]), Duration::from_secs(30));
+        }
+    }
+    let _ = schtasks(&["/End", "/TN", &task_name(name)]);
+}
+
 #[cfg(windows)]
 fn install_service(name: &str, description: &str, cmd: &[String]) -> Result<(), String> {
-    let Some(script) = task_script(cmd, &BASE) else {
+    let mut words = cmd[1..].to_vec();
+    words.extend(["--service".to_string(), name.to_string()]);
+    let Some(arguments) = task_arguments(&BASE, &words) else {
         return Err(tr!(
             "a name with \" can't go in a service: rename the preset or the model",
             "un nome con \" non può stare in un servizio: rinomina il preset o il modello"
         )
         .into());
     };
-    let dir = task_dir();
-    let file = dir.join(format!("{name}.cmd"));
-    let err = |e: io::Error| format!("{}: {e}", file.display());
-    fs::create_dir_all(&dir).map_err(err)?;
-    if file.exists() {
-        stop_task(name); // installed again: the running one goes first (cmd.exe reads the script as it runs)
-    }
-    fs::write(&file, script).map_err(err)?;
     let user = match (env::var("USERDOMAIN"), env::var("USERNAME")) {
         (Ok(domain), Ok(user)) if !domain.is_empty() => format!(r"{domain}\{user}"),
         (_, Ok(user)) => user,
         _ => return Err(tr!("who is the user? USERNAME isn't set", "chi è l'utente? USERNAME non c'è").into()),
     };
-    let system = env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let headless = system.join("System32").join("conhost.exe").is_file();
-    let xml = task_xml(description, &file, &user, headless);
-    // schtasks reads the XML as UTF-16, as the Task Scheduler writes it
-    let xml_file = dir.join(format!("{name}.xml"));
-    let utf16: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-    fs::write(&xml_file, utf16).map_err(|e| format!("{}: {e}", xml_file.display()))?;
+    let old = service_kinds(name);
+    if !old.is_empty() {
+        stop_task(name); // installed again: the running one goes first
+    }
+    let xml = task_xml(description, &cmd[0], &arguments, &BASE, &user);
+    let dir = task_dir();
+    let copy = dir.join(format!("{name}.xml"));
+    let err = |e: io::Error| format!("{}: {e}", copy.display());
+    fs::create_dir_all(&dir).map_err(err)?;
+    // schtasks reads the XML as UTF-16, as the Task Scheduler writes it; the copy stays (see `task_dir`)
+    fs::write(&copy, utf16(&xml)).map_err(err)?;
     let task = task_name(name);
-    let created = schtasks(&["/Create", "/TN", &task, "/XML", &ps(&xml_file), "/F"]);
-    let _ = fs::remove_file(&xml_file);
-    created?;
-    println!("{} {}", tr!("written", "scritto"), file.display());
-    // an older Corral's Startup script for the same service: the task takes its place
-    let old = startup_dir().join(format!("{name}.cmd"));
-    if old.is_file() && fs::remove_file(&old).is_ok() {
-        println!("{} {}", tr!("removed the old", "tolto il vecchio"), old.display());
+    // /F: an older task of the same name is replaced
+    if let Err(e) = schtasks(&["/Create", "/TN", &task, "/XML", &ps(&copy), "/F"]) {
+        let _ = fs::remove_file(&copy);
+        return Err(e);
+    }
+    // the older kinds' scripts go: the task took their place
+    for (kind, file) in old {
+        if kind != WinService::Task && fs::remove_file(&file).is_ok() {
+            println!("{} {}", tr!("removed the old", "tolto il vecchio"), file.display());
+        }
     }
     schtasks(&["/Run", "/TN", &task])?; // started now too, as on the other systems
     let logs = logs().display().to_string();
     println!(
         "{}",
         trf!(
-            "active: a Task Scheduler task ({task}) starts it when you log in, without a window, and again \
-             if it crashes (3 times, a minute apart) · the server's log in {logs}",
-            "attivo: un'attività dell'Utilità di pianificazione ({task}) lo avvia quando accedi, senza finestra, \
-             e lo riavvia se cade (3 volte, a un minuto l'una dall'altra) · log del server in {logs}"
+            "active: a Task Scheduler task ({task}) starts corral.exe when you log in (a console window may \
+             flash), and again if the server crashes (3 times, a minute apart) · the server's log in {logs}, \
+             the service's in {logs}\\service-{name}.log",
+            "attivo: un'attività dell'Utilità di pianificazione ({task}) avvia corral.exe quando accedi (una \
+             finestra può comparire per un attimo), e lo riavvia se il server cade (3 volte, a un minuto l'una \
+             dall'altra) · log del server in {logs}, del servizio in {logs}\\service-{name}.log"
+        )
+    );
+    println!(
+        "{}",
+        tr!(
+            "note: Windows Defender may flag an unsigned corral.exe that starts itself at logon; if it does, \
+             use a signed release (or build your own), or remove the service (corral service remove)",
+            "nota: Windows Defender può segnalare un corral.exe non firmato che si avvia da solo all'accesso; \
+             se succede, usa una release firmata (o compilala tu), o togli il servizio (corral service remove)"
         )
     );
     Ok(())
-}
-
-/// Stop a service's task and its server. `schtasks /End` ends only the task's own process (conhost):
-/// cmd.exe running the script, corral and llama-server under it, go with taskkill /T.
-#[cfg(windows)]
-fn stop_task(name: &str) {
-    let _ = schtasks(&["/End", "/TN", &task_name(name)]);
-    if cfg!(test) {
-        return;
-    }
-    // the script's name alone on cmd.exe's command line (see `task_xml`); names are [a-z0-9-]
-    let find = format!(
-        "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'cmd.exe' -and \
-         ($_.CommandLine -split '\\s+') -contains '{name}.cmd' }} | \
-         ForEach-Object {{ taskkill.exe /F /T /PID $_.ProcessId | Out-Null }}"
-    );
-    let mut query = Command::new("powershell");
-    query.args(["-NoProfile", "-NonInteractive", "-Command", &find]);
-    let _ = capture(&mut query, Duration::from_secs(60));
 }
 
 /// The state the Task Scheduler gives a task (in the system's language), "" = not known.
@@ -2236,59 +2400,72 @@ fn task_state(name: &str) -> String {
 
 #[cfg(windows)]
 fn list_services() -> Result<(), String> {
-    let tasks = service_files(&task_dir(), ".cmd");
-    let old = service_files(&startup_dir(), ".cmd");
-    if tasks.is_empty() && old.is_empty() {
+    let mut names = service_files(&task_dir(), ".xml");
+    names.extend(service_files(&task_dir(), ".cmd"));
+    names.extend(service_files(&startup_dir(), ".cmd"));
+    names.sort();
+    names.dedup();
+    let mut any = false;
+    for name in names {
+        for (kind, _) in service_kinds(&name) {
+            any = true;
+            let what = match kind {
+                WinService::Task => task_state(&name),
+                WinService::ScriptTask => tr!(
+                    "older kind, a task running a script: `corral service install` again replaces it",
+                    "vecchio tipo, un'attività che esegue uno script: un nuovo `corral service install` lo sostituisce"
+                )
+                .into(),
+                WinService::Startup => tr!(
+                    "Startup folder (0.6): `corral service install` again moves it to the Task Scheduler",
+                    "cartella Esecuzione automatica (0.6): un nuovo `corral service install` lo sposta \
+                     nell'Utilità di pianificazione"
+                )
+                .into(),
+            };
+            println!("{name:<32} {what}");
+        }
+    }
+    if !any {
         println!("{}", tr!("no Corral services", "nessun servizio di Corral"));
-    }
-    for name in tasks {
-        println!("{name:<32} {}", task_state(&name));
-    }
-    for name in old {
-        println!(
-            "{name:<32} {}",
-            tr!(
-                "Startup folder (old kind: `corral service install` again moves it to the Task Scheduler)",
-                "cartella Esecuzione automatica (vecchio tipo: un nuovo `corral service install` lo sposta \
-                 nell'Utilità di pianificazione)"
-            )
-        );
     }
     Ok(())
 }
 
 #[cfg(windows)]
 fn remove_service(name: &str) -> Result<(), String> {
-    let script = task_dir().join(format!("{name}.cmd"));
-    let old = startup_dir().join(format!("{name}.cmd"));
-    if !script.exists() && !old.exists() {
+    let kinds = service_kinds(name);
+    if kinds.is_empty() {
         return Err(trf!(
             "no service {name} (corral service list shows them)",
             "nessun servizio {name} (corral service list li elenca)"
         ));
     }
-    if script.exists() {
+    if kinds.iter().any(|(k, _)| *k != WinService::Startup) {
         stop_task(name);
         schtasks(&["/Delete", "/TN", &task_name(name), "/F"])?;
-        fs::remove_file(&script).map_err(|e| format!("{}: {e}", script.display()))?;
-        if service_files(&task_dir(), ".cmd").is_empty() && !cfg!(test) {
-            // the last one: Corral's folder in the Task Scheduler goes too (schtasks can't do it)
-            let rmdir = "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $s.GetFolder('\\').DeleteFolder('Corral', 0)";
-            let _ = capture(
-                Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", rmdir]),
-                Duration::from_secs(30),
+    }
+    for (kind, file) in &kinds {
+        fs::remove_file(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if *kind == WinService::Startup {
+            println!(
+                "{}",
+                tr!(
+                    "a server the old Startup script started keeps running until you close its window (or corral stop)",
+                    "un server avviato dal vecchio script di Esecuzione automatica resta attivo finché non chiudi la \
+                     sua finestra (o corral stop)"
+                )
             );
         }
     }
-    if old.exists() {
-        fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
-        println!(
-            "{}",
-            tr!(
-                "a server the old Startup script started keeps running until you close its window (or corral stop)",
-                "un server avviato dal vecchio script di Esecuzione automatica resta attivo finché non chiudi la sua \
-                 finestra (o corral stop)"
-            )
+    let left = service_files(&task_dir(), ".xml").len() + service_files(&task_dir(), ".cmd").len();
+    if left == 0 && !cfg!(test) {
+        // the last one: Corral's folder in the Task Scheduler goes too (schtasks can't do it)
+        let rmdir =
+            "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $s.GetFolder('\\').DeleteFolder('Corral', 0)";
+        let _ = capture(
+            Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", rmdir]),
+            Duration::from_secs(30),
         );
     }
     println!("{}", trf!("removed {name}", "tolto {name}"));
@@ -2357,23 +2534,26 @@ pub(crate) mod tests {
         assert!(plist.contains("<string>corral-a&amp;b</string>") && plist.contains("<string>&lt;x&gt;</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
 
-        // Windows: the task's script, % doubled and every word quoted (& and spaces are plain text there)
-        let mut cmd = words(r"C:\corral.exe start x --preset 100% --foreground");
-        cmd[2] = r"C:\Modelli & co\qwen.gguf".into();
-        let script = task_script(&cmd, Path::new(r"C:\Dati è")).unwrap();
-        assert!(script.contains(
-            "\r\n\"C:\\corral.exe\" \"start\" \"C:\\Modelli & co\\qwen.gguf\" \"--preset\" \"100%%\" \"--foreground\"\r\n"
-        ));
-        assert!(script.contains("\r\nset \"CORRAL_HOME=C:\\Dati è\"\r\n"));
-        assert!(script.contains("\r\nif %tries% geq 4 exit /b 1\r\n") && script.ends_with("goto again\r\n"));
-        cmd[2] = "a\"b".into();
-        assert_eq!(task_script(&cmd, Path::new("C:\\")), None);
+        // Windows: the task's words as corral.exe splits them, the data folder first
+        let mut cmd = words("start x --preset 100% --foreground --service corral-x");
+        cmd[1] = r"C:\Modelli & co\qwen.gguf".into();
+        let args = task_arguments(Path::new(r"C:\Dati è\"), &cmd).unwrap();
+        assert_eq!(
+            args,
+            r#"--home "C:\Dati è\\" start "C:\Modelli & co\qwen.gguf" --preset 100% --foreground --service corral-x"#
+        );
+        assert_eq!(win_word(""), Some("\"\"".into()));
+        cmd[1] = "a\"b".into();
+        assert_eq!(task_arguments(Path::new("C:\\"), &cmd), None);
     }
 
+    /// The task runs corral.exe itself: no conhost, no cmd.exe, no script.
     #[test]
     fn task_scheduler_xml() {
-        let script = Path::new(r"C:\Users\me\.corral\services\corral-qwen.cmd");
-        let xml = task_xml("qwen <fast> & co", script, r"PC\me", true);
+        let exe = r"C:\Program Files\Corral\corral.exe";
+        let words = words("start qwen --foreground --service corral-qwen");
+        let args = task_arguments(Path::new(r"C:\Users\me\.corral"), &words).unwrap();
+        let xml = task_xml("qwen <fast> & co", exe, &args, Path::new(r"C:\Users\me\.corral"), r"PC\me");
         let expected = [
             r#"<?xml version="1.0" encoding="UTF-16"?>"#,
             r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">"#,
@@ -2407,18 +2587,87 @@ pub(crate) mod tests {
             "  </Settings>",
             r#"  <Actions Context="Author">"#,
             "    <Exec>",
-            r"      <Command>%SystemRoot%\System32\conhost.exe</Command>",
-            r"      <Arguments>--headless %SystemRoot%\System32\cmd.exe /d /c corral-qwen.cmd</Arguments>",
-            r"      <WorkingDirectory>C:\Users\me\.corral\services</WorkingDirectory>",
+            r"      <Command>C:\Program Files\Corral\corral.exe</Command>",
+            r"      <Arguments>--home C:\Users\me\.corral start qwen --foreground --service corral-qwen</Arguments>",
+            r"      <WorkingDirectory>C:\Users\me\.corral</WorkingDirectory>",
             "    </Exec>",
             "  </Actions>",
             "</Task>",
         ];
         assert_eq!(xml, expected.join("\r\n") + "\r\n");
-        // without conhost --headless: cmd.exe itself (a window)
-        let windowed = task_xml("q", script, "me", false);
-        assert!(windowed.contains(r"<Command>%SystemRoot%\System32\cmd.exe</Command>"));
-        assert!(windowed.contains("<Arguments>/d /c corral-qwen.cmd</Arguments>"));
+        let lower = xml.to_lowercase();
+        assert!(!lower.contains("conhost") && !lower.contains("cmd.exe") && !lower.contains(".cmd"));
+        assert_eq!(task_kind(&xml), Some(WinService::Task));
+        assert_eq!(from_utf16(&utf16(&xml)), xml, "the copy reads back");
+    }
+
+    /// The older kinds, recognised by their text: the task that ran a script through conhost and
+    /// cmd.exe (as schtasks /Query /XML gives it), its script, 0.6's Startup script.
+    #[test]
+    fn older_windows_services_by_their_text() {
+        let old_task = "<Task><Actions Context=\"Author\"><Exec>\r\n\
+             <Command>%SystemRoot%\\System32\\conhost.exe</Command>\r\n\
+             <Arguments>--headless %SystemRoot%\\System32\\cmd.exe /d /c corral-qwen.cmd</Arguments>\r\n\
+             <WorkingDirectory>C:\\Users\\me\\.corral\\services</WorkingDirectory></Exec></Actions></Task>";
+        assert_eq!(task_kind(old_task), Some(WinService::ScriptTask));
+        let windowed = old_task.replace(r"%SystemRoot%\System32\conhost.exe", r"%SystemRoot%\System32\cmd.exe");
+        assert_eq!(
+            task_kind(&windowed.replace("--headless %SystemRoot%\\System32\\cmd.exe ", "")),
+            Some(WinService::ScriptTask)
+        );
+        assert_eq!(task_kind("<Task><Exec><Command>C:\\other.exe</Command></Exec></Task>"), None, "not Corral's");
+        assert_eq!(task_kind(""), None);
+        let task_script = "@echo off\r\nrem written by `corral service install`, run by the Task Scheduler; \
+             `corral service remove` removes it\r\nchcp 65001 > nul\r\nset \"CORRAL_HOME=C:\\d\"\r\nset tries=0\r\n\
+             :again\r\n\"C:\\corral.exe\" \"start\" \"C:\\m\\q.gguf\" \"--foreground\"\r\n";
+        let startup_script = "@echo off\r\nrem scritto da `corral service install`; si toglie con `corral service \
+             remove`\r\nchcp 65001 > nul\r\nif not \"%~1\"==\"min\" start \"Corral: q\" /min \"%~f0\" min & exit /b\r\n\
+             set \"CORRAL_HOME=C:\\d\"\r\n\"C:\\corral.exe\" \"start\" \"C:\\m\\q.gguf\" \"--foreground\"\r\n";
+        assert!(is_service_script(task_script) && is_service_script(startup_script));
+        assert!(!is_service_script("@echo off\r\nstart notepad\r\n"), "another program's");
+    }
+
+    /// The loop a Windows service's corral.exe runs (its task's script did it before): a stop
+    /// asked for ends it at once; a crash or a failed start is tried again 3 times, then it fails.
+    #[test]
+    fn a_service_tries_again_after_a_crash_not_after_a_stop() {
+        let mut tries = 0;
+        let stopped = service_loop(
+            || {
+                tries += 1;
+                Ok(ExitCode::SUCCESS)
+            },
+            Duration::ZERO,
+        );
+        assert_eq!((stopped.ok(), tries), (Some(ExitCode::SUCCESS), 1), "a stop asked for: not again");
+        let mut tries = 0;
+        let crashed = service_loop(
+            || {
+                tries += 1;
+                if tries % 2 == 0 { Err(Fail::Error("no install".into())) } else { Ok(ExitCode::FAILURE) }
+            },
+            Duration::ZERO,
+        );
+        assert_eq!((crashed.ok(), tries), (Some(ExitCode::FAILURE), 1 + SERVICE_RETRIES));
+        let mut tries = 0;
+        let back = service_loop(
+            || {
+                tries += 1;
+                Ok(if tries < 3 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+            },
+            Duration::ZERO,
+        );
+        assert_eq!((back.ok(), tries), (Some(ExitCode::SUCCESS), 3), "up again, then stopped");
+        let mut tries = 0;
+        let usage = service_loop(
+            || {
+                tries += 1;
+                Err(Fail::Usage("?".into()))
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(usage, Err(Fail::Usage(_))) && tries == 1, "wrong words: not again");
+        assert_eq!(SERVICE_RETRY_WAIT, Duration::ZERO, "the tests don't wait a minute");
     }
 
     /// A run file as `server::running_now` reads it.
@@ -2510,8 +2759,9 @@ pub(crate) mod tests {
         assert_eq!(run_words("stop --pid 4000000000"), Some(ExitCode::FAILURE));
     }
 
-    /// Windows: the task's script in the data folder (schtasks left alone in the tests), and an old
-    /// Startup script of the same service moved out of the way.
+    /// Windows: the task's copy in the data folder (schtasks left alone in the tests) runs corral.exe
+    /// directly; installing again replaces an older task's script and a 0.6 Startup script of the
+    /// same service; `list` and `remove` know all three kinds; another program's file is left alone.
     #[cfg(windows)]
     #[test]
     fn windows_services() {
@@ -2520,22 +2770,45 @@ pub(crate) mod tests {
         let model = dir.join("Servizio-Q4_K_M.gguf");
         fs::write(&model, "gguf").unwrap();
         fs::create_dir_all(startup_dir()).unwrap();
-        let old = startup_dir().join("corral-servizio.cmd");
-        fs::write(&old, "@echo off").unwrap();
+        fs::create_dir_all(task_dir()).unwrap();
+        let script =
+            "rem written by `corral service install`\r\n\"C:\\corral.exe\" \"start\" \"x\" \"--foreground\"\r\n";
+        let startup = startup_dir().join("corral-servizio.cmd");
+        let old_task = task_dir().join("corral-servizio.cmd");
+        fs::write(&startup, script).unwrap();
+        fs::write(&old_task, script).unwrap();
         let ok = Some(ExitCode::SUCCESS);
+        let names = |kinds: Vec<(WinService, PathBuf)>| kinds.into_iter().map(|k| k.0).collect::<Vec<_>>();
+        assert_eq!(names(service_kinds("corral-servizio")), [WinService::ScriptTask, WinService::Startup]);
         assert_eq!(run(&["service".into(), "list".into()]), ok);
         assert_eq!(run(&["service".into(), "install".into(), ps(&model)]), ok);
-        let script = task_dir().join("corral-servizio.cmd");
-        let text = fs::read_to_string(&script).unwrap();
-        assert!(text.contains(&format!("\"{}\" \"--foreground\"", ps(&model))), "{text}");
-        assert!(!old.exists() && !task_dir().join("corral-servizio.xml").exists());
+        let copy = task_dir().join("corral-servizio.xml");
+        let xml = from_utf16(&fs::read(&copy).unwrap());
+        let exe = ps(&env::current_exe().unwrap());
+        assert!(xml.contains(&format!("<Command>{}</Command>", xml_text(&exe))), "{xml}");
+        let args = format!(
+            "--home {} start {} --foreground --service corral-servizio",
+            win_word(&ps(&BASE)).unwrap(),
+            win_word(&ps(&model)).unwrap()
+        );
+        assert!(xml.contains(&format!("<Arguments>{}</Arguments>", xml_text(&args))), "{xml}");
+        assert!(!xml.to_lowercase().contains("conhost") && !xml.to_lowercase().contains("cmd.exe"));
+        assert!(!startup.exists() && !old_task.exists(), "the older kinds replaced");
+        assert_eq!(names(service_kinds("corral-servizio")), [WinService::Task]);
+        assert_eq!(run(&["service".into(), "list".into()]), ok);
         assert_eq!(run(&["service".into(), "remove".into(), "servizio".into()]), ok);
-        assert!(!script.exists());
-        // an old Startup script alone is removed too
-        fs::write(&old, "@echo off").unwrap();
+        assert!(!copy.exists());
+        // each older kind alone is removed too; a file of another program by that name isn't Corral's
+        fs::write(&startup, script).unwrap();
         assert_eq!(run(&["service".into(), "remove".into(), "corral-servizio.cmd".into()]), ok);
-        assert!(!old.exists());
+        assert!(!startup.exists());
+        fs::write(&old_task, script).unwrap();
+        assert_eq!(run(&["service".into(), "remove".into(), "servizio".into()]), ok);
+        assert!(!old_task.exists());
+        fs::write(&startup, "@echo off\r\nstart notepad\r\n").unwrap();
         assert_eq!(run(&["service".into(), "remove".into(), "servizio".into()]), Some(ExitCode::FAILURE));
+        assert!(startup.exists());
+        let _ = fs::remove_file(startup);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2896,6 +3169,49 @@ pub(crate) mod tests {
                 thread::sleep(Duration::from_millis(50));
             }
             false
+        }
+
+        /// A Windows service's corral.exe (`start … --service NAME`) on the fake llama.cpp: a server
+        /// that crashes is started 4 times (3 tries again), then the service fails; one stopped on
+        /// purpose ends the service with success, not started again.
+        #[test]
+        fn a_service_s_tries_on_the_fake_llama_cpp() {
+            let _disk = fake::disk();
+            let _servers = fake::shared_servers();
+            let _stop = Stop(&["Servito"]);
+            let _turn = import_turn();
+            let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
+            let crashing = model("Rotto-Q4_K_M.gguf");
+            let fine = model("Servito-Q4_K_M.gguf");
+            let mut state = State { install: Some(inst.name.clone()), ..Default::default() };
+            for (m, alias) in [(&crashing, "crash-servizio"), (&fine, "Servito")] {
+                let mut p = preset::defaults(m);
+                p.insert("port".into(), free_port());
+                p.insert("alias".into(), alias.into());
+                preset::put_named(&mut state, m, "default", &p);
+            }
+            save_state(&state).unwrap();
+            let args = |m: &Path| vec![ps(m), "--foreground".into(), "--service".into(), "corral-prova".into()];
+            let words =
+                split(&args(&crashing), &["--preset", "--profile", "--service"], &["--foreground"]).ok().unwrap();
+            let mut tries = 0;
+            let code = service_loop(
+                || {
+                    tries += 1;
+                    start_once(&words)
+                },
+                Duration::ZERO,
+            );
+            assert_eq!((code.ok(), tries), (Some(ExitCode::FAILURE), 4), "started 4 times, then given up");
+            // the whole command, as the task runs it
+            let mut all = vec!["start".to_string()];
+            all.extend(args(&fine));
+            let service = thread::spawn(move || run(&all));
+            assert!(wait_for(|| mine("Servito").iter().any(|r| r.foreground)), "the service's server runs");
+            assert_eq!(run_words(&["stop", "Servito"]), Some(ExitCode::SUCCESS));
+            assert_eq!(service.join().unwrap(), Some(ExitCode::SUCCESS), "stopped on purpose: success");
+            assert!(mine("Servito").is_empty(), "not started again");
+            let _ = installs::remove(&inst);
         }
 
         /// `corral start` of a model running already: refused (it names where), unless --another;
