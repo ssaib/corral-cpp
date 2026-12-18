@@ -335,6 +335,23 @@ fn port_in_use() {
     assert_eq!(free_port("not a host", 8080), None);
 }
 
+/// Windows answers "access denied" for a port a system service holds for itself (its RPC ports,
+/// among the ephemeral ones): that port is taken, not a reason to give up.
+#[test]
+fn ports_held_exclusively_are_taken() {
+    use std::io::{Error, ErrorKind};
+    let bind = |p: u16| match p {
+        9000 => Err(Error::from(ErrorKind::AddrInUse)),
+        9001 => Err(Error::from(ErrorKind::PermissionDenied)),
+        _ => Ok(()),
+    };
+    assert_eq!(crate::preset::first_bindable(9000, bind), Some(9002));
+    let bad_host = |_| Err(Error::from(ErrorKind::AddrNotAvailable));
+    assert_eq!(crate::preset::first_bindable(9000, bad_host), None);
+    let all_taken = |_| Err(Error::from(ErrorKind::PermissionDenied));
+    assert_eq!(crate::preset::first_bindable(65500, all_taken), None, "stops at the end of the range");
+}
+
 #[test]
 fn fit_ngl_values() {
     // llama-fit-params output: -1 = left at auto, -2 = all layers

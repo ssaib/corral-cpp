@@ -465,7 +465,7 @@ pub fn exists(name: &str) -> bool {
 /// Delete installs/<name> (a failed or cancelled install).
 pub fn discard(name: &str) {
     if is_plain_name(name) {
-        let _ = fs::remove_dir_all(installs_dir().join(name));
+        let _ = remove_dir_patient(&installs_dir().join(name));
     }
 }
 
@@ -698,7 +698,7 @@ pub fn remove(inst: &Install) -> Result<(), String> {
         ));
     }
     let d = installs_dir().join(&inst.name);
-    fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))
+    remove_dir_patient(&d).map_err(|e| format!("{}: {e}", d.display()))
 }
 
 pub fn install_dir(inst: &Install) -> PathBuf {

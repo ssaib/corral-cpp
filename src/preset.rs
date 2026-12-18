@@ -1001,10 +1001,18 @@ pub fn ngl_word(n: &str) -> String {
 
 /// First port from `port` on that can be bound on `host` (None = can't tell, e.g. bad host).
 pub fn free_port(host: &str, port: u16) -> Option<u16> {
+    first_bindable(port, |p| std::net::TcpListener::bind((host, p)).map(drop))
+}
+
+/// The first of `port`..`port`+100 that `bind` takes. In use, or "access denied" (Windows' answer
+/// for a port a system service holds exclusively), means taken: try the next; any other error
+/// means none will do.
+pub fn first_bindable(port: u16, bind: impl Fn(u16) -> std::io::Result<()>) -> Option<u16> {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
     for p in port..=port.saturating_add(100) {
-        match std::net::TcpListener::bind((host, p)) {
-            Ok(_) => return Some(p),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+        match bind(p) {
+            Ok(()) => return Some(p),
+            Err(e) if matches!(e.kind(), AddrInUse | PermissionDenied) => continue,
             Err(_) => return None,
         }
     }

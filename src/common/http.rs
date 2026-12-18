@@ -251,13 +251,29 @@ fn finish(part: &Path, dest: &Path, etag_file: &Path) -> io::Result<()> {
 /// antivirus scanning a file just written holds it for a moment. A file a server keeps open still
 /// fails, only later.
 pub fn rename_patient(from: &Path, to: &Path) -> io::Result<()> {
-    let mut wait = 50;
+    patient(|| fs::rename(from, to))
+}
+
+/// `fs::remove_dir_all`, as patient as `rename_patient`: an exe that has just exited stays locked
+/// for a moment on Windows.
+pub fn remove_dir_patient(dir: &Path) -> io::Result<()> {
+    patient(|| fs::remove_dir_all(dir))
+}
+
+fn patient(f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let waits: &[u64] = if cfg!(windows) { &[50, 100, 200, 400, 800] } else { &[] };
+    retry_denied(f, waits)
+}
+
+/// `f`, tried again after each of `waits_ms` while it fails with "access denied".
+pub fn retry_denied(mut f: impl FnMut() -> io::Result<()>, waits_ms: &[u64]) -> io::Result<()> {
+    let mut waits = waits_ms.iter();
     loop {
-        match fs::rename(from, to) {
-            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && wait <= 800 => {
-                std::thread::sleep(Duration::from_millis(wait));
-                wait *= 2;
-            }
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match waits.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
             r => return r,
         }
     }
@@ -269,6 +285,40 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+
+    /// "access denied" (a file of an exe that just exited, still locked on Windows) is tried again
+    /// after each wait; any other error, or no waits left, is the answer.
+    #[test]
+    fn removing_retries_access_denied_only() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(()) }
+            },
+            &[1, 1, 1],
+        );
+        assert!(r.is_ok() && calls == 3, "{r:?} after {calls}");
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                Err(Error::from(ErrorKind::NotFound))
+            },
+            &[1, 1],
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::NotFound, 1));
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                Err(Error::from(ErrorKind::PermissionDenied))
+            },
+            &[1, 1],
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::PermissionDenied, 3));
+    }
 
     /// Serves `body` with ETag "v1", Range honoured only when If-Range matches; a range past the
     /// end answers 416 with Content-Range "bytes */len", like Hugging Face's CDN.
