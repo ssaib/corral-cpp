@@ -955,14 +955,14 @@ impl Screen for Editor {
     }
 }
 
-/// A model's rules in a cell: "pin", "15 min", "pin · 15 min", "—".
+/// A model's rules in a cell, as the control room shows them: "pin", "15m", "pin · 15m", "—".
 fn rule_text(r: &router::Rule) -> String {
     let mut parts = vec![];
     if r.pin {
         parts.push("pin".to_string());
     }
     if let Some(m) = r.ttl_min {
-        parts.push(format!("{m} min"));
+        parts.push(format!("{m}m"));
     }
     if parts.is_empty() { "—".into() } else { parts.join(" · ") }
 }
@@ -1201,9 +1201,6 @@ impl Screen for RouterLive {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
-        if matches!(key(ev), Some(KeyCode::Char('[' | ']'))) {
-            return Act::Pass; // the app's: the previous / next server's dashboard
-        }
         let Some(i) = self.view.idx(ctx) else { return Act::Pop };
         let rows = self.rows(ctx, &ctx.servers[i]);
         let cur = rows.get(self.list.sel).cloned();
@@ -1294,21 +1291,9 @@ impl Screen for RouterLive {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
-
     use super::*;
     use crate::tui::models::kit::Kit;
     use crate::tui::tests::ctx;
-
-    #[test]
-    fn the_router_dashboard_leaves_the_server_keys_to_the_app() {
-        let mut c = ctx();
-        let mut live = RouterLive::attach(424242);
-        for k in ['[', ']'] {
-            let ev = Ev::Key(KeyEvent::new(KeyCode::Char(k), KeyModifiers::NONE));
-            assert!(matches!(live.on(&ev, &mut c), Act::Pass), "{k}");
-        }
-    }
 
     #[test]
     fn a_profile_shows_and_edits_its_models_rules_and_keys() {
@@ -1339,7 +1324,7 @@ mod tests {
         let prof = h.app.ctx.state.routers["regole"].clone();
         assert_eq!(router::model_gpu(&h.app.ctx.state, &prof, "ruled"), Some(("Vulkan0".into(), String::new())));
         let screen = h.draw();
-        assert!(screen.contains("pin · 15 min") && screen.contains("Vulkan0"), "{screen}");
+        assert!(screen.contains("pin · 15m") && screen.contains("Vulkan0"), "{screen}");
         open(&mut h);
         h.typed("7").typed("3").ctrl('u').typed("Vulkan0,Vulkan1 3,1").key(KeyCode::Enter); // several
         let prof = h.app.ctx.state.routers["regole"].clone();
