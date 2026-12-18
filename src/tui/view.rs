@@ -1,5 +1,5 @@
 //! What the dashboards of one server and of a router share: `ServerView`, the part of a screen
-//! that shows one running server. Its footer keys, the keys s t o c f r v / space and the log's,
+//! that shows one running server. Its footer keys, the keys s t o c f r v [ ] / space and the log's,
 //! Esc/q/b (back: the server keeps running, never a stop), Ctrl+C (stop, after a question whose
 //! answer starts on No), the log panel and the test prompt's answer. A screen embeds one and adds
 //! its own keys; the control room will host several.
@@ -12,9 +12,10 @@ use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 
-use super::dashboard::{Servers, Test, background, copy, log_panel, open};
+use super::dashboard::{Servers, Test, background, copy, log_panel, open, screen_of};
 use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Key};
+use crate::common::*;
 use crate::server::Server;
 
 pub struct ServerView {
@@ -83,7 +84,12 @@ impl ServerView {
             ));
         }
         k.extend([
-            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+            (KeyCode::Char('v'), "v", tr!("control room", "sala controllo")),
+            (
+                KeyCode::Char('['),
+                "[ ]",
+                tr!("previous / next server's dashboard", "dashboard del server precedente / successivo"),
+            ),
             (KeyCode::PageUp, tr!("pgup/pgdn", "pgsu/pggiù"), tr!("scroll the log", "scorri il log")),
             (
                 KeyCode::Home,
@@ -151,6 +157,9 @@ impl ServerView {
             }
             _ => {}
         }
+        if let Some(KeyCode::Char(c @ ('[' | ']'))) = key(ev) {
+            return Some(self.cycle(ctx, c == ']'));
+        }
         let s = &mut ctx.servers[i];
         match key(ev)? {
             KeyCode::Esc if self.test.is_some() => self.test = None,
@@ -189,6 +198,19 @@ impl ServerView {
             _ => return None,
         }
         Some(Act::None)
+    }
+
+    /// The dashboard of the next (or previous) running server in place of this one: nothing stops.
+    pub fn cycle(&self, ctx: &mut Ctx, forward: bool) -> Act {
+        let up: Vec<usize> =
+            (0..ctx.servers.len()).filter(|&n| ctx.servers[n].running() || ctx.servers[n].id == self.id).collect();
+        let Some(at) = up.iter().position(|&n| ctx.servers[n].id == self.id) else { return Act::None };
+        if up.len() < 2 {
+            ctx.toast(tr!("no other server is running", "nessun altro server è attivo"), WARN);
+            return Act::None;
+        }
+        let next = if forward { (at + 1) % up.len() } else { (at + up.len() - 1) % up.len() };
+        Act::Replace(screen_of(&ctx.servers[up[next]]))
     }
 
     /// Every frame: the test's answer; back when the server is gone from the list.
