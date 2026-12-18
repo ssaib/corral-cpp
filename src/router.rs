@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -279,6 +279,87 @@ pub struct Status {
     pub failed: bool,
     pub exit: Option<i64>,
     pub prom: BTreeMap<String, f64>,
+    /// when `prom` was read: it is asked less often than /models (see `server::poller`)
+    pub prom_at: Option<Instant>,
+    /// what the router measured of its memory (only with --models-memory-margin)
+    pub memory: Option<Memory>,
+}
+
+/// The `memory` of a GET /models entry: what the model needs at the smallest and at the largest
+/// context `--fit` may pick, and what it took once loaded. Sizes in bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Memory {
+    /// unmeasured, measuring, measured, failed
+    pub status: String,
+    pub min: Option<MemoryUse>,
+    pub max: Option<MemoryUse>,
+    /// None unless loaded
+    pub effective: Option<MemoryUse>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryUse {
+    pub n_ctx: u64,
+    pub devices: Vec<DeviceUse>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceUse {
+    /// device (a GPU), host, buffer_type, …
+    pub kind: String,
+    pub name: String,
+    pub model: u64,
+    pub context: u64,
+    pub compute: u64,
+    /// the device's memory and what was free when measured (not reported for the host)
+    pub total: Option<u64>,
+    pub free: Option<u64>,
+}
+
+// for the screens that show where the memory goes
+#[allow(dead_code)]
+impl DeviceUse {
+    /// Bytes it takes in all.
+    pub fn bytes(&self) -> u64 {
+        self.model + self.context + self.compute
+    }
+}
+
+#[allow(dead_code)]
+impl MemoryUse {
+    /// Bytes it takes on all devices.
+    pub fn bytes(&self) -> u64 {
+        self.devices.iter().map(DeviceUse::bytes).sum()
+    }
+}
+
+fn parse_memory(v: &Value) -> Option<Memory> {
+    let n = |v: &Value, k: &str| v[k].as_u64();
+    let usage = |v: &Value| {
+        v.is_object().then(|| MemoryUse {
+            n_ctx: n(v, "n_ctx").unwrap_or(0),
+            devices: v["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| DeviceUse {
+                    kind: d["kind"].as_str().unwrap_or_default().into(),
+                    name: d["name"].as_str().unwrap_or_default().into(),
+                    model: n(d, "model").unwrap_or(0),
+                    context: n(d, "context").unwrap_or(0),
+                    compute: n(d, "compute").unwrap_or(0),
+                    total: n(d, "total"),
+                    free: n(d, "free"),
+                })
+                .collect(),
+        })
+    };
+    v.is_object().then(|| Memory {
+        status: v["status"].as_str().unwrap_or_default().into(),
+        min: usage(&v["min"]),
+        max: usage(&v["max"]),
+        effective: usage(&v["effective"]),
+    })
 }
 
 pub fn parse_models(v: &Value) -> Vec<Status> {
@@ -291,9 +372,29 @@ pub fn parse_models(v: &Value) -> Vec<Status> {
             failed: s["failed"].as_bool().unwrap_or(false),
             exit: s["exit_code"].as_i64(),
             prom: BTreeMap::new(),
+            prom_at: None,
+            memory: parse_memory(&m["memory"]),
         }
     })
     .collect()
+}
+
+/// Warnings for a profile's models: a preset that uses other computers' GPUs (RPC) runs on this
+/// computer alone in a profile, since a router can't give one model its own --rpc.
+pub fn launch_notes(state: &State, prof: &Profile) -> Vec<String> {
+    let mut notes = vec![];
+    for e in &prof.models {
+        let hosts = preset::rpc_hosts(&entry_preset(state, e));
+        if !hosts.is_empty() {
+            notes.push(trf!(
+                "{}: its preset uses the GPUs of {} (RPC), not possible in a profile: it runs on this computer only",
+                "{}: il suo preset usa le GPU di {} (RPC), non possibile in un profilo: gira solo su questo computer",
+                e.id,
+                hosts.join(", ")
+            ));
+        }
+    }
+    notes
 }
 
 pub fn load(base: &str, key: &str, id: &str) -> Result<(), String> {
@@ -312,4 +413,53 @@ pub fn count(n: usize) -> String {
 /// Disk size of the profile's models (what loading them all needs, roughly).
 pub fn total_size(prof: &Profile) -> u64 {
     prof.models.iter().map(|e| preset::model_size(Path::new(&e.model))).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_with_their_memory() {
+        // a real router's answer (llama.cpp b13435, --models-memory-margin set): sizes in bytes
+        let v: Value = serde_json::from_str(
+            r#"{"data":[{"id":"a","status":{"value":"loaded","args":["llama-server","--port","40001"]},
+            "memory":{"status":"measured",
+              "min":{"n_ctx":2048,"devices":[{"kind":"host","name":"Host","model":95705856,"context":47185920,"compute":109891584},
+                {"kind":"buffer_type","name":"CPU_REPACK","model":7962624,"context":0,"compute":0}]},
+              "max":{"n_ctx":8192,"devices":[{"kind":"device","name":"CUDA0","total":25757220864,"free":24387584000,
+                "model":4986635264,"context":536870912,"compute":301989888}]},
+              "effective":null}},
+            {"id":"b","status":{"value":"unloaded","failed":true,"exit_code":1}}]}"#,
+        )
+        .unwrap();
+        let m = parse_models(&v);
+        let mem = m[0].memory.as_ref().unwrap();
+        assert_eq!(mem.status, "measured");
+        let min = mem.min.as_ref().unwrap();
+        assert_eq!((min.n_ctx, min.devices.len(), min.devices[0].kind.as_str()), (2048, 2, "host"));
+        assert_eq!(min.devices[0].bytes(), 95705856 + 47185920 + 109891584);
+        assert_eq!(min.bytes(), min.devices[0].bytes() + 7962624);
+        assert_eq!(min.devices[0].total, None, "the host has no total");
+        let max = mem.max.as_ref().unwrap();
+        assert_eq!((max.devices[0].name.as_str(), max.devices[0].free), ("CUDA0", Some(24387584000)));
+        assert_eq!(mem.effective, None, "not loaded yet");
+        assert_eq!((m[1].memory.as_ref(), m[1].failed, m[1].exit), (None, true, Some(1)), "no margin: no memory");
+    }
+
+    #[test]
+    fn a_profile_says_rpc_runs_here_only() {
+        let mut state = State::default();
+        let model = "/m/Lent-Q4_K_M.gguf";
+        let lan: Preset = [("rpc".to_string(), "gpu-box".to_string())].into();
+        state.presets.entry(model.into()).or_default().insert("lan".into(), lan);
+        let entry =
+            |preset: &str| Entry { id: "lent".into(), model: model.into(), preset: preset.into(), startup: false };
+        let prof = Profile { models: vec![entry("lan")], ..Profile::default() };
+        let notes = launch_notes(&state, &prof);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("lent:") && notes[0].contains("gpu-box"), "{notes:?}");
+        let here = Entry { id: "here".into(), model: "/m/Here-Q4_K_M.gguf".into(), ..Entry::default() };
+        assert!(launch_notes(&state, &Profile { models: vec![here], ..Profile::default() }).is_empty());
+    }
 }

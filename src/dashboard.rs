@@ -36,7 +36,7 @@ pub(crate) const STEPS: [(Text, &[&str]); 5] = [
     (["HTTP server", "server HTTP"], &["listening on"]),
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Info {
     pub alias: String,
     pub model: String,
@@ -195,17 +195,22 @@ impl Dashboard {
         }
         if m.health == "ok" && self.info.router {
             // ponytail: finished requests only (a router's /metrics per model, no per-slot progress)
+            // a model's /metrics is read every few polls: a rate between two readings, kept until the next
             for s in &m.models {
-                let Some(&tot) = s.prom.get("tokens_predicted_total") else {
+                let (Some(&tot), Some(at)) = (s.prom.get("tokens_predicted_total"), s.prom_at) else {
                     self.model_tps.remove(&s.id);
                     self.model_gen.remove(&s.id);
                     continue;
                 };
-                if let Some((prev, at)) = self.model_gen.get(&s.id) {
-                    let rate = (tot - prev).max(0.0) / at.elapsed().as_secs_f64().max(0.2);
-                    self.model_tps.insert(s.id.clone(), rate);
+                match self.model_gen.get(&s.id) {
+                    Some(&(_, prev_at)) if prev_at == at => continue, // the same reading again
+                    Some(&(prev, prev_at)) => {
+                        let rate = (tot - prev).max(0.0) / at.duration_since(prev_at).as_secs_f64().max(0.2);
+                        self.model_tps.insert(s.id.clone(), rate);
+                    }
+                    None => {}
                 }
-                self.model_gen.insert(s.id.clone(), (tot, Instant::now()));
+                self.model_gen.insert(s.id.clone(), (tot, at));
             }
         }
         self.m = m;
@@ -328,5 +333,42 @@ impl Dashboard {
     /// Back to following the end (and out of pause).
     pub fn follow(&mut self) {
         (self.scroll, self.paused) = (0, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::Status;
+    use std::time::Duration;
+
+    #[test]
+    fn a_router_models_rate_between_two_readings() {
+        let mut d = Dashboard::new(Info { router: true, ..Info::default() }, PathBuf::from("x.log"));
+        let t0 = Instant::now();
+        let poll = |tot: f64, at: Instant| Metrics {
+            health: "ok".into(),
+            models: vec![Status {
+                id: "a".into(),
+                state: "loaded".into(),
+                prom: [("tokens_predicted_total".to_string(), tot)].into(),
+                prom_at: Some(at),
+                ..Status::default()
+            }],
+            ..Metrics::default()
+        };
+        d.metrics(poll(100.0, t0));
+        assert!(d.model_tps.is_empty());
+        let t5 = t0 + Duration::from_secs(5);
+        d.metrics(poll(600.0, t5));
+        assert_eq!(d.model_tps.get("a"), Some(&100.0)); // 500 tokens in 5 s
+        d.metrics(poll(600.0, t5)); // the same reading, a second later: the rate stands
+        assert_eq!(d.model_tps.get("a"), Some(&100.0));
+        d.metrics(Metrics {
+            health: "ok".into(),
+            models: vec![Status { id: "a".into(), ..Status::default() }],
+            ..Metrics::default()
+        });
+        assert!(d.model_tps.is_empty(), "unloaded: no rate");
     }
 }
