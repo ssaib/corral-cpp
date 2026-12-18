@@ -494,6 +494,8 @@ pub fn status_json(servers: &[RunFile], state: &State) -> Value {
             "log": ps(&r.log),
             "info": r.info,
             "served": served,
+            // the Corral process that started it (0 = not recorded)
+            "owner": r.owner,
             // a router's models as it reports them (GET /models): id, state, failed, exit_code
             "models": models_json_of(&live.models),
         }));
@@ -848,13 +850,22 @@ fn stop(rest: &[String]) -> Result<ExitCode, Fail> {
     if chosen.is_empty() {
         println!("{}", tr!("no servers running", "nessun server attivo"));
     }
+    let mut code = ExitCode::SUCCESS;
     for r in chosen {
-        print!("{} ", trf!("stopping {} (pid {})…", "fermo {} (pid {})…", r.info.alias, r.pid));
-        let _ = std::io::stdout().flush();
-        server::stop_pid(r.pid, Duration::from_secs(15));
-        println!("{}", tr!("done", "fatto"));
+        if !stop_one(r) {
+            code = ExitCode::FAILURE;
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
+}
+
+/// Stop one server, saying so: false when it's still running afterwards.
+fn stop_one(r: &RunFile) -> bool {
+    print!("{} ", trf!("stopping {} (pid {})…", "fermo {} (pid {})…", r.info.alias, r.pid));
+    let _ = io::stdout().flush();
+    let ended = server::stop_pid_checked(r.pid, Duration::from_secs(15));
+    println!("{}", if ended { tr!("done", "fatto") } else { tr!("still running", "ancora attivo") });
+    ended
 }
 
 // -- several models: ps, top, load, unload, restart, the Prometheus text -------------------------
@@ -902,9 +913,10 @@ fn health_word(h: &str) -> &'static str {
 }
 
 /// Ask every server in `servers`: health, a router's models; `vram`: the MiB each process holds
-/// (nvidia-smi once per server); `metrics`: /metrics, a router's per loaded model.
+/// with the processes under it; `metrics`: /metrics, a router's per loaded model.
 fn sample(servers: &[RunFile], vram: bool, metrics: bool) -> Vec<Live> {
     let mut out = vec![];
+    let mut gpus = None; // one look at the GPUs for all of them
     for r in servers {
         let health = health_word(server::health_of(&r.base, &r.api_key));
         let mut live = Live {
@@ -928,7 +940,7 @@ fn sample(servers: &[RunFile], vram: bool, metrics: bool) -> Vec<Live> {
             live.prom = api_prom(&r.base, &r.api_key, "/metrics");
         }
         if vram {
-            live.vram = gpu::gpus(r.pid).1;
+            live.vram = gpus.get_or_insert_with(gpu::sample).held(r.pid).0; // a router's models too
         }
         out.push(live);
     }
@@ -991,7 +1003,21 @@ pub(crate) fn ps_table(rows: &[Live]) -> String {
             vram_text(r.vram)
         );
         for m in &r.models {
-            out += &format!("{:<8} {:<28} {}\n", "", clip(&format!("  · {}", m.id), 28), model_state(m));
+            let name = clip(&format!("  · {}", m.id), 28);
+            match model_memory(m) {
+                // what the router measured it takes, under VRAM (GPUs and RAM together)
+                Some(mib) => {
+                    out += &format!(
+                        "{:<8} {name:<28} {:<16} {:<26} {:<6} {}\n",
+                        "",
+                        model_state(m),
+                        "",
+                        "",
+                        vram_text(Some(mib))
+                    )
+                }
+                None => out += &format!("{:<8} {name:<28} {}\n", "", model_state(m)),
+            }
         }
     }
     out
@@ -1020,7 +1046,17 @@ pub(crate) fn ps_json(rows: &[Live]) -> Value {
 }
 
 fn models_json_of(models: &[router::Status]) -> Vec<Value> {
-    models.iter().map(|m| json!({ "id": m.id, "state": m.state, "failed": m.failed, "exit_code": m.exit })).collect()
+    let bytes = |m: &router::Status| m.memory.as_ref().and_then(|x| x.effective.as_ref()).map(|u| u.bytes());
+    models
+        .iter()
+        .map(|m| json!({ "id": m.id, "state": m.state, "failed": m.failed, "exit_code": m.exit, "memory_bytes": bytes(m) }))
+        .collect()
+}
+
+/// MiB a loaded router model takes, as the router measured it (only with --models-memory-margin).
+fn model_memory(m: &router::Status) -> Option<u64> {
+    let used = m.memory.as_ref()?.effective.as_ref()?.bytes();
+    (used > 0).then_some(used >> 20)
 }
 
 fn list_running(rest: &[String]) -> Result<ExitCode, Fail> {
@@ -1247,10 +1283,9 @@ fn restart(rest: &[String]) -> Result<ExitCode, Fail> {
     let r = one_server(&servers, &words)?;
     let (state, _) = load_state();
     let target = restart_target(&state, r)?;
-    print!("{} ", trf!("stopping {} (pid {})…", "fermo {} (pid {})…", r.info.alias, r.pid));
-    let _ = io::stdout().flush();
-    server::stop_pid(r.pid, Duration::from_secs(15));
-    println!("{}", tr!("done", "fatto"));
+    if !stop_one(r) {
+        return Err(tr!("it didn't stop: not started again", "non si è fermato: non lo riavvio").into());
+    }
     // the same port again: wait until the old process lets it go (else the start moves it)
     if let Some((host, port)) = r.base.rsplit_once("://").map(|(_, a)| a).and_then(|a| a.rsplit_once(':'))
         && let Ok(port) = port.parse::<u16>()
@@ -2229,6 +2264,11 @@ mod tests {
             .collect(),
             ..Live::default()
         };
+        let mut coder = status("coder", "loaded", &[("requests_processing", 2.0), ("requests_deferred", 1.0)]);
+        // what the router measured: 3 GiB of weights on a GPU, 1 GiB of context
+        let device = router::DeviceUse { model: 3 << 30, context: 1 << 30, ..Default::default() };
+        let effective = router::MemoryUse { devices: vec![device], ..Default::default() };
+        coder.memory = Some(router::Memory { effective: Some(effective), ..Default::default() });
         let mut failed = status("emb", "unloaded", &[]);
         (failed.failed, failed.exit) = (true, Some(1));
         let router = Live {
@@ -2239,10 +2279,7 @@ mod tests {
             model: "2 modelli".into(),
             started: unix_now() - 7_500,
             health: "ok",
-            models: vec![
-                status("coder", "loaded", &[("requests_processing", 2.0), ("requests_deferred", 1.0)]),
-                failed,
-            ],
+            models: vec![coder, failed],
             ..Live::default()
         };
         vec![single, router]
@@ -2259,15 +2296,16 @@ mod tests {
         );
         assert!(lines[1].contains(" 2m "));
         assert!(lines[2].contains("lavoro \"A\" (router)") && lines[2].ends_with("n/d") && lines[2].contains("2h05"));
-        assert_eq!(lines[3].trim(), "· coder                    caricato");
+        assert!(lines[3].trim().starts_with("· coder                    caricato") && lines[3].ends_with(" 4.0 GiB"));
         assert!(lines[4].ends_with("· emb                      fallito (codice 1)"));
 
         let v = ps_json(&rows());
         assert_eq!(v["servers"][0]["vram_mib"], 5222);
+        assert_eq!(v["servers"][1]["models"][0]["memory_bytes"], 4u64 << 30);
         assert_eq!(v["servers"][1]["vram_mib"], Value::Null);
         assert_eq!(
             v["servers"][1]["models"][1],
-            json!({"id": "emb", "state": "unloaded", "failed": true, "exit_code": 1})
+            json!({"id": "emb", "state": "unloaded", "failed": true, "exit_code": 1, "memory_bytes": null})
         );
         assert!(v["servers"][0]["uptime"].as_u64().is_some_and(|u| u >= 125));
 
