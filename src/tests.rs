@@ -2378,3 +2378,22 @@ fn bench_with_layers_on_auto_is_sized_first() {
         assert!(ngl < 80, "{args:?}");
     }
 }
+
+#[test]
+fn fits_now_with_several_gpus() {
+    let free = [8 * GIB, 6 * GIB];
+    assert_eq!(hub::budget(&free, true), 14 * GIB);
+    assert_eq!(hub::budget(&free, false), 8 * GIB);
+    assert_eq!(hub::budget(&[], true), 0);
+    assert_eq!(hub::fits_now(12 * GIB, &free, true, 32 * GIB).0, "GPU");
+    assert_eq!(hub::fits_now(12 * GIB, &free, false, 32 * GIB).0, "GPU+RAM");
+    let p = |k: &str, v: &str| common::Preset::from([(k.to_string(), v.to_string())]);
+    assert!(hub::splittable(&p("device", "")) && hub::splittable(&p("device", "CUDA0,CUDA1")));
+    assert!(!hub::splittable(&p("device", "CUDA1")) && !hub::splittable(&p("extra", "-sm none")));
+    let files: Vec<(String, u64)> =
+        [("m-Q4_K_M.gguf", 9 * GIB), ("m-Q8_0.gguf", 13 * GIB)].map(|(f, n)| (f.to_string(), n)).into();
+    let (quants, _) = hub::group_files(&files);
+    assert_eq!(hub::recommend_now(&quants, &free, true, 0), Some(0), "13 + 1.5 > 14");
+    assert_eq!(hub::recommend_now(&quants, &[12 * GIB, 6 * GIB], true, 0), Some(1));
+    assert_eq!(hub::recommend_now(&quants, &free, false, 0), None);
+}
