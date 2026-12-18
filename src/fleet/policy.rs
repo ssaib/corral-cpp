@@ -48,6 +48,13 @@ impl Memo {
     pub fn hold(&mut self, id: &str) {
         self.held.insert(id.into());
     }
+
+    /// Pinned since: the pin works again, as after a load by hand.
+    pub fn release(&mut self, id: &str) {
+        self.held.remove(id);
+        self.gave_up.remove(id);
+        self.tries.remove(id);
+    }
 }
 
 fn idle_since(m: &Status) -> Option<Instant> {

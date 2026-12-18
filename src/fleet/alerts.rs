@@ -241,9 +241,9 @@ pub fn append(path: &Path, a: &Alert) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let line = serde_json::to_string(a).map_err(std::io::Error::other)?;
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{line}")
+    let line = serde_json::to_string(a).map_err(std::io::Error::other)? + "\n";
+    // one write: another Corral appending at the same moment can't land in the middle of the line
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
 }
 
 /// The last `n` alerts written to `path` (and its rotated file), oldest first; lines that can't
@@ -264,6 +264,31 @@ mod tests {
 
     fn alert(kind: Kind) -> Alert {
         Alert { seq: 0, at: 1, host: String::new(), server: "coding".into(), model: "coder".into(), kind }
+    }
+
+    /// Corrals appending at the same moment (each its own file handle): every line stays whole.
+    #[test]
+    fn lines_appended_together_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("corral-alerts-{}", std::process::id()));
+        let path = dir.join("events.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        let mut a = alert(Kind::Crashed { code: i, error: "e".repeat(300) });
+                        a.server = format!("server-{w}-{}", "x".repeat(200));
+                        append(&path, &a).unwrap();
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 1600);
+        assert!(text.lines().all(|l| serde_json::from_str::<Alert>(l).is_ok()), "a line cut in two");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

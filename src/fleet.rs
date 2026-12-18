@@ -357,13 +357,16 @@ fn server_state(o: &Observed) -> State {
 }
 
 /// The memory of a process: VRAM (MiB from the driver, None = not said) and RAM (bytes).
+/// No GPU on this computer (`gpus` 0) and no reading: nothing on a GPU (none, not "not known").
+/// A GPU whose per-process memory can't be read (Windows' WDDM) stays "not known".
 fn process_memory(vram_mib: Option<Option<u64>>, ram: Option<u64>, gpus: usize) -> Vec<Mem> {
     let mut out = vec![];
     let dev = if gpus == 1 { Dev::Gpu(0) } else { Dev::Gpus };
     match vram_mib {
-        Some(v) => out.push(Mem { dev, bytes: v.map(|m| m << 20), source: MemSource::Process }),
-        None if gpus > 0 => out.push(Mem { dev, bytes: None, source: MemSource::Unknown }),
-        None => {}
+        Some(Some(mib)) => out.push(Mem { dev, bytes: Some(mib << 20), source: MemSource::Process }),
+        Some(None) if gpus > 0 => out.push(Mem { dev, bytes: None, source: MemSource::Process }),
+        _ if gpus > 0 => out.push(Mem { dev, bytes: None, source: MemSource::Unknown }),
+        _ => {}
     }
     out.push(Mem {
         dev: Dev::Ram,
@@ -441,8 +444,11 @@ pub fn items(o: &Observed) -> Vec<Item> {
         me.tokens_out = prom_u64(&m.prom, "tokens_predicted_total").or(log_read.then_some(own.totals.gen_tokens));
         me.gen_secs = m.prom.get("tokens_predicted_seconds_total").copied();
         if up {
-            me.memory =
-                if local { process_memory(Some(m.vram), m.ram, gpus) } else { process_memory(Some(m.vram), None, 0) };
+            me.memory = if local {
+                process_memory(Some(m.vram), m.ram, gpus)
+            } else {
+                process_memory(Some(m.vram), None, m.gpus.len())
+            };
         }
         return vec![me];
     }
@@ -768,6 +774,19 @@ mod tests {
         assert_eq!(mem[0], Mem { dev: Dev::Gpus, bytes: None, source: MemSource::Process });
         assert_eq!(mem[1].source, MemSource::Unknown);
         assert_eq!(MemSource::Unknown.label(), "n/d");
+        let mem = process_memory(None, None, 1);
+        assert_eq!(mem[0], Mem { dev: Dev::Gpu(0), bytes: None, source: MemSource::Unknown });
+    }
+
+    /// A computer with no GPU at all: nothing on a GPU ("—" in `corral ps`), not "not known".
+    #[test]
+    fn no_gpu_no_vram() {
+        for vram in [None, Some(None)] {
+            let mem = process_memory(vram, Some(1 << 30), 0);
+            assert_eq!(mem, [Mem { dev: Dev::Ram, bytes: Some(1 << 30), source: MemSource::Process }]);
+        }
+        let mem = process_memory(Some(Some(512)), None, 0);
+        assert_eq!(mem[0], Mem { dev: Dev::Gpus, bytes: Some(512 << 20), source: MemSource::Process });
     }
 
     /// Against a real router with a model loaded (CORRAL_REAL_ROUTER=http://127.0.0.1:PORT,

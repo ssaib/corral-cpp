@@ -153,6 +153,27 @@ pub struct ModelLog {
     last_oom: Option<Instant>,
 }
 
+impl ModelLog {
+    /// A sign of a request at `now`; not from a log read back after an adoption (`replaying`): those
+    /// requests are old, and the model would look busy just now (idle 0, a ttl started again).
+    fn active(&mut self, now: Instant, replaying: bool) {
+        if !replaying {
+            self.last_active = Some(now);
+        }
+    }
+
+    /// The totals changed: a point of the speeds' window. While replaying only the last one stays,
+    /// dated before the span: the base the next real requests are measured from.
+    fn counted(&mut self, now: Instant, replaying: bool) {
+        if replaying {
+            let before = now.checked_sub(Window::SPAN + Duration::from_secs(1)).unwrap_or(now);
+            self.window.seen = VecDeque::from([(before, self.totals.clone())]);
+        } else {
+            self.window.add(now, &self.totals);
+        }
+    }
+}
+
 /// How things are going, for the colour the screens give the status.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tone {
@@ -422,6 +443,7 @@ impl Dashboard {
         let num = |s: &str| s.parse::<u64>().unwrap_or(0);
         let float = |s: &str| s.parse::<f64>().unwrap_or(0.0);
         let now = Instant::now();
+        let replaying = self.replaying;
         let log = match &known_child {
             Some(id) => self.per_model.entry(id.clone()).or_default(),
             None => &mut self.own,
@@ -437,11 +459,11 @@ impl Dashboard {
         } else if let Some(m) = RE_LAUNCH.captures(&msg) {
             self.busy.insert(num(&m[1]) as usize, (num(&m[2]), now));
             log.busy.insert(num(&m[1]) as usize);
-            log.last_active = Some(now);
+            log.active(now, replaying);
         } else if let Some(m) = RE_RELEASE.captures(&msg) {
             self.busy.remove(&(num(&m[1]) as usize));
             log.busy.remove(&(num(&m[1]) as usize));
-            log.last_active = Some(now);
+            log.active(now, replaying);
         } else if let Some(m) = RE_PROMPT.captures(&msg) {
             self.requests += 1;
             self.tok_prompt += num(&m[2]);
@@ -449,8 +471,9 @@ impl Dashboard {
             log.totals.requests += 1;
             log.totals.prompt_tokens += num(&m[2]);
             log.totals.prompt_ms += float(&m[1]);
-            (log.last_pp, log.last_active) = (float(&m[3]), Some(now));
-            log.window.add(now, &log.totals);
+            log.last_pp = float(&m[3]);
+            log.active(now, replaying);
+            log.counted(now, replaying);
         } else if let Some(m) = RE_EVAL.captures(&msg) {
             self.tok_gen += num(&m[2]);
             self.last_tg = float(&m[3]);
@@ -460,8 +483,9 @@ impl Dashboard {
             }
             log.totals.gen_tokens += num(&m[2]);
             log.totals.gen_ms += float(&m[1]);
-            (log.last_tg, log.last_active) = (float(&m[3]), Some(now));
-            log.window.add(now, &log.totals);
+            log.last_tg = float(&m[3]);
+            log.active(now, replaying);
+            log.counted(now, replaying);
         } else if msg.contains("cleaning up before exit") && known_child.is_none() {
             (self.status, self.status_tone) = (tr!("stopping…", "arresto…").into(), Tone::Warning);
         }
@@ -548,6 +572,34 @@ mod tests {
         old.replaying = true;
         old.feed("0.01 E srv  cudaMalloc failed: out of memory");
         assert!(old.take_alerts().is_empty());
+    }
+
+    /// An adopted server's old log: its requests count in the totals, but nobody looks busy now
+    /// (idle, ttl, the planner's least recently used) and the speeds of the last five minutes
+    /// start from what comes next.
+    #[test]
+    fn a_replayed_log_is_history_not_activity() {
+        let prompt = |ms: u32, n: u32| {
+            format!(
+                "0.05.1 I slot print_timing: id  0 | task 7 | prompt eval time =  {ms}.00 ms /  {n} tokens \
+                 (    0.80 ms per token,  1250.00 tokens per second)"
+            )
+        };
+        let mut d = Dashboard::new(Info::default(), PathBuf::from("z.log"));
+        d.replaying = true;
+        d.feed("0.05.0 I slot launch_slot_: id  0 | task 7 | processing task, is_child = 0");
+        d.feed(&prompt(20, 25));
+        d.feed(&prompt(20, 25));
+        d.feed("0.05.2 I slot      release: id  0 | task 7 | stop processing: n_tokens = 29, truncated = 0");
+        let own = d.own_log();
+        assert_eq!(own.totals.requests, 2, "counted");
+        assert_eq!(own.last_active, None, "not a request of now");
+        assert_eq!(own.window.rates(Instant::now()), (None, None), "no work in the last five minutes");
+        d.replaying = false;
+        d.feed(&prompt(100, 50)); // 500 tokens/s, the old ones were 1250
+        let own = d.own_log();
+        assert!(own.last_active.is_some());
+        assert_eq!(own.window.rates(Instant::now()).0, Some(500.0), "only what came after the replay");
     }
 
     #[test]

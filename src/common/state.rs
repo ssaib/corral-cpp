@@ -316,13 +316,15 @@ impl StateLock {
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock) {
                 Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
+                    // the pid and a number of this take: two locks never read the same (see `remove_stale`)
+                    let _ = write!(f, "{} {}", std::process::id(), unique());
                     return Self(Some(lock));
                 }
                 // Windows: a lock being removed can't be created again for a moment (access denied)
                 Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied) => {
+                    let seen = fs::read_to_string(&lock).unwrap_or_default();
                     if lock_stale(&lock) {
-                        let _ = fs::remove_file(&lock);
+                        remove_stale(&lock, &seen);
                         continue;
                     }
                     if t0.elapsed() >= LOCK_WAIT {
@@ -342,6 +344,31 @@ impl Drop for StateLock {
             let _ = fs::remove_file(p);
         }
     }
+}
+
+/// A number no other call in this process gets (a counter and the clock).
+pub(crate) fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Remove the lock file `path` found stale with the content `seen`, and nothing newer: two
+/// processes may find the same lock stale, and the slower one must not remove the lock the faster
+/// one took meanwhile. The file is first moved aside, which only one of them can do; a lock that
+/// isn't the stale one any more (someone else's new one) goes back where it was. Then the caller
+/// tries to take the lock again.
+pub(crate) fn remove_stale(path: &Path, seen: &str) {
+    let aside = path.with_extension(format!("stale-{}-{}", std::process::id(), unique()));
+    if fs::rename(path, &aside).is_err() {
+        return; // gone already: someone else took it over
+    }
+    if fs::read_to_string(&aside).unwrap_or_default() != seen {
+        // a fresh lock: back in its place, unless yet another one was taken there (then it's lost,
+        // and its holder's save goes on as one without the lock would)
+        let _ = fs::hard_link(&aside, path);
+    }
+    let _ = fs::remove_file(&aside);
 }
 
 fn lock_stale(lock: &Path) -> bool {
@@ -559,6 +586,17 @@ mod tests {
         let t0 = Instant::now();
         save_state_at(&State::default(), &path).unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1) && !lock.exists());
+
+        // two savers found the same lock stale; the faster took it over: the slower one, still on its
+        // way, doesn't remove the fresh lock (and nothing else is left behind)
+        fs::write(&lock, "1 old").unwrap();
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, "2 fresh").unwrap();
+        remove_stale(&lock, "1 old");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "2 fresh", "the fresh lock stays");
+        remove_stale(&lock, "2 fresh");
+        assert!(!lock.exists(), "the stale one it saw goes");
+        remove_stale(&lock, "2 fresh"); // gone already: nothing to do
 
         // nothing left behind but the state
         let mut left: Vec<String> =

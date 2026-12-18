@@ -37,24 +37,29 @@ commands, without the interface:
   corral start --profile NAME              start a multi-model profile
                  --foreground              stay with the server until it ends (for services, and
                                            for a preset that uses other hosts' GPUs); a router's
-                                           rules (pin, idle time) apply while it runs
+                                           rules (pin, idle time) apply while it runs; one
+                                           running already is the one it stays with
+                 --another                 start it even if it's running already (on another
+                                           port); without it, a running one is an error
   corral status [--json | --prom]          the running servers (and each router's models);
                                            --prom: in the Prometheus text format, per model
-                                           (labels server, model, host), only what is known
+                                           (labels server, pid, model, host), only what is known
   corral ps [--json]                       every running model, each router's under it: memory
                                            (and where the figure comes from), context, slots,
                                            queue, tok/s; n/a where not known, never 0
-  corral top [--once]                      requests and tok/s of every model, every 2 s
+  corral top [--once]                      requests in progress (+ queued) and tok/s of every
+                                           model, every 2 s
                                            (plain text, also over SSH; Ctrl+C exits)
   corral models [--json]                   the models (with their presets) and the profiles to start
   corral load <profile> <model-id>         load a model of a running multi-model profile
-  corral unload <profile> <model-id>       unload it
+  corral unload <profile> <model-id>       unload it (the model: its id, or its file's name or a
+                                           part of it, e.g. Q8_0)
   corral restart <name|port|pid> | --pid N stop a server and start it again with the preset it
                                            was started with (a router: its profile)
   corral stop <name|port|pid> | --pid N | --all
-                                           stop a server (a part of the name will do; a pid wins
-                                           over a port), or all of them; a service's isn't
-                                           started again
+                                           stop a server (a part of the name will do, or of its
+                                           model's file, e.g. Q8_0; a pid wins over a port), or
+                                           all of them; a service's isn't started again
   corral service install <model> [--preset NAME] | --profile NAME
                                            start it with the computer, and again if it crashes
                                            (Windows: a Task Scheduler task)
@@ -68,25 +73,30 @@ comandi, senza interfaccia:
   corral start --profile NOME              avvia un profilo multi-modello
                  --foreground              resta con il server fino alla fine (per i servizi, e
                                            per un preset che usa le GPU di altri host); le regole
-                                           di un router (fissato, inattività) valgono finché gira
+                                           di un router (fissato, inattività) valgono finché gira;
+                                           se è già attivo resta con quello
+                 --another                 avvialo anche se è già attivo (su un'altra porta);
+                                           senza, uno già attivo è un errore
   corral status [--json | --prom]          i server attivi (e i modelli di ogni router);
                                            --prom: nel formato testo di Prometheus, per modello
-                                           (etichette server, model, host), solo ciò che si sa
+                                           (etichette server, pid, model, host), solo ciò che si sa
   corral ps [--json]                       tutti i modelli attivi, quelli di un router sotto di lui:
                                            memoria (e da dove viene il dato), contesto, slot,
                                            coda, tok/s; n/d dove non si sa, mai 0
-  corral top [--once]                      richieste e tok/s di ogni modello, ogni 2 s
+  corral top [--once]                      richieste in corso (+ in coda) e tok/s di ogni
+                                           modello, ogni 2 s
                                            (testo semplice, anche via SSH; Ctrl+C esce)
   corral models [--json]                   i modelli (con i loro preset) e i profili da avviare
   corral load <profilo> <id-modello>       carica un modello di un profilo multi-modello attivo
-  corral unload <profilo> <id-modello>     lo scarica
+  corral unload <profilo> <id-modello>     lo scarica (il modello: il suo id, o il nome del suo
+                                           file o una sua parte, es. Q8_0)
   corral restart <nome|porta|pid> | --pid N
                                            ferma un server e lo riavvia con il preset con cui era
                                            partito (un router: il suo profilo)
   corral stop <nome|porta|pid> | --pid N | --all
-                                           ferma un server (anche una parte del nome; un pid vale
-                                           più di una porta), o tutti; quello di un servizio non
-                                           riparte
+                                           ferma un server (anche una parte del nome, o del file
+                                           del modello, es. Q8_0; un pid vale più di una porta),
+                                           o tutti; quello di un servizio non riparte
   corral service install <modello> [--preset NOME] | --profile NOME
                                            lo avvia con il computer e lo riavvia se cade
                                            (Windows: un'attività dell'Utilità di pianificazione)
@@ -260,6 +270,26 @@ impl Target {
         }
     }
 
+    /// The model files it starts: the model, or each model of the profile.
+    fn models(&self, state: &State) -> Vec<PathBuf> {
+        match self {
+            Target::Profile(name) => {
+                let entries = state.routers.get(name).map(|p| p.models.clone()).unwrap_or_default();
+                entries.into_iter().map(|e| PathBuf::from(e.model)).collect()
+            }
+            Target::Model { path, .. } => vec![path.clone()],
+        }
+    }
+
+    /// Its server among `runs`, if it runs: a profile's router, a model's single-model server
+    /// (whatever its preset: what the interface asks about too).
+    fn running(&self, runs: Vec<RunFile>) -> Option<RunFile> {
+        runs.into_iter().find(|r| match self {
+            Target::Profile(name) => r.info.router && r.info.alias == *name,
+            Target::Model { path, .. } => !r.info.router && r.info.model == ps(path),
+        })
+    }
+
     /// What to start, and the hosts whose GPUs it uses (a model's preset may name some).
     fn launch(&self, state: &State, inst: &installs::Install, version: &str) -> Result<(Launch, Vec<String>), String> {
         match self {
@@ -319,8 +349,8 @@ fn or_none(names: &[&str]) -> String {
 // -- start / status / stop ---------------------------------------------------------------------
 
 fn start(rest: &[String]) -> Result<ExitCode, Fail> {
-    let words = split(rest, &["--preset", "--profile"], &["--foreground"])?;
-    let (state, problem) = load_state();
+    let words = split(rest, &["--preset", "--profile"], &["--foreground", "--another"])?;
+    let (mut state, problem) = load_state();
     if let Some(p) = problem {
         eprintln!("{} {p}", tr!("warning:", "attenzione:"));
     }
@@ -329,9 +359,36 @@ fn start(rest: &[String]) -> Result<ExitCode, Fail> {
         "no llama.cpp install: add one from `corral`",
         "nessuna installazione di llama.cpp: aggiungine una da `corral`"
     ))?;
+    // used now, as when the interface starts it (the disk screen's "not used for a while")
+    for model in target.models(&state) {
+        preset::mark_used(&mut state, &model);
+    }
+    if let Err(e) = save_state(&state) {
+        eprintln!("{} {e}", tr!("warning:", "attenzione:"));
+    }
+    let in_foreground = words.flags.contains("--foreground");
+    // running already: a second copy only when asked for; a service started again stays with it
+    if !words.flags.contains("--another")
+        && let Some(r) = target.running(server::running_now())
+    {
+        let port = r.info.endpoint.rsplit(':').next().unwrap_or("?").to_string();
+        let (alias, pid) = (r.info.alias.clone(), r.pid);
+        if in_foreground && let Some(s) = Server::take_on(r) {
+            let msg = trf!(
+                "{alias} is running already on :{port} (pid {pid}): staying with it",
+                "{alias} è già attivo su :{port} (pid {pid}): resto con lui"
+            );
+            println!("{msg}");
+            return Ok(foreground(s, state));
+        }
+        let msg = trf!(
+            "{alias} is already running on :{port} (pid {pid}); --another starts another copy",
+            "{alias} è già attivo su :{port} (pid {pid}); --another ne avvia un'altra copia"
+        );
+        return Err(msg.into());
+    }
     let version = installs::version(&inst);
     let (mut launch, hosts) = target.launch(&state, &inst, &version)?;
-    let in_foreground = words.flags.contains("--foreground");
     let mut links = vec![];
     if !hosts.is_empty() {
         if !in_foreground {
@@ -353,6 +410,7 @@ fn start(rest: &[String]) -> Result<ExitCode, Fail> {
     let log = s.log_path().display().to_string();
     println!("{}", trf!("starting {} · pid {} · log {log}", "avvio {} · pid {} · log {log}", launch.info.alias, s.pid));
     if in_foreground {
+        s.set_foreground(); // for `corral restart`: a service's server restarts with its service
         return Ok(foreground(s, state));
     }
     s.set_keep(true); // it outlives this command: `corral stop` or the interface stop it
@@ -413,9 +471,12 @@ fn foreground(mut s: Server, state: State) -> ExitCode {
         if s.dash.info.router && checked.elapsed() >= RULES_EVERY {
             checked = Instant::now();
             let now = modified();
-            if now != seen {
+            // half written (a hand edit), or unreadable: the rules as they were, and a look again later
+            if now != seen
+                && let Some(state) = state_as_saved(&state_file)
+            {
                 seen = now;
-                fleet::apply_rules(std::slice::from_mut(&mut s), &load_state().0);
+                fleet::apply_rules(std::slice::from_mut(&mut s), &state);
             }
         }
         thread::sleep(Duration::from_millis(250));
@@ -436,6 +497,12 @@ fn foreground(mut s: Server, state: State) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if code == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// state.json as it is now; None: it can't be read or parsed. Unlike `load_state` it never moves
+/// the file aside: a service reads it whenever it changes, maybe while someone is writing it.
+pub(crate) fn state_as_saved(path: &Path) -> Option<State> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 /// How often `foreground` looks whether the rules changed in state.json.
@@ -625,10 +692,26 @@ fn watch(rest: &[String]) -> Result<ExitCode, Fail> {
     thread::spawn(move || server::tail(path, on, tx));
     let mut out = io::stdout().lock();
     // the key travels only through a pipe (the ssh of the Corral that asked), never to a screen
-    let key = if out.is_terminal() { String::new() } else { run.api_key.clone() };
+    let private = !out.is_terminal();
+    let key = if private { run.api_key.clone() } else { String::new() };
+    let state = state_as_saved(&BASE.join("state.json")).unwrap_or_default();
+    let keys = if private { stored_keys(&state, &run) } else { None };
     // a failed write: the other side went away, nothing left to do
-    let _ = stream(&mut out, &run, &lines, &key);
+    let _ = stream_keys(&mut out, &run, &lines, &key, keys.as_deref());
     Ok(ExitCode::SUCCESS)
+}
+
+/// The API keys of the server of `run` as its preset or profile stores them (the general ones
+/// and each client's, `preset::Keys`): the other computer's client configs need them. None: not
+/// known (a preset not recorded, a profile gone).
+pub(crate) fn stored_keys(state: &State, run: &RunFile) -> Option<String> {
+    if run.info.router {
+        return state.routers.get(&run.info.alias).map(|p| router::keys(p).value());
+    }
+    let model = Path::new(&run.info.model);
+    let name = run.info.preset();
+    let known = !name.is_empty() && preset::preset_names(state, model).iter().any(|n| n == name);
+    known.then(|| preset::get_named(state, model, name).get("api_key").cloned().unwrap_or_default())
 }
 
 /// A line of the server's log as `watch` sends it. One that starts with \x1e would read as one of
@@ -641,9 +724,22 @@ pub(crate) fn as_log_line(line: &str) -> String {
     }
 }
 
-/// What `watch` sends, until the server ends or a write fails.
+/// `stream_keys` without the stored keys (a host before they were sent).
+#[cfg(test)]
 pub(crate) fn stream(out: &mut impl Write, run: &RunFile, lines: &mpsc::Receiver<String>, key: &str) -> io::Result<()> {
-    writeln!(out, "\u{1e}hello {}", json!({ "key": key }))?;
+    stream_keys(out, run, lines, key, None)
+}
+
+/// What `watch` sends, until the server ends or a write fails. The hello: `key`, the one the
+/// server takes for Corral; `keys`, all of them as stored (see `stored_keys`; null: not known).
+pub(crate) fn stream_keys(
+    out: &mut impl Write,
+    run: &RunFile,
+    lines: &mpsc::Receiver<String>,
+    key: &str,
+    keys: Option<&str>,
+) -> io::Result<()> {
+    writeln!(out, "\u{1e}hello {}", json!({ "key": key, "keys": keys }))?;
     let mut last_gpus: Option<Instant> = None;
     loop {
         let alive = server::process_alive(run);
@@ -817,21 +913,36 @@ pub(crate) fn lend(
 
 /// The servers `what` names, most precise first: the one with that pid (a pid wins even when it
 /// is also another server's port), else those on that port, else the one with that name, else
-/// those whose name contains it (ignoring case). `stop` refuses a `what` that fits more than one.
+/// those whose name contains it (ignoring case), else by its model's file: the whole name without
+/// .gguf, or a part of it ("Q8_0"). When a test fits several, the next ones only narrow those down
+/// (two copies of a model under one name: the quantization tells them apart). `stop` refuses a
+/// `what` that still fits more than one.
 fn named_servers<'a>(servers: &'a [RunFile], what: &str) -> Vec<&'a RunFile> {
     let port = |r: &RunFile| r.base.rsplit(':').next().unwrap_or_default().to_string();
     let lower = what.to_lowercase();
-    let tests: [&dyn Fn(&RunFile) -> bool; 4] =
-        [&|r| r.pid.to_string() == what, &|r| port(r) == what, &|r| r.info.alias.to_lowercase() == lower, &|r| {
-            r.info.alias.to_lowercase().contains(&lower)
-        }];
+    // a router's "model" is a count of them, not a file
+    let file = |r: &RunFile| (!r.info.router).then(|| fname(&r.info.model).to_lowercase());
+    let stem = |r: &RunFile| file(r).map(|f| f.strip_suffix(".gguf").unwrap_or(&f).to_string());
+    let tests: [&dyn Fn(&RunFile) -> bool; 6] = [
+        &|r| r.pid.to_string() == what,
+        &|r| port(r) == what,
+        &|r| r.info.alias.to_lowercase() == lower,
+        &|r| r.info.alias.to_lowercase().contains(&lower),
+        &|r| stem(r).is_some_and(|s| s == lower),
+        &|r| file(r).is_some_and(|f| f.contains(&lower)),
+    ];
+    let mut fits: Vec<&RunFile> = vec![];
     for test in tests {
-        let found: Vec<&RunFile> = servers.iter().filter(|r| test(r)).collect();
-        if !found.is_empty() {
+        let pool: Vec<&RunFile> = if fits.is_empty() { servers.iter().collect() } else { fits.clone() };
+        let found: Vec<&RunFile> = pool.into_iter().filter(|r| test(r)).collect();
+        if found.len() == 1 {
             return found;
         }
+        if !found.is_empty() {
+            fits = found;
+        }
     }
-    vec![]
+    fits
 }
 
 /// The one server `what` names (see `named_servers`), or `--pid N` (that pid only, for scripts).
@@ -1145,12 +1256,12 @@ pub(crate) fn top_lines(f: &Fleet) -> Vec<TopLine> {
 /// the average from llama-server's own count. n/a where the server doesn't say (no --metrics).
 pub(crate) fn top_table(lines: &[TopLine], before: &[TopLine], secs: f64) -> String {
     let head = if crate::lang::italian() {
-        ["NOME", "STATO", "RICHIESTE", "T/S ORA", "T/S MEDIA", "GENERATI"]
+        ["NOME", "STATO", "IN CORSO+CODA", "T/S ORA", "T/S MEDIA", "GENERATI"]
     } else {
-        ["NAME", "STATE", "REQUESTS", "T/S NOW", "T/S AVG", "GENERATED"]
+        ["NAME", "STATE", "ACTIVE+QUEUED", "T/S NOW", "T/S AVG", "GENERATED"]
     };
     let [name, state, requests, now, avg, generated] = head;
-    let mut out = format!("{name:<30} {state:<18} {requests:>10} {now:>9} {avg:>9} {generated:>10}\n");
+    let mut out = format!("{name:<30} {state:<18} {requests:>13} {now:>9} {avg:>9} {generated:>10}\n");
     for l in lines {
         let req =
             l.requests.map_or_else(na, |(run, wait)| if wait > 0 { format!("{run}+{wait}") } else { run.to_string() });
@@ -1165,7 +1276,7 @@ pub(crate) fn top_table(lines: &[TopLine], before: &[TopLine], secs: f64) -> Str
         };
         let total = l.generated.map_or_else(na, |(n, _)| n.to_string());
         out += &format!(
-            "{:<30} {:<18} {req:>10} {rate:>9} {average:>9} {total:>10}\n",
+            "{:<30} {:<18} {req:>13} {rate:>9} {average:>9} {total:>10}\n",
             clip(&l.name, 30),
             clip(&l.state, 18)
         );
@@ -1255,6 +1366,10 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
     };
     let models = api_get(&r.base, &r.api_key, "/models").and_then(|resp| resp.into_json::<Value>().ok());
     let models = models.map(|v| router::parse_models(&v)).unwrap_or_default();
+    // not an id: the model's file, as the profile names it (e.g. "Q8_0")
+    let (state, _) = load_state();
+    let entries = state.routers.get(&r.info.alias).map(|p| p.models.clone()).unwrap_or_default();
+    let id = &model_id(id, &entries)?;
     if !models.is_empty() && !models.iter().any(|m| &m.id == id) {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         return Err(trf!(
@@ -1265,8 +1380,19 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
         )
         .into());
     }
+    // unloaded on purpose: the Corral in charge of the router doesn't load it again for a pin
+    // (and doesn't call it an eviction) until it's loaded again (see `server::holds`)
+    if !load {
+        server::set_hold(r.pid, id, true);
+    }
     let done = if load { router::load(&r.base, &r.api_key, id) } else { router::unload(&r.base, &r.api_key, id) };
+    if done.is_err() && !load {
+        server::set_hold(r.pid, id, false);
+    }
     done.map_err(|e| format!("{}: {e}", r.info.alias))?;
+    if load {
+        server::set_hold(r.pid, id, false);
+    }
     let msg = if load {
         trf!(
             "{id}: loading on {} (corral ps shows when it's loaded)",
@@ -1278,6 +1404,34 @@ fn load_unload(rest: &[String], load: bool) -> Result<ExitCode, Fail> {
     };
     println!("{msg}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The id of the profile's model `what` names: an id as it is; else the model whose file is
+/// called so (without .gguf), else whose file's name contains it (ignoring case). Several: an
+/// error naming them; none: `what` as it was (the router may know it).
+fn model_id(what: &str, entries: &[router::Entry]) -> Result<String, String> {
+    if entries.iter().any(|e| e.id == what) {
+        return Ok(what.into());
+    }
+    let lower = what.to_lowercase();
+    let file = |e: &router::Entry| fname(&e.model).to_lowercase();
+    let tests: [&dyn Fn(&router::Entry) -> bool; 2] =
+        [&|e| file(e).strip_suffix(".gguf") == Some(lower.as_str()), &|e| file(e).contains(&lower)];
+    for test in tests {
+        match entries.iter().filter(|e| test(e)).collect::<Vec<_>>()[..] {
+            [] => {}
+            [one] => return Ok(one.id.clone()),
+            ref many => {
+                let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).collect();
+                return Err(trf!(
+                    "«{what}» matches the files of {}: use the id",
+                    "«{what}» corrisponde ai file di {}: usa l'id",
+                    ids.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(what.into())
 }
 
 /// How a running server was started, to start it again: its profile (a router), or its model
@@ -1316,6 +1470,20 @@ fn restart(rest: &[String]) -> Result<ExitCode, Fail> {
     let r = one_server(&servers, &words)?;
     let (state, _) = load_state();
     let target = restart_target(&state, r)?;
+    if r.foreground && r.owner != 0 && same_process(r.owner, r.owner_mark) {
+        // stopped here, its service would see a stop asked for (not restarted) and the server
+        // started again here would run outside it
+        return Err(trf!(
+            "{} runs under `corral start --foreground` (pid {}), a service's way: restart the service instead ({}), \
+             or stop it with `corral stop`",
+            "{} gira sotto `corral start --foreground` (pid {}), come fa un servizio: riavvia il servizio ({}), \
+             o fermalo con `corral stop`",
+            r.info.alias,
+            r.owner,
+            service_restart_hint(&service_name(&target.name()), r.pid)
+        )
+        .into());
+    }
     if !stop_one(r) {
         return Err(tr!("it didn't stop: not started again", "non si è fermato: non lo riavvio").into());
     }
@@ -1330,6 +1498,17 @@ fn restart(rest: &[String]) -> Result<ExitCode, Fail> {
         }
     }
     start(&target.start_words())
+}
+
+/// The command that restarts service `name` (see `install_service`); `pid`: its server's.
+fn service_restart_hint(name: &str, pid: u32) -> String {
+    if cfg!(target_os = "macos") {
+        format!("launchctl kickstart -k gui/$(id -u)/{name}")
+    } else if cfg!(windows) {
+        format!("corral stop --pid {pid} && schtasks /Run /TN Corral\\{name}")
+    } else {
+        format!("systemctl --user restart {name}")
+    }
 }
 
 /// A Prometheus label value: \ " and line breaks escaped.
@@ -1380,8 +1559,20 @@ pub(crate) fn prom_text(f: &Fleet, here: &str) -> String {
         None => i.name.clone(),
     };
     let model_of = |i: &Item| if i.kind == Kind::Router { String::new() } else { i.model_id.clone() };
+    // the server's pid (its key in a probe): two servers may have the same name (the same preset
+    // started twice), and a series must be one
+    let pid = |i: &Item| {
+        let server = i.parent.as_deref().and_then(|p| f.get(p)).unwrap_or(i);
+        server.pids.first().map_or_else(|| server.key.clone(), u32::to_string)
+    };
     let labels = |i: &Item| {
-        format!("server=\"{}\",model=\"{}\",host=\"{}\"", label(&server_name(i)), label(&model_of(i)), host(i))
+        format!(
+            "server=\"{}\",pid=\"{}\",model=\"{}\",host=\"{}\"",
+            label(&server_name(i)),
+            label(&pid(i)),
+            label(&model_of(i)),
+            host(i)
+        )
     };
     let servers: Vec<&Item> = f.items.iter().filter(|i| i.kind != Kind::Model).collect();
     // a router's own row sums its models up: the models' figures alone, not counted twice
@@ -1393,8 +1584,8 @@ pub(crate) fn prom_text(f: &Fleet, here: &str) -> String {
         servers
             .iter()
             .map(|i| {
-                let l =
-                    format!("server=\"{}\",host=\"{}\",router=\"{}\"", label(&i.name), host(i), i.kind == Kind::Router);
+                let (name, pid, router) = (label(&i.name), label(&pid(i)), i.kind == Kind::Router);
+                let l = format!("server=\"{name}\",pid=\"{pid}\",host=\"{}\",router=\"{router}\"", host(i));
                 (l, f64::from(i.state == fleet::State::Ready))
             })
             .collect(),
@@ -1406,7 +1597,7 @@ pub(crate) fn prom_text(f: &Fleet, here: &str) -> String {
         servers
             .iter()
             .filter_map(|i| {
-                let l = format!("server=\"{}\",host=\"{}\"", label(&i.name), host(i));
+                let l = format!("server=\"{}\",pid=\"{}\",host=\"{}\"", label(&i.name), label(&pid(i)), host(i));
                 Some((l, f.at.saturating_sub(i.uptime_s?) as f64))
             })
             .collect(),
@@ -2257,6 +2448,32 @@ pub(crate) mod tests {
         assert_eq!(pids("coder"), [78]);
         assert_eq!(pids("en"), [8080, 78]); // a part of two names: `stop` refuses it
         assert!(pids("nessuno").is_empty());
+        // two copies of a model under one name, and a name that doesn't fit: the model's file
+        let file = |pid: u32, alias: &str, model: &str| RunFile {
+            info: crate::dashboard::Info { alias: alias.into(), model: model.into(), ..Default::default() },
+            ..run_file(pid, alias, 9100 + pid as u16, false)
+        };
+        let copies = [
+            file(1, "qwen", "/m/Qwen3-8B-Q4_K_M.gguf"),
+            file(2, "qwen", "/m/Qwen3-8B-Q8_0.gguf"),
+            file(3, "chat", "/m/Gemma-3-4b-Q8_0.gguf"),
+        ];
+        let pids = |what: &str| named_servers(&copies, what).iter().map(|r| r.pid).collect::<Vec<_>>();
+        assert_eq!(pids("qwen"), [1, 2], "still two: refused");
+        assert_eq!(pids("Qwen3-8B-Q8_0"), [2], "the file's name");
+        assert_eq!(pids("gemma"), [3], "a part of it");
+        assert_eq!(pids("Q8_0"), [2, 3], "two files: refused");
+        assert_eq!(pids("q4_k_m"), [1]);
+        // a profile's model by its file, for `corral load` / `unload`
+        let entry = |id: &str, model: &str| router::Entry { id: id.into(), model: model.into(), ..Default::default() };
+        let entries =
+            [entry("a", "/m/SmolLM2-Q4_K_M.gguf"), entry("b", "/m/SmolLM2-Q8_0.gguf"), entry("c", "/m/q8.gguf")];
+        assert_eq!(model_id("b", &entries).as_deref(), Ok("b"));
+        assert_eq!(model_id("q8_0", &entries).as_deref(), Ok("b"));
+        assert_eq!(model_id("SmolLM2-Q4_K_M", &entries).as_deref(), Ok("a"));
+        assert_eq!(model_id("Q8", &entries).as_deref(), Ok("c"), "the whole name before a part of another's");
+        assert!(model_id("smollm2", &entries).is_err_and(|e| e.contains("a, b")));
+        assert_eq!(model_id("zeta", &entries).as_deref(), Ok("zeta"));
         // --pid: that pid only, never a port or a name
         let w = |s: &str| split(&words(s), &["--pid"], &["--all"]).ok().unwrap();
         assert_eq!(one_server(&servers, &w("--pid 8080")).ok().map(|r| r.pid), Some(8080));
@@ -2500,6 +2717,9 @@ pub(crate) mod tests {
         let table = top_table(&later, &now, 2.0);
         let lines: Vec<&str> = table.lines().collect();
         assert!(lines[0].starts_with("NOME") && lines[0].ends_with("GENERATI"));
+        // the column counts the requests in progress and those waiting: its header says so, over it
+        let end = |l: &str, w: &str| l.find(w).map(|i| l[..i + w.len()].chars().count());
+        assert_eq!(end(lines[0], "IN CORSO+CODA"), end(lines[2], "2+1"));
         fn cols(l: &str) -> Vec<&str> {
             l.split_whitespace().rev().take(4).collect()
         }
@@ -2527,6 +2747,67 @@ pub(crate) mod tests {
         assert!(lines[4].ends_with("fallito (codice 1)"));
     }
 
+    /// The same preset started twice (the second on the next port): every series is still one.
+    #[test]
+    fn prometheus_series_are_unique() {
+        let one = |key: &str, pid: u32| Item {
+            key: key.into(),
+            kind: fleet::Kind::Server,
+            name: "Qwen".into(),
+            model_id: "Qwen".into(),
+            pids: vec![pid],
+            requests: Some(1),
+            ..Item::default()
+        };
+        let f = Fleet { items: vec![one("1", 11), one("2", 12)], ..Fleet::default() };
+        let text = prom_text(&f, "box");
+        let series: Vec<&str> =
+            text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.rsplit_once(' ')).map(|x| x.0).collect();
+        let mut unique = series.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(series.len(), unique.len(), "{text}");
+        assert!(text.contains(r#"corral_server_up{server="Qwen",pid="12",host="box",router="false"} 1"#), "{text}");
+    }
+
+    /// The service's look at state.json for its rules: a file being written (or broken) is not
+    /// moved aside, as `load_state` would do; the rules stay as they were.
+    #[test]
+    fn a_service_reads_the_state_without_moving_it() {
+        let dir = std::env::temp_dir().join(format!("corral-cli-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        fs::write(&path, r#"{"version": 2, "routers": {"#).unwrap();
+        assert!(state_as_saved(&path).is_none());
+        assert!(path.exists() && !dir.join("state.json.bad").exists(), "left where it is");
+        fs::write(&path, r#"{"version": 2, "routers": {"duo": {"models": [], "rules": {"a": {"pin": true}}}}}"#)
+            .unwrap();
+        assert!(state_as_saved(&path).unwrap().routers["duo"].rules["a"].pin);
+        assert!(state_as_saved(&dir.join("none.json")).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A router's keys as its profile stores them; a model's from the preset its run file names
+    /// (none recorded: not known).
+    #[test]
+    fn stored_keys_of_a_router_and_of_a_model() {
+        let mut state = State::default();
+        let mut prof = router::Profile::default();
+        let mut k = preset::Keys::default();
+        k.general.push("main".into());
+        router::set_keys(&mut prof, &k);
+        state.routers.insert("duo".into(), prof);
+        let run = |router: bool, alias: &str, settings: Vec<(String, String)>| RunFile {
+            info: crate::dashboard::Info { alias: alias.into(), router, settings, ..Default::default() },
+            ..RunFile::default()
+        };
+        assert_eq!(stored_keys(&state, &run(true, "duo", vec![])).as_deref(), Some("main"));
+        assert_eq!(stored_keys(&state, &run(true, "gone", vec![])), None);
+        assert_eq!(stored_keys(&state, &run(false, "x", vec![])), None, "no preset recorded");
+        let named = vec![("preset".to_string(), "nope".to_string())];
+        assert_eq!(stored_keys(&state, &run(false, "x", named)), None, "a preset that isn't there");
+    }
+
     #[test]
     fn prometheus_text() {
         let text = prom_text(&fleet_of_two(), "pc \"uno\"");
@@ -2534,14 +2815,18 @@ pub(crate) mod tests {
         let has = |l: &str| lines.contains(&l);
         let samples = |name: &str| lines.iter().filter(|l| l.starts_with(&format!("{name}{{"))).count();
         assert!(has("# TYPE corral_server_up gauge"));
-        assert!(has(r#"corral_server_up{server="qwen3-8b",host="pc \"uno\"",router="false"} 1"#), "{text}");
-        assert!(has(r#"corral_server_up{server="lavoro \"A\"",host="pc \"uno\"",router="true"} 1"#));
-        assert!(has(r#"corral_server_start_time_seconds{server="lavoro \"A\"",host="pc \"uno\""} 1699992700"#));
+        assert!(has(r#"corral_server_up{server="qwen3-8b",pid="101",host="pc \"uno\"",router="false"} 1"#), "{text}");
+        assert!(has(r#"corral_server_up{server="lavoro \"A\"",pid="202",host="pc \"uno\"",router="true"} 1"#));
+        assert!(has(
+            r#"corral_server_start_time_seconds{server="lavoro \"A\"",pid="202",host="pc \"uno\""} 1699992700"#
+        ));
         // per model: server, model, host
-        let coder = r#"server="lavoro \"A\"",model="coder",host="pc \"uno\"""#;
-        let qwen = r#"server="qwen3-8b",model="qwen3-8b",host="pc \"uno\"""#;
+        let coder = r#"server="lavoro \"A\"",pid="202",model="coder",host="pc \"uno\"""#;
+        let qwen = r#"server="qwen3-8b",pid="101",model="qwen3-8b",host="pc \"uno\"""#;
         assert!(has(&format!("corral_model_state{{{coder},state=\"ready\"}} 1")));
-        assert!(has(r#"corral_model_state{server="lavoro \"A\"",model="emb",host="pc \"uno\"",state="failed"} 1"#));
+        assert!(has(
+            r#"corral_model_state{server="lavoro \"A\"",pid="202",model="emb",host="pc \"uno\"",state="failed"} 1"#
+        ));
         assert!(has(&format!("corral_requests_deferred{{{coder}}} 1")));
         assert!(has(&format!("corral_requests_processing{{{qwen}}} 1")));
         assert_eq!(samples("corral_requests_processing"), 2, "the router's sum isn't counted again");
@@ -2553,7 +2838,7 @@ pub(crate) mod tests {
         assert!(has(&format!("corral_memory_bytes{{{qwen},device=\"ram\",source=\"process\"}} 536870912")));
         // the router's own process: model ""; its VRAM not said, so not there at all
         assert!(has(
-            r#"corral_memory_bytes{server="lavoro \"A\"",model="",host="pc \"uno\"",device="ram",source="process"} 52428800"#
+            r#"corral_memory_bytes{server="lavoro \"A\"",pid="202",model="",host="pc \"uno\"",device="ram",source="process"} 52428800"#
         ));
         assert_eq!(samples("corral_memory_bytes"), 4);
         assert!(has(r#"corral_gpu_memory_total_bytes{host="pc \"uno\"",gpu="0",name="RTX"} 12884901888"#));
@@ -2613,6 +2898,87 @@ pub(crate) mod tests {
             false
         }
 
+        /// `corral start` of a model running already: refused (it names where), unless --another;
+        /// with --foreground (a service started again after its Corral died) it stays with the
+        /// running one, as if it had started it: a stop asked for ends it with success.
+        #[test]
+        fn a_second_start_finds_the_first() {
+            let _disk = fake::disk();
+            let _servers = fake::shared_servers();
+            let _stop = Stop(&["Doppio"]);
+            let _turn = import_turn();
+            let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
+            let m = model("Doppio-Q4_K_M.gguf");
+            let mut state = State { install: Some(inst.name.clone()), ..Default::default() };
+            let mut p = preset::defaults(&m);
+            p.insert("port".into(), free_port());
+            p.insert("alias".into(), "Doppio".into());
+            preset::put_named(&mut state, &m, "default", &p);
+            save_state(&state).unwrap();
+            assert_eq!(run_words(&["start", &ps(&m)]), Some(ExitCode::SUCCESS));
+            let first = mine("Doppio").remove(0);
+            assert_eq!(run_words(&["start", &ps(&m)]), Some(ExitCode::FAILURE), "running already");
+            assert_eq!(mine("Doppio").len(), 1, "no second copy");
+            assert_eq!(run_words(&["start", &ps(&m), "--another"]), Some(ExitCode::SUCCESS));
+            let copies = mine("Doppio");
+            assert_eq!(copies.len(), 2, "asked for: another copy");
+            let other = copies.iter().find(|r| r.pid != first.pid).unwrap().pid;
+            assert_eq!(run_words(&["stop", "--pid", &other.to_string()]), Some(ExitCode::SUCCESS));
+            // the service started again: it stays with the first
+            let words = vec!["start".to_string(), ps(&m), "--foreground".into()];
+            let service = thread::spawn(move || run(&words));
+            assert!(wait_for(|| mine("Doppio").iter().any(|r| r.foreground)), "taken on");
+            let r = mine("Doppio").remove(0);
+            assert_eq!((r.pid, r.keep, r.owner), (first.pid, false, std::process::id()), "the same server, its own");
+            assert_eq!(run_words(&["stop", "Doppio"]), Some(ExitCode::SUCCESS));
+            assert_eq!(service.join().unwrap(), Some(ExitCode::SUCCESS), "a stop asked for: not a crash");
+            assert!(mine("Doppio").is_empty());
+            let _ = installs::remove(&inst);
+        }
+
+        /// `corral start` marks its model used, as the interface does; a server under `start
+        /// --foreground` (a service's) isn't restarted by `corral restart` (its service would stay
+        /// stopped and the new one run outside it), but `corral stop` still stops it; `watch` sends
+        /// its keys as stored, for the other computer's client configs.
+        #[test]
+        fn start_marks_used_and_a_service_s_server_is_left_to_its_service() {
+            let _disk = fake::disk();
+            let _servers = fake::shared_servers();
+            let _stop = Stop(&["Servizio", "uso"]);
+            let _turn = import_turn();
+            let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
+            let m = model("Servizio-Q4_K_M.gguf");
+            let mut state = State { install: Some(inst.name.clone()), ..Default::default() };
+            // a profile: each of its models is used now
+            let entry = router::Entry { id: "beta".into(), model: ps(&m), ..Default::default() };
+            let mut prof = router::Profile { models: vec![entry], ..Default::default() };
+            prof.opts.insert("port".into(), free_port());
+            state.routers.insert("uso".into(), prof);
+            let mut p = preset::defaults(&m);
+            p.insert("port".into(), free_port());
+            p.insert("alias".into(), "Servizio".into());
+            let keys = "generale,telefono=Abcdefghij0123456789Abcdefghij0123456789";
+            p.insert("api_key".into(), keys.into());
+            preset::put_named(&mut state, &m, "default", &p);
+            save_state(&state).unwrap();
+            assert_eq!(run_words(&["start", "--profile", "uso"]), Some(ExitCode::SUCCESS));
+            let saved = state_as_saved(&BASE.join("state.json")).unwrap();
+            assert!(saved.last_used.contains_key(&ps(&m)), "marked used: {:?}", saved.last_used);
+            assert_eq!(saved.last_model.as_deref(), Some(ps(&m).as_str()));
+            assert_eq!(run_words(&["stop", "uso"]), Some(ExitCode::SUCCESS));
+            // the model as a service
+            let words = vec!["start".to_string(), ps(&m), "--foreground".into()];
+            let service = thread::spawn(move || run(&words));
+            assert!(wait_for(|| mine("Servizio").iter().any(|r| r.foreground)), "running, in the foreground");
+            let r = mine("Servizio").remove(0);
+            assert_eq!(stored_keys(&saved, &r).as_deref(), Some(keys), "the keys as stored");
+            assert_eq!(run_words(&["restart", "Servizio"]), Some(ExitCode::FAILURE));
+            assert_eq!(mine("Servizio").first().map(|x| x.pid), Some(r.pid), "not restarted");
+            assert_eq!(run_words(&["stop", "Servizio"]), Some(ExitCode::SUCCESS));
+            assert_eq!(service.join().unwrap(), Some(ExitCode::SUCCESS), "a stop asked for: not a crash");
+            let _ = installs::remove(&inst);
+        }
+
         #[test]
         fn ps_top_prom_and_a_restart_with_the_preset_it_ran() {
             let _disk = fake::disk();
@@ -2644,7 +3010,10 @@ pub(crate) mod tests {
             assert_eq!(i.ctx.iter().map(|c| c.used).sum::<u64>(), 120); // prompt + generated
             assert!(ps_table(&f).lines().any(|l| l.contains("Flotta") && l.contains("pronto")));
             let prom = prom_text(&f, "pc");
-            assert!(prom.contains("corral_tokens_predicted_total{server=\"Flotta\",model=\"Flotta\",host=\"pc\"} 340"));
+            let series = format!(
+                "corral_tokens_predicted_total{{server=\"Flotta\",pid=\"{key}\",model=\"Flotta\",host=\"pc\"}} 340"
+            );
+            assert!(prom.contains(&series), "{prom}");
             let again = top_lines(&fleet::probe(&server::running_now(), &state));
             assert!(again.iter().any(|l| l.key == key && l.generated == Some((340, None))));
             for words in [&["ps"][..], &["ps", "--json"], &["top", "--once"], &["status", "--prom"]] {

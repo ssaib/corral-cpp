@@ -281,6 +281,24 @@ pub struct Supervisor {
     procs_at: Option<Instant>,
     memo: Memo,
     asked: HashMap<String, Instant>,
+    /// how often a loaded model's /metrics is read (None: never, see `metrics_every`)
+    pub metrics_every: Option<Duration>,
+    /// the rules at the last tick (None: not in charge then), to see a pin set since
+    last_rules: Option<BTreeMap<String, crate::router::Rule>>,
+}
+
+/// How often a router's loaded models may be asked their /metrics. Each request may count as
+/// activity (llama.cpp issue #23096): with `--sleep-idle-seconds N` on the router's command line
+/// they are asked less often than every N seconds, so an idle model still falls asleep (a
+/// sleeping one is never asked); a one-shot `probe` (`corral ps`, `top`, `status --prom`, which
+/// may run every 2 s) doesn't ask them at all then.
+pub fn metrics_every(cmd: &[String], probe: bool) -> Option<Duration> {
+    let idle = crate::server::flag_value(cmd, "--sleep-idle-seconds").and_then(|v| v.trim().parse::<i64>().ok());
+    match idle.and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0) {
+        None => Some(METRICS_EVERY),
+        Some(_) if probe => None,
+        Some(n) => Some(METRICS_EVERY.max(Duration::from_secs(n + n / 2 + 1))),
+    }
 }
 
 impl Supervisor {
@@ -307,6 +325,8 @@ impl Supervisor {
             procs_at: None,
             memo: Memo::default(),
             asked: HashMap::new(),
+            metrics_every: Some(METRICS_EVERY),
+            last_rules: None,
         }
     }
 
@@ -349,7 +369,8 @@ impl Supervisor {
                 (m.prom, m.prom_at, m.slots) = (BTreeMap::new(), None, vec![]);
                 continue;
             }
-            if m.prom_at.is_none_or(|t| now.saturating_duration_since(t) >= METRICS_EVERY)
+            let Some(every) = self.metrics_every else { continue };
+            if m.prom_at.is_none_or(|t| now.saturating_duration_since(t) >= every)
                 && let Some(prom) = api.metrics(&m.id)
             {
                 if active(&m.prom, &prom) {
@@ -392,12 +413,50 @@ impl Supervisor {
         };
         asked_now.extend(self.asked.iter().map(|(k, v)| (k.clone(), *v)));
         asked_now.retain(|_, t| now.saturating_duration_since(*t) < ASKED);
+        let rules = lock(&self.shared.rules).clone();
+        // pinned since the last tick: a newer word than an unload before it (the user's, a ttl's),
+        // so the hold ends and the pin loads it; a pin there from the start leaves holds alone
+        let pinned_now: Vec<String> = match (&self.last_rules, &rules) {
+            (Some(before), Some(after)) => after
+                .iter()
+                .filter(|(id, r)| r.pin && !before.get(*id).is_some_and(|b| b.pin))
+                .map(|(id, _)| id.clone())
+                .collect(),
+            _ => vec![],
+        };
+        self.last_rules = rules.clone();
+        for id in &pinned_now {
+            asked_now.remove(id);
+            self.asked.remove(id);
+            lock(&self.shared.asked).remove(id);
+            self.memo.release(id);
+            if self.local && self.pid != 0 {
+                crate::server::set_hold(self.pid, id, false);
+            }
+        }
+        // unloaded on purpose through another process (`corral unload`, another Corral): the hold file
+        let held = if self.local && self.pid != 0 { crate::server::holds(self.pid) } else { BTreeMap::new() };
+        let wall = unix_now();
+        for (id, at) in &held {
+            let recent = wall.saturating_sub(*at) < ASKED.as_secs();
+            let loaded_again = self.models.iter().any(|m| m.id == *id && loaded(&m.state));
+            if loaded_again && !recent {
+                // loaded again since (by hand, or a client's request): the hold is over
+                if rules.is_some() {
+                    crate::server::set_hold(self.pid, id, false);
+                }
+                continue;
+            }
+            self.memo.hold(id);
+            if recent {
+                asked_now.entry(id.clone()).or_insert(now);
+            }
+        }
         for id in asked_now.keys() {
             self.memo.hold(id); // from the user, or a ttl: the pin doesn't fight it
         }
         let asked: HashSet<String> = asked_now.keys().cloned().collect();
         let mut out = changes(&before, &self.models, &asked, &went_loading);
-        let rules = lock(&self.shared.rules).clone();
         if let Some(rules) = rules {
             for d in policy::decide(now, &self.models, &rules, &mut self.memo) {
                 match d.action {
@@ -674,5 +733,109 @@ mod tests {
         assert!(s.tick(t0 + Duration::from_secs(1), &api, &BTreeMap::new()).is_empty());
         assert!(s.tick(t0 + Duration::from_secs(200), &api, &BTreeMap::new()).is_empty(), "held until loaded again");
         assert!(api.acts.borrow().is_empty());
+    }
+
+    /// `corral unload <profile> a` (another process) on a pinned model: the hold file tells the
+    /// Corral in charge, which leaves it unloaded and doesn't call it an eviction; once it is loaded
+    /// again (a client asked for it) the pin is back.
+    #[test]
+    fn an_unload_from_another_process_is_held() {
+        let pid = 4_000_000_011; // the router's: only its run files matter here
+        let fake = Fake::default();
+        *fake.list.borrow_mut() = vec![st("a", "loaded"), st("b", "loading")];
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.rules) = Some(BTreeMap::from([("a".to_string(), Rule { pin: true, ttl_min: None })]));
+        let mut s = Supervisor::new("http://x", "", pid, true, shared, false);
+        let t0 = Instant::now();
+        s.tick(t0, &fake, &BTreeMap::new());
+        crate::server::set_hold(pid, "a", true); // what `corral unload` writes before asking
+        *fake.list.borrow_mut() = vec![st("a", "unloaded"), st("b", "loading")];
+        let alerts = s.tick(t0 + Duration::from_secs(1), &fake, &BTreeMap::new());
+        assert!(fake.acts.borrow().is_empty(), "loaded again: {:?}", fake.acts.borrow());
+        assert!(!alerts.iter().any(|(_, k)| matches!(k, Kind::Evicted { .. })), "{alerts:?}");
+        s.tick(t0 + Duration::from_secs(120), &fake, &BTreeMap::new());
+        assert!(fake.acts.borrow().is_empty(), "held until loaded again");
+        // without a hold the same unload is the router's doing: the pin brings it back
+        let other = Fake::default();
+        *other.list.borrow_mut() = vec![st("a", "loaded")];
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.rules) = Some(BTreeMap::from([("a".to_string(), Rule { pin: true, ttl_min: None })]));
+        let mut free = Supervisor::new("http://x", "", 4_000_000_012, true, shared, false);
+        free.tick(t0, &other, &BTreeMap::new());
+        *other.list.borrow_mut() = vec![st("a", "unloaded")];
+        free.tick(t0 + Duration::from_secs(1), &other, &BTreeMap::new());
+        assert_eq!(other.acts.borrow()[..], [("a".to_string(), true)]);
+        // loaded again by a client's request: the hold, older than a minute, ends
+        crate::server::set_hold(pid, "a", true);
+        let mut old = crate::server::holds(pid);
+        old.insert("a".into(), unix_now() - 3600);
+        std::fs::write(crate::server::run_dir().join(format!("{pid}.hold")), serde_json::to_string(&old).unwrap())
+            .unwrap();
+        *fake.list.borrow_mut() = vec![st("a", "loaded")];
+        s.tick(t0 + Duration::from_secs(200), &fake, &BTreeMap::new());
+        assert!(crate::server::holds(pid).is_empty(), "the hold is over");
+    }
+
+    /// A model unloaded by the user (or its ttl) and then pinned: the pin is the newer word, so the
+    /// hold ends and the model is loaded. A pin there from the start leaves the hold alone.
+    #[test]
+    fn pinning_a_held_model_loads_it() {
+        let pid = 4_000_000_013;
+        let fake = Fake::default();
+        *fake.list.borrow_mut() = vec![st("a", "loaded")];
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.rules) = Some(BTreeMap::new());
+        let mut s = Supervisor::new("http://x", "", pid, true, shared.clone(), false);
+        let t0 = Instant::now();
+        s.tick(t0, &fake, &BTreeMap::new());
+        crate::server::set_hold(pid, "a", true);
+        lock(&shared.asked).insert("a".into(), t0);
+        *fake.list.borrow_mut() = vec![st("a", "unloaded")];
+        s.tick(t0 + Duration::from_secs(1), &fake, &BTreeMap::new());
+        let pin = BTreeMap::from([("a".to_string(), Rule { pin: true, ttl_min: None })]);
+        *lock(&shared.rules) = Some(pin.clone());
+        s.tick(t0 + Duration::from_secs(2), &fake, &BTreeMap::new());
+        assert_eq!(fake.acts.borrow()[..], [("a".to_string(), true)], "pinned: loaded");
+        assert!(crate::server::holds(pid).is_empty(), "the hold is over");
+        // pinned before this Corral looked: the user's unload stands
+        crate::server::set_hold(pid, "a", true);
+        let other = Fake::default();
+        *other.list.borrow_mut() = vec![st("a", "unloaded")];
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.rules) = Some(pin);
+        let mut s = Supervisor::new("http://x", "", pid, true, shared, false);
+        s.tick(t0, &other, &BTreeMap::new());
+        s.tick(t0 + Duration::from_secs(5), &other, &BTreeMap::new());
+        assert!(other.acts.borrow().is_empty(), "{:?}", other.acts.borrow());
+        crate::server::set_hold(pid, "a", false);
+    }
+
+    /// A router with --sleep-idle-seconds: its models' /metrics, which may count as activity, are
+    /// asked less often than that (the supervisor) or not at all (a one-shot probe, `corral top`).
+    #[test]
+    fn metrics_dont_keep_a_sleepy_router_s_models_awake() {
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(metrics_every(&words("srv --port 1"), false), Some(METRICS_EVERY));
+        assert_eq!(metrics_every(&words("srv --port 1"), true), Some(METRICS_EVERY));
+        assert_eq!(metrics_every(&words("srv --sleep-idle-seconds 60"), false), Some(Duration::from_secs(91)));
+        assert_eq!(metrics_every(&words("srv --sleep-idle-seconds 60"), true), None);
+        assert_eq!(metrics_every(&words("srv --sleep-idle-seconds -1"), true), Some(METRICS_EVERY), "off");
+        assert_eq!(metrics_every(&[], true), Some(METRICS_EVERY), "an old run file: not known");
+        let fake = Fake::default();
+        *fake.list.borrow_mut() = vec![st("a", "loaded")];
+        fake.prom.borrow_mut().insert("a".into(), BTreeMap::from([("tokens_predicted_total".to_string(), 1.0)]));
+        let t0 = Instant::now();
+        let mut probe = Supervisor::new("http://x", "", 0, false, Arc::default(), false);
+        probe.metrics_every = metrics_every(&words("srv --sleep-idle-seconds 60"), true);
+        probe.tick(t0, &fake, &BTreeMap::new());
+        assert!(fake.asked_metrics.borrow().is_empty(), "a probe asks none");
+        let mut s = Supervisor::new("http://x", "", 0, false, Arc::default(), false);
+        s.metrics_every = metrics_every(&words("srv --sleep-idle-seconds 60"), false);
+        for secs in [0, 10, 59, 61] {
+            s.tick(t0 + Duration::from_secs(secs), &fake, &BTreeMap::new());
+        }
+        assert_eq!(fake.asked_metrics.borrow().len(), 1, "once: the model may fall asleep in between");
+        s.tick(t0 + Duration::from_secs(92), &fake, &BTreeMap::new());
+        assert_eq!(fake.asked_metrics.borrow().len(), 2);
     }
 }
