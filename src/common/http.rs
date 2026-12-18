@@ -13,10 +13,14 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    agent_with(proxy, Duration::from_secs(60))
+}
+
+fn agent_with(proxy: Option<ureq::Proxy>, read: Duration) -> ureq::Agent {
     let b = ureq::AgentBuilder::new()
         .user_agent("corral")
         .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
+        .timeout_read(read)
         .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
         .try_proxy_from_env(false);
     match proxy {
@@ -28,6 +32,13 @@ fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
 
 /// Direct agent, never proxied: for the local server (127.0.0.1 / localhost).
 pub static HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| agent(None));
+
+/// How long a streamed answer may stay silent: a router loading a big model, or several answers
+/// sharing one CPU over a long prompt, can send nothing for minutes before the first token.
+pub const STREAM_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+/// `HTTP` for streamed answers (the arena, the speculative benchmark): see `STREAM_SILENCE`.
+pub static HTTP_STREAM: LazyLock<ureq::Agent> = LazyLock::new(|| agent_with(None, STREAM_SILENCE));
 
 /// Internet agents for http:// and https:// URLs, each through its proxy from the environment
 /// when there is one.

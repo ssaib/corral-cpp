@@ -423,8 +423,11 @@ fn opencode(t: &Target) -> String {
         "settings": { "baseURL": format!("{}/v1", t.base) },
         "models": models,
     });
-    if !t.key.is_empty() {
-        provider["env"] = json!([KEY_VAR]);
+    // the client's own key, in the file as Continue's and aider's get theirs: an environment
+    // variable (`env`) would need setting by hand, and no other export sets it
+    let key = t.key_or("");
+    if !key.is_empty() {
+        provider["settings"]["apiKey"] = key.into();
     }
     let mut v = json!({ "$schema": "https://opencode.ai/config.json", "providers": { "corral": provider } });
     if let Some(m) = t.chat().first() {
@@ -893,5 +896,18 @@ mod tests {
         assert!(t.lacks_key(5) && !t.lacks_key(7));
         assert!(render(5, &t).2.contains("not-needed"));
         assert!(!target("").lacks_key(5), "no keys at all: any client gets in");
+    }
+
+    /// OpenCode gets its own key in opencode.json, where OpenCode reads a provider's key
+    /// (`settings.apiKey`); before, it named a variable no export set (R2-6).
+    #[test]
+    fn opencode_gets_its_own_key() {
+        let (_, _, oc) = render(0, &target(&format!("main,opencode={GEN}")));
+        let v: Value = serde_json::from_str(&oc).unwrap();
+        assert_eq!(v["providers"]["corral"]["settings"]["apiKey"], GEN, "{oc}");
+        assert!(!oc.contains("main"), "its own key, not the general one");
+        let (_, _, oc) = render(0, &target("main"));
+        let v: Value = serde_json::from_str(&oc).unwrap();
+        assert_eq!(v["providers"]["corral"]["settings"]["apiKey"], "main", "no key of its own: the general one");
     }
 }

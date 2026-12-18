@@ -65,7 +65,16 @@ pub fn all_installs() -> Vec<Install> {
         .map(|e| e.path().join("install.json"))
         .collect();
     files.sort();
-    files.iter().filter_map(|f| serde_json::from_str(&fs::read_to_string(f).ok()?).ok()).collect()
+    let mut all: Vec<Install> =
+        files.iter().filter_map(|f| serde_json::from_str(&fs::read_to_string(f).ok()?).ok()).collect();
+    // registered before the backend could be told from the folder's libraries (a release folder
+    // imported has no CMakeCache): read them now
+    for i in all.iter_mut().filter(|i| i.backend == "?") {
+        if let Some(b) = backend_from_files(Path::new(&i.bin_dir)) {
+            i.backend = b;
+        }
+    }
+    all
 }
 
 pub fn active(state: &State) -> Option<Install> {
@@ -236,6 +245,71 @@ pub fn prereqs(backend: &str) -> (bool, String) {
     } else {
         (false, trf!("missing: {}  →  {hint}", "manca: {}  →  {hint}", missing.join(", ")))
     }
+}
+
+/// The backend of a folder of llama.cpp's programs, from what it holds: a build's CMakeCache, the
+/// ggml backend libraries next to llama-server (a release), else what `--list-devices` lists (a
+/// build with its backend linked in). Blocking when it gets to running llama-server (~1 s).
+/// "?" = nothing tells.
+pub fn backend_of(bin_dir: &Path) -> String {
+    let cmake = backend_from_cmake(bin_dir);
+    if cmake != "?" {
+        return cmake;
+    }
+    if let Some(b) = backend_from_files(bin_dir) {
+        return b;
+    }
+    let exe = bin_dir.join(format!("llama-server{}", consts::EXE_SUFFIX));
+    match capture(Command::new(exe).arg("--list-devices"), Duration::from_secs(30)) {
+        Ok(out) if out.ok => backend_from_devices(&(out.stdout + &out.stderr)).unwrap_or_else(|| "?".into()),
+        _ => "?".into(),
+    }
+}
+
+/// GPU backends by the name of their library ("ggml-cuda.dll", "libggml-vulkan.so") and of their
+/// devices in `--list-devices` ("CUDA0", "ROCm0", "MTL0", …), most specific first.
+const GPU_BACKENDS: [(&str, &[&str], &[&str]); 8] = [
+    ("cuda", &["ggml-cuda"], &["CUDA"]),
+    ("hip", &["ggml-hip", "ggml-rocm"], &["ROCm", "HIP"]),
+    ("vulkan", &["ggml-vulkan"], &["Vulkan"]),
+    ("sycl", &["ggml-sycl"], &["SYCL"]),
+    ("metal", &["ggml-metal"], &["MTL", "Metal"]),
+    ("musa", &["ggml-musa"], &["MUSA"]),
+    ("cann", &["ggml-cann"], &["CANN"]),
+    ("opencl", &["ggml-opencl"], &["GPUOpenCL", "OpenCL"]),
+];
+
+/// The backend the ggml libraries in `bin_dir` tell: a GPU backend's library, else "cpu" when only
+/// ggml-cpu ones are there; None = no ggml library (linked in, or not a llama.cpp folder).
+pub fn backend_from_files(bin_dir: &Path) -> Option<String> {
+    let names: Vec<String> = fs::read_dir(bin_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .filter(|n| [".dll", ".so", ".dylib"].iter().any(|x| n.ends_with(x) || n.contains(&format!("{x}."))))
+        .map(|n| n.trim_start_matches("lib").to_string())
+        .collect();
+    let gpu = GPU_BACKENDS.iter().find(|(_, libs, _)| names.iter().any(|n| libs.iter().any(|l| n.starts_with(l))));
+    match gpu {
+        Some((b, _, _)) => Some(b.to_string()),
+        None => names.iter().any(|n| n.starts_with("ggml-cpu")).then(|| "cpu".into()),
+    }
+}
+
+/// The backend `--list-devices`' output tells: the kind of its first GPU, else "cpu" when it lists
+/// none; None = not that output.
+pub fn backend_from_devices(text: &str) -> Option<String> {
+    let devices: Vec<Device> = text.lines().filter_map(device_line).collect();
+    if devices.is_empty() {
+        return text.contains("Available devices").then(|| "cpu".into());
+    }
+    let first = &devices[0].name;
+    GPU_BACKENDS
+        .iter()
+        .find(|(_, _, devs)| devs.iter().any(|d| first.starts_with(d)))
+        .map(|(b, _, _)| b.to_string())
+        .or_else(|| Some("?".into()))
 }
 
 fn backend_from_cmake(bin_dir: &Path) -> String {
@@ -678,7 +752,7 @@ pub fn import_dir(path: &Path) -> Result<Install, String> {
     let inst = Install {
         name,
         kind: "external".into(),
-        backend: backend_from_cmake(&bin),
+        backend: backend_of(&bin),
         bin_dir: ps(&bin),
         git_ref: None,
         flags: vec![],

@@ -976,7 +976,7 @@ mod multi {
         // the worker's 64k are shared by its 4 slots: a request gets 16k
         assert_eq!(p["models"]["worker"]["limit"]["context"], 16384);
         assert_eq!(p["models"]["planner"]["capabilities"]["tools"], true);
-        assert!(p.get("env").is_none()); // no API key, no variable
+        assert!(p["settings"].get("apiKey").is_none()); // no API key, none in the file
         assert_eq!(v["model"], "corral/planner");
         let (_, _, qw) = agent::render(1, &t);
         let v: serde_json::Value = serde_json::from_str(&qw).unwrap();
@@ -1058,6 +1058,12 @@ mod multi {
         assert_eq!(news::parse_date("non è una data"), None);
         let now = 1_794_565_219;
         assert_eq!(news::ago(now, now - 125), "2 min fa");
+        // under a minute is "now", as the logs list said before (R3-10)
+        assert_eq!(
+            (news::ago(now, now - 5), news::ago(now, now), news::ago(now, now - 59)),
+            ("ora".into(), "ora".into(), "ora".into())
+        );
+        assert_eq!(news::ago(now, now - 60), "1 min fa");
         assert_eq!(news::ago(now, now - 3 * 3600), "3 h fa");
         assert_eq!(news::ago(now, now - 2 * 86_400), "2 g fa");
         assert_eq!(news::ago(now, 1_792_792_800), "23/10/26");
@@ -2080,6 +2086,47 @@ mod installs_w3 {
         assert_eq!(installs::verify(&crate::fake::install()).unwrap(), "b9999 · abc1234");
     }
 
+    /// A release folder imported has no CMakeCache: its ggml libraries, else `--list-devices`,
+    /// tell the backend; "?" only when nothing does (QA S2).
+    #[test]
+    fn the_backend_of_an_imported_folder() {
+        let d = tmp("backend");
+        let lib = |dir: &Path, names: &[&str]| {
+            exe(dir);
+            for n in names {
+                fs::write(dir.join(n), "").unwrap();
+            }
+        };
+        let (cpu, cuda, vk, mac, none) = (d.join("cpu"), d.join("cuda"), d.join("vk"), d.join("mac"), d.join("none"));
+        lib(&cpu, &["ggml.dll", "ggml-base.dll", "ggml-cpu-haswell.dll", "ggml-cpu-zen4.dll", "ggml-rpc.dll"]);
+        lib(&cuda, &["ggml-cpu-x64.dll", "ggml-cuda.dll", "cublas64_12.dll"]);
+        lib(&vk, &["libggml-base.so", "libggml-cpu-haswell.so", "libggml-vulkan.so.0"]);
+        lib(&mac, &["libggml-metal.dylib", "libggml-blas.dylib"]);
+        lib(&none, &["README.md"]);
+        let of = |p: &Path| installs::backend_from_files(p);
+        assert_eq!((of(&cpu), of(&cuda), of(&vk)), (Some("cpu".into()), Some("cuda".into()), Some("vulkan".into())));
+        assert_eq!((of(&mac), of(&none)), (Some("metal".into()), None));
+        let list = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 4080 Laptop GPU (12282 MiB, 11237 MiB free)\n";
+        assert_eq!(installs::backend_from_devices(list).as_deref(), Some("cuda"));
+        assert_eq!(installs::backend_from_devices("Available devices:\n  (none)\n").as_deref(), Some("cpu"));
+        assert_eq!(installs::backend_from_devices("error: unknown option").as_deref(), None);
+        // the import reads them; one registered before (backend "?") reads them when listed
+        let i = installs::import_dir(&cpu).unwrap();
+        assert_eq!(i.backend, "cpu");
+        let mut old = i.clone();
+        old.backend = "?".into();
+        let file = common::BASE.join("installs").join(&old.name).join("install.json");
+        fs::write(&file, serde_json::to_string(&old).unwrap()).unwrap();
+        let listed = installs::all_installs().into_iter().find(|x| x.name == i.name).unwrap();
+        assert_eq!(listed.backend, "cpu");
+        // nothing tells (no libraries, a llama-server that won't run): "?"
+        assert_eq!(installs::import_dir(&none).unwrap().backend, "?");
+        for n in [i.name.clone(), installs::import_dir(&none).unwrap().name] {
+            let _ = installs::remove(&installs::all_installs().into_iter().find(|x| x.name == n).unwrap());
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
     #[test]
     fn imported_folders_with_the_same_name() {
         let d = tmp("import");
@@ -2310,6 +2357,14 @@ mod models_w3 {
         assert!(in_use(&other, std::slice::from_ref(&router)));
         assert!(!in_use(&lora, std::slice::from_ref(&router)));
         assert!(models::in_use_with(&lora, &[router], std::slice::from_ref(&lora)), "what a router says it serves");
+        // a comma is part of a model's file name; only the LoRA flags take a list (R2-5)
+        let comma = file(&d.join("Qwen3-8B,v2-Q4_K_M.gguf"), 1);
+        assert!(in_use(&comma, &[cmd(&["llama-server", "-m", &ps(&comma)])]));
+        // --flag=value
+        assert!(in_use(&other, &[cmd(&["llama-server", &format!("--model={}", ps(&other)), "--port", "8080"])]));
+        assert!(in_use(&mm, &[cmd(&["llama-server", "-m", &ps(&m), &format!("--mmproj={}", ps(&mm))])]));
+        let two = format!("--lora={},{}", ps(&lora), ps(&other));
+        assert!(in_use(&lora, &[cmd(&["llama-server", &two])]) && in_use(&other, &[cmd(&["llama-server", &two])]));
         let _ = fs::remove_dir_all(d);
     }
 
@@ -2329,6 +2384,13 @@ mod models_w3 {
         let doc = serde_json::json!({"corral_preset": 1, "name": "shared", "values": values});
         fs::write(&preset_file, doc.to_string()).unwrap();
         let mut s = common::State::default();
+        // endpoints that open the server up: shown when they turn on, not when off (R2-7)
+        let open = d.join("open.preset.json");
+        let doc = serde_json::json!({"values": {"props": "on", "slots": true, "metrics": "off", "port": "9000"}});
+        fs::write(&open, doc.to_string()).unwrap();
+        let imp = models::read_import(&s, &m, &open).unwrap();
+        let keys: Vec<&str> = imp.sensitive.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["props", "slots"]);
         let imp = models::read_import(&s, &m, &preset_file).unwrap();
         assert_eq!(imp.name, "shared");
         let keys: Vec<&str> = imp.sensitive.iter().map(|(k, _)| k.as_str()).collect();

@@ -83,7 +83,15 @@ pub fn quick_hash(p: &Path) -> Result<String, String> {
     let mut buf = vec![0; MIB as usize];
     for start in [0, len.saturating_sub(MIB)] {
         f.seek(SeekFrom::Start(start)).map_err(err)?;
-        let n = (&mut f).take(MIB).read(&mut buf).map_err(err)?;
+        // a read may return less than asked: read until the MiB (or the file) is whole
+        let mut n = 0;
+        let mut part = (&mut f).take(MIB);
+        while n < buf.len() {
+            match part.read(&mut buf[n..]).map_err(err)? {
+                0 => break,
+                k => n += k,
+            }
+        }
         h.update(&buf[..n]);
     }
     Ok(format!("{:x}", h.finalize()))
@@ -126,15 +134,72 @@ pub fn same_content(a: &Path, b: &Path) -> Result<bool, String> {
     Ok(size(a)? == size(b)? && sha256_file(a)? == sha256_file(b)?)
 }
 
+/// Preset values that name a file another model runs with.
+const HELPER_KEYS: &[&str] = &["draft", "lora", "mmproj"];
+
+/// The files the saved presets and router profiles name besides their own model (drafts, LoRA
+/// adapters, mmproj files) and the profiles' models, each with its owners: the models whose start
+/// uses it. Keys as `path_key` makes them.
+fn owners(state: &State) -> BTreeMap<PathBuf, Vec<String>> {
+    let mut out: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut add = |file: &str, owner: &str| {
+        // a LoRA may carry ":scale"; several come comma-separated
+        for item in file.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let path = match item.rsplit_once(':') {
+                Some((f, scale)) if scale.parse::<f64>().is_ok() => f,
+                _ => item,
+            };
+            out.entry(path_key(&expand(path))).or_default().push(owner.to_string());
+        }
+    };
+    for (model, named) in &state.presets {
+        for p in named.values() {
+            for k in HELPER_KEYS {
+                if let Some(v) = p.get(*k).filter(|v| !v.is_empty()) {
+                    add(v, model);
+                }
+            }
+        }
+    }
+    for prof in state.routers.values() {
+        // a profile starts all its models together: each is used when any of them was
+        let models: Vec<&str> = prof.models.iter().map(|e| e.model.as_str()).collect();
+        for e in &prof.models {
+            for owner in &models {
+                add(&e.model, owner);
+            }
+            let p = crate::router::entry_preset(state, e);
+            for k in HELPER_KEYS {
+                if let Some(v) = p.get(*k).filter(|v| !v.is_empty()) {
+                    for owner in &models {
+                        add(v, owner);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Models not started from Corral for `days` days: (path, days since the last start; None = never
-/// started from Corral), longest unused first. `now`: unix seconds.
+/// started from Corral), longest unused first. `now`: unix seconds. A file a saved preset or a
+/// router profile names (a draft, a LoRA, a profile's model) was used when its owner was, and a
+/// named one whose owners were never started isn't offered at all: deleting it breaks a preset.
 pub fn unused(state: &State, models: &[Local], days: u64, now: u64) -> Vec<(PathBuf, Option<u64>)> {
     let today = (now / 86_400) as i64;
+    let owners = owners(state);
+    let day_of = |model: &str| state.last_used.get(model).and_then(|s| stamp_day(s));
     let mut out: Vec<(PathBuf, Option<u64>)> = models
         .iter()
-        .map(|m| {
-            let last = state.last_used.get(&ps(&m.path)).and_then(|s| stamp_day(s));
-            (m.path.clone(), last.map(|d| today.saturating_sub(d).max(0) as u64))
+        .filter_map(|m| {
+            let own = day_of(&ps(&m.path));
+            let named = owners.get(&path_key(&m.path));
+            let by_owners = named.and_then(|o| o.iter().filter_map(|o| day_of(o)).max());
+            let last = own.max(by_owners);
+            if last.is_none() && named.is_some() {
+                return None;
+            }
+            Some((m.path.clone(), last.map(|d| today.saturating_sub(d).max(0) as u64)))
         })
         .filter(|(_, d)| d.is_none_or(|d| d >= days))
         .collect();
@@ -149,8 +214,28 @@ fn stamp_day(s: &str) -> Option<i64> {
     ((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| days_from_civil(y, m, d))
 }
 
+fn folder(p: &Path) -> String {
+    p.parent().map_or_else(|| ps(p), ps)
+}
+
+/// What a done `dedup` says. On Unix a program that still has the replaced copy open (a server
+/// Corral didn't start, a tool reading it) keeps its space until it closes the file.
+#[allow(dead_code)] // for tui::disk's "linked" toast (its owner wires it)
+pub fn linked_message(freed: u64) -> String {
+    if cfg!(unix) {
+        trf!(
+            "✓ linked: {} freed once the programs using the old copy close it",
+            "✓ legate: {} liberati appena i programmi che usano la vecchia copia la chiudono",
+            size(freed)
+        )
+    } else {
+        trf!("✓ linked: {} freed", "✓ legate: liberati {}", size(freed))
+    }
+}
+
 /// Replace `dup` with a hard link to `keep`, freeing `dup`'s space: both must hold the same bytes
-/// (hashed in full first) and sit on the same volume. Ok = bytes freed. Blocking.
+/// (hashed in full first) and sit on the same volume. Ok = bytes freed (on Unix, once nobody has
+/// the old copy open: see `linked_message`). Blocking.
 pub fn dedup(keep: &Path, dup: &Path) -> Result<u64, String> {
     // a link in a cache (HF snapshots) is replaced by its target
     let real = |p: &Path| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -174,8 +259,10 @@ pub fn dedup(keep: &Path, dup: &Path) -> Result<u64, String> {
     let freed = fs::metadata(&dup).map_or(0, |m| m.len());
     let tmp = dup.with_file_name(format!(".{}.corral-link", fname(&ps(&dup))));
     let _ = fs::remove_file(&tmp);
+    // the system's own reason (no rights on that folder, a file of another user, a file system
+    // without hard links…): a guess would mislead
     fs::hard_link(&keep, &tmp).map_err(|e| {
-        trf!("this file system can't make the hard link: {e}", "questo file system non sa fare l'hard link: {e}")
+        trf!("can't make the hard link in {}: {e}", "impossibile fare l'hard link in {}: {e}", folder(&dup))
     })?;
     if let Err(e) = fs::rename(&tmp, &dup) {
         let _ = fs::remove_file(&tmp);
@@ -246,6 +333,31 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
+    /// A hard link that can't be made says why, in the system's words, and where (R2-10).
+    #[test]
+    fn a_failed_link_says_the_systems_reason() {
+        let d = tmp("linkerr");
+        let bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        let a = write(&d.join("a").join("M-Q4_0.gguf"), &bytes);
+        let b = write(&d.join("b").join("M-Q4_0.gguf"), &bytes);
+        // the link's temporary name is taken by a folder: the link can't be made
+        fs::create_dir_all(d.join("b").join(".M-Q4_0.gguf.corral-link").join("x")).unwrap();
+        let err = dedup(&a, &b).unwrap_err();
+        let want = ps(&fs::canonicalize(d.join("b")).unwrap());
+        assert!(err.contains(&want) && !err.contains("non sa fare"), "{err}");
+        assert_eq!(fs::read(&b).unwrap(), bytes, "the copy is untouched");
+        let msg = linked_message(1 << 30);
+        assert_eq!(msg.contains("appena"), cfg!(unix), "{msg}");
+        // the quick hash reads both ends whole: same ends, same hash; another end, another
+        let c = write(&d.join("c").join("M-Q4_0.gguf"), &bytes);
+        assert_eq!(quick_hash(&a).unwrap(), quick_hash(&c).unwrap());
+        let mut other = bytes.clone();
+        other[69_999] ^= 1;
+        let e = write(&d.join("e").join("M-Q4_0.gguf"), &other);
+        assert_ne!(quick_hash(&a).unwrap(), quick_hash(&e).unwrap());
+        let _ = fs::remove_dir_all(d);
+    }
+
     #[test]
     fn models_not_used_for_a_while() {
         let local =
@@ -259,5 +371,34 @@ mod tests {
         assert_eq!(old, [(PathBuf::from("/m/c.gguf"), None), (PathBuf::from("/m/b.gguf"), Some(78))]);
         assert_eq!(unused(&s, &models, 0, now).len(), 3);
         assert_eq!(stamp_day("bad"), None);
+    }
+
+    /// A draft or a LoRA runs with the model whose preset names it; a router profile's models
+    /// with the profile: none of them is "never started" while its owner runs (R2-3).
+    #[test]
+    fn files_presets_name_are_used_with_their_owner() {
+        let local =
+            |p: &str| Local { path: PathBuf::from(p), source: "corral", folder: String::new(), size: 1, managed: true };
+        let (big, draft, lora) = ("/m/Qwen3-32B-Q4_K_M.gguf", "/m/Qwen3-0.6B-Q8_0.gguf", "/m/style-F16.gguf");
+        let (embed, orphan, lone) = ("/m/embed-Q8_0.gguf", "/m/kept-for-later-Q4_0.gguf", "/m/lone-Q4_0.gguf");
+        let models = [local(big), local(draft), local(lora), local(embed), local(orphan), local(lone)];
+        let mut s = State::default();
+        let p: Preset = [("draft".to_string(), draft.to_string()), ("lora".into(), format!("{lora}:0.5"))].into();
+        s.presets.entry(big.into()).or_default().insert("default".into(), p);
+        // a preset of a model never started names `orphan`: offering it would break that preset
+        let never: Preset = [("draft".to_string(), orphan.to_string())].into();
+        s.presets.entry("/m/never-Q4_0.gguf".into()).or_default().insert("x".into(), never);
+        let entry = |m: &str| crate::router::Entry { id: "e".into(), model: m.into(), ..Default::default() };
+        s.routers.insert(
+            "agents".into(),
+            crate::router::Profile { models: vec![entry(big), entry(embed)], ..Default::default() },
+        );
+        s.last_used.insert(big.into(), "2026-12-17 23:00:00".into());
+        let now = (days_from_civil(2026, 12, 18) * 86_400 + 3600) as u64;
+        let old = unused(&s, &models, 30, now);
+        assert_eq!(old, [(PathBuf::from(lone), None)], "only the file nothing names");
+        let all = unused(&s, &models, 0, now);
+        assert!(all.contains(&(PathBuf::from(draft), Some(1))) && all.contains(&(PathBuf::from(embed), Some(1))));
+        assert!(!all.iter().any(|(p, _)| p == Path::new(orphan)));
     }
 }

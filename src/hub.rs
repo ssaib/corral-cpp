@@ -157,7 +157,6 @@ pub fn fit_label(need: u64, budget: u64, ram: u64) -> (&'static str, u32) {
 
 /// The VRAM a model can use: the free memory of every GPU when its layers can be split across
 /// them, else that of the GPU with the most free. `free`: bytes per device.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn budget(free: &[u64], split: bool) -> u64 {
     if split { free.iter().sum() } else { free.iter().copied().max().unwrap_or(0) }
 }
@@ -174,20 +173,18 @@ pub fn splittable(p: &Preset) -> bool {
 /// The free memory now, from the build itself (`--list-devices`, which other running servers
 /// lower) and the OS: (bytes free per GPU, bytes of RAM available). Blocking (~1 s): run it in a
 /// thread, and again when the user comes back to a screen that shows it.
-#[allow(dead_code)] // API for the screens, not wired yet
+#[allow(dead_code)] // tui::hf reads the same numbers from the shared device refresh (Room::now)
 pub fn live_memory(inst: &crate::installs::Install) -> (Vec<u64>, u64) {
     let free = crate::installs::devices(inst).iter().map(|d| d.free << 20).collect();
     (free, ram_available())
 }
 
 /// `fit_label` with the memory free now (see `live_memory`), multi-GPU aware (see `budget`).
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn fits_now(need: u64, free: &[u64], split: bool, ram_free: u64) -> (&'static str, u32) {
     fit_label(need, budget(free, split), ram_free)
 }
 
 /// `recommend` with the memory free now.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn recommend_now(quants: &[Quant], free: &[u64], split: bool, extra: u64) -> Option<usize> {
     recommend(quants, budget(free, split), extra)
 }
