@@ -233,7 +233,7 @@ pub fn download(
 /// replaced (on Windows: a model a running server has open) the part and its ETag stay, so the
 /// next try only checks them instead of downloading again.
 fn finish(part: &Path, dest: &Path, etag_file: &Path) -> io::Result<()> {
-    if let Err(e) = fs::rename(part, dest) {
+    if let Err(e) = rename_patient(part, dest) {
         return Err(io::Error::new(
             e.kind(),
             trf!(
@@ -245,6 +245,22 @@ fn finish(part: &Path, dest: &Path, etag_file: &Path) -> io::Result<()> {
     }
     let _ = fs::remove_file(etag_file);
     Ok(())
+}
+
+/// `fs::rename`, which on Windows tries again for about two seconds when access is denied: an
+/// antivirus scanning a file just written holds it for a moment. A file a server keeps open still
+/// fails, only later.
+pub fn rename_patient(from: &Path, to: &Path) -> io::Result<()> {
+    let mut wait = 50;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && wait <= 800 => {
+                std::thread::sleep(Duration::from_millis(wait));
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -56,8 +56,14 @@ pub struct Install {
 // -- registry -------------------------------------------------------------------
 
 pub fn all_installs() -> Vec<Install> {
-    let mut files: Vec<PathBuf> =
-        fs::read_dir(installs_dir()).into_iter().flatten().flatten().map(|e| e.path().join("install.json")).collect();
+    // .<name>.new / .<name>.old: an install being swapped in (see `install_release`)
+    let mut files: Vec<PathBuf> = fs::read_dir(installs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path().join("install.json"))
+        .collect();
     files.sort();
     files.iter().filter_map(|f| serde_json::from_str(&fs::read_to_string(f).ok()?).ok()).collect()
 }
@@ -516,16 +522,16 @@ fn swap_in(new: &Path, dest: &Path) -> Result<(), String> {
     let old = dest.with_file_name(format!(".{}.old", fname(&ps(dest))));
     let _ = fs::remove_dir_all(&old);
     let had = dest.exists();
-    if had && let Err(e) = fs::rename(dest, &old) {
+    if had && let Err(e) = rename_patient(dest, &old) {
         return Err(trf!(
             "{} is in use (a server of this install is running?): stop it and retry ({e})",
             "{} è in uso (c'è un server di questa installazione attivo?): fermalo e riprova ({e})",
             dest.display()
         ));
     }
-    if let Err(e) = fs::rename(new, dest) {
+    if let Err(e) = rename_patient(new, dest) {
         if had {
-            let _ = fs::rename(&old, dest);
+            let _ = rename_patient(&old, dest);
         }
         return Err(trf!(
             "can't move the new install in place: {e}",
