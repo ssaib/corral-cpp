@@ -1312,7 +1312,8 @@ mod tests {
 
     #[test]
     fn a_profile_shows_and_edits_its_models_rules_and_keys() {
-        let m = crate::hub::models_dir().join("test__rules").join("Ruled-Q4_K_M.gguf");
+        // outside the model folders: other tests' model lists stay as they expect
+        let m = std::env::temp_dir().join(format!("corral-rules-{}", std::process::id())).join("Ruled-Q4_K_M.gguf");
         std::fs::create_dir_all(m.parent().unwrap()).unwrap();
         std::fs::write(&m, b"GGUF ruled").unwrap();
         let mut c = ctx();

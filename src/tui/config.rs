@@ -1435,7 +1435,8 @@ mod tests {
 
     #[test]
     fn a_preset_has_a_general_key_and_one_per_client() {
-        let m = crate::hub::models_dir().join("test__keys").join("Keyed-Q4_K_M.gguf");
+        // outside the model folders: other tests' model lists stay as they expect
+        let m = std::env::temp_dir().join(format!("corral-keys-{}", std::process::id())).join("Keyed-Q4_K_M.gguf");
         std::fs::create_dir_all(m.parent().unwrap()).unwrap();
         std::fs::write(&m, b"GGUF keyed").unwrap();
         let c = ctx();
