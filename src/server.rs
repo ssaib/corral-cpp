@@ -1352,6 +1352,8 @@ pub fn signal_stop(pid: u32, force: bool) {
 }
 
 /// Stop a server that may not be our child and wait for it: graceful first, a kill after `grace`.
+/// The CLI uses `stop_pid_checked`; only the Unix tests keep this one.
+#[cfg(all(test, unix))]
 pub fn stop_pid(pid: u32, grace: Duration) {
     stop_pid_checked(pid, grace);
 }

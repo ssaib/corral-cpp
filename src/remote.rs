@@ -330,9 +330,16 @@ pub fn start(host: &str, words: &[String]) -> Result<String, Problem> {
     Ok(last_line(&out))
 }
 
-/// `corral stop <pid>` on the host (graceful, a kill after 15 s).
+/// `corral stop --pid <pid>` on the host (graceful, a kill after 15 s): only that pid, never a
+/// server whose port or name happens to be the same digits.
 pub fn stop(host: &str, pid: u32) -> Result<(), Problem> {
-    call(host, &["stop", &pid.to_string()], Duration::from_secs(60)).map(|_| ())
+    let pid = pid.to_string();
+    match call(host, &["stop", "--pid", &pid], Duration::from_secs(60)) {
+        // an older Corral has no --pid (exit 2): the bare word then, which it may still match
+        // against another server's port or name, as it always did
+        Err(Problem::Old) => call(host, &["stop", &pid], Duration::from_secs(60)).map(|_| ()),
+        other => other.map(|_| ()),
+    }
 }
 
 /// The host's system and processor, as Rust names them ("linux", "x86_64").
