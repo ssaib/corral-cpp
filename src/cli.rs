@@ -1712,17 +1712,19 @@ pub fn task_script(cmd: &[String], home: &Path) -> Option<String> {
 
 /// The Task Scheduler's task (its XML) that runs `script` when `user` logs in: in no window when
 /// `headless` (conhost --headless, Windows 10 1809 and later), with no time limit, on battery too,
-/// at normal priority, restarted 3 times a minute apart if it can't start.
+/// at normal priority, restarted 3 times a minute apart if it can't start. cmd.exe runs the script
+/// by its name from its folder: conhost passes its words on without their quotes, so a path with
+/// a space would break (a service's name never has one).
 #[cfg(any(windows, test))]
-pub fn task_xml(description: &str, script: &Path, workdir: &Path, user: &str, headless: bool) -> String {
+pub fn task_xml(description: &str, script: &Path, user: &str, headless: bool) -> String {
     let cmd_exe = r"%SystemRoot%\System32\cmd.exe";
-    // /s: cmd takes what's between the outer quotes as it is, a path with spaces or & included
-    let run = format!("/d /s /c \"\"{}\"\"", ps(script));
+    let run = format!("/d /c {}", fname(&ps(script)));
     let (command, arguments) = if headless {
-        (r"%SystemRoot%\System32\conhost.exe".to_string(), format!("--headless \"{cmd_exe}\" {run}"))
+        (r"%SystemRoot%\System32\conhost.exe".to_string(), format!("--headless {cmd_exe} {run}"))
     } else {
         (cmd_exe.to_string(), run)
     };
+    let workdir = script.parent().map(ps).unwrap_or_default();
     let user = xml_text(user);
     let lines = [
         r#"<?xml version="1.0" encoding="UTF-16"?>"#.to_string(),
@@ -1759,7 +1761,7 @@ pub fn task_xml(description: &str, script: &Path, workdir: &Path, user: &str, he
         "    <Exec>".into(),
         format!("      <Command>{}</Command>", xml_text(&command)),
         format!("      <Arguments>{}</Arguments>", xml_text(&arguments)),
-        format!("      <WorkingDirectory>{}</WorkingDirectory>", xml_text(&ps(workdir))),
+        format!("      <WorkingDirectory>{}</WorkingDirectory>", xml_text(&workdir)),
         "    </Exec>".into(),
         "  </Actions>".into(),
         "</Task>".into(),
@@ -1813,6 +1815,9 @@ fn install_service(name: &str, description: &str, cmd: &[String]) -> Result<(), 
     let file = dir.join(format!("{name}.cmd"));
     let err = |e: io::Error| format!("{}: {e}", file.display());
     fs::create_dir_all(&dir).map_err(err)?;
+    if file.exists() {
+        stop_task(name); // installed again: the running one goes first (cmd.exe reads the script as it runs)
+    }
     fs::write(&file, script).map_err(err)?;
     let user = match (env::var("USERDOMAIN"), env::var("USERNAME")) {
         (Ok(domain), Ok(user)) if !domain.is_empty() => format!(r"{domain}\{user}"),
@@ -1821,7 +1826,7 @@ fn install_service(name: &str, description: &str, cmd: &[String]) -> Result<(), 
     };
     let system = env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let headless = system.join("System32").join("conhost.exe").is_file();
-    let xml = task_xml(description, &file, &BASE, &user, headless);
+    let xml = task_xml(description, &file, &user, headless);
     // schtasks reads the XML as UTF-16, as the Task Scheduler writes it
     let xml_file = dir.join(format!("{name}.xml"));
     let utf16: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
@@ -1848,6 +1853,25 @@ fn install_service(name: &str, description: &str, cmd: &[String]) -> Result<(), 
         )
     );
     Ok(())
+}
+
+/// Stop a service's task and its server. `schtasks /End` ends only the task's own process (conhost):
+/// cmd.exe running the script, corral and llama-server under it, go with taskkill /T.
+#[cfg(windows)]
+fn stop_task(name: &str) {
+    let _ = schtasks(&["/End", "/TN", &task_name(name)]);
+    if cfg!(test) {
+        return;
+    }
+    // the script's name alone on cmd.exe's command line (see `task_xml`); names are [a-z0-9-]
+    let find = format!(
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'cmd.exe' -and \
+         ($_.CommandLine -split '\\s+') -contains '{name}.cmd' }} | \
+         ForEach-Object {{ taskkill.exe /F /T /PID $_.ProcessId | Out-Null }}"
+    );
+    let mut query = Command::new("powershell");
+    query.args(["-NoProfile", "-NonInteractive", "-Command", &find]);
+    let _ = capture(&mut query, Duration::from_secs(60));
 }
 
 /// The state the Task Scheduler gives a task (in the system's language), "" = not known.
@@ -1892,10 +1916,17 @@ fn remove_service(name: &str) -> Result<(), String> {
         ));
     }
     if script.exists() {
-        let task = task_name(name);
-        let _ = schtasks(&["/End", "/TN", &task]); // also stops its server
-        schtasks(&["/Delete", "/TN", &task, "/F"])?;
+        stop_task(name);
+        schtasks(&["/Delete", "/TN", &task_name(name), "/F"])?;
         fs::remove_file(&script).map_err(|e| format!("{}: {e}", script.display()))?;
+        if service_files(&task_dir(), ".cmd").is_empty() && !cfg!(test) {
+            // the last one: Corral's folder in the Task Scheduler goes too (schtasks can't do it)
+            let rmdir = "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $s.GetFolder('\\').DeleteFolder('Corral', 0)";
+            let _ = capture(
+                Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", rmdir]),
+                Duration::from_secs(30),
+            );
+        }
     }
     if old.exists() {
         fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
@@ -1990,7 +2021,7 @@ mod tests {
     #[test]
     fn task_scheduler_xml() {
         let script = Path::new(r"C:\Users\me\.corral\services\corral-qwen.cmd");
-        let xml = task_xml("qwen <fast> & co", script, Path::new(r"C:\Users\me\.corral"), r"PC\me", true);
+        let xml = task_xml("qwen <fast> & co", script, r"PC\me", true);
         let expected = [
             r#"<?xml version="1.0" encoding="UTF-16"?>"#,
             r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">"#,
@@ -2025,17 +2056,17 @@ mod tests {
             r#"  <Actions Context="Author">"#,
             "    <Exec>",
             r"      <Command>%SystemRoot%\System32\conhost.exe</Command>",
-            r"      <Arguments>--headless &quot;%SystemRoot%\System32\cmd.exe&quot; /d /s /c &quot;&quot;C:\Users\me\.corral\services\corral-qwen.cmd&quot;&quot;</Arguments>",
-            r"      <WorkingDirectory>C:\Users\me\.corral</WorkingDirectory>",
+            r"      <Arguments>--headless %SystemRoot%\System32\cmd.exe /d /c corral-qwen.cmd</Arguments>",
+            r"      <WorkingDirectory>C:\Users\me\.corral\services</WorkingDirectory>",
             "    </Exec>",
             "  </Actions>",
             "</Task>",
         ];
         assert_eq!(xml, expected.join("\r\n") + "\r\n");
         // without conhost --headless: cmd.exe itself (a window)
-        let windowed = task_xml("q", script, Path::new("C:\\"), "me", false);
+        let windowed = task_xml("q", script, "me", false);
         assert!(windowed.contains(r"<Command>%SystemRoot%\System32\cmd.exe</Command>"));
-        assert!(windowed.contains("<Arguments>/d /s /c &quot;&quot;C:"));
+        assert!(windowed.contains("<Arguments>/d /c corral-qwen.cmd</Arguments>"));
     }
 
     /// A run file as `server::running_now` reads it.
