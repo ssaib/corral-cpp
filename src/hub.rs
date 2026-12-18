@@ -56,7 +56,7 @@ const TRUSTED: [&str; 20] = [
 const CATS: [&str; 4] = ["vision", "coding", "reasoning", "chat"];
 // Rust's regex has no look-around: the guard chars before/after are matched instead
 static RE_QUANT: LazyLock<Regex> =
-    re!(r"(?i)(?:^|[^a-z0-9])((?:UD-)?(?:I?Q\d+(?:_[a-z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?))[-.]");
+    re!(r"(?i)(?:^|[^a-z0-9])((?:UD-)?(?:[IT]?Q\d+(?:_[a-z0-9]+)*|BF16|F16|F32|FP8|(?:MX|NV)FP4(?:_MOE)?))[-.]");
 static RE_VISION: LazyLock<Regex> = re!(r"(?i)\bvl\b|-vl-|vision");
 static RE_CODING: LazyLock<Regex> = re!(r"(?i)(?:^|[^a-z])coder|(?:^|[^a-z])code(?:$|[^a-z])|devstral|codestral");
 static RE_REASONING: LazyLock<Regex> = re!(r"(?i)think|reason|-r1\b|qwq|magistral");
@@ -84,14 +84,16 @@ pub fn group_files(files: &[(String, u64)]) -> (Vec<Quant>, Vec<(String, u64)>) 
     let mut mmprojs: Vec<(String, u64)> = vec![];
     for (path, n) in files {
         let name = fname(path);
-        let Some(stem) = name.strip_suffix(".gguf") else {
+        if !name.ends_with(".gguf") {
             continue;
-        };
+        }
         if name.to_lowercase().contains("mmproj") {
             mmprojs.push((path.clone(), *n));
             continue;
         }
-        let q = quant_of(path).unwrap_or_else(|| stem.to_string());
+        // no known quant in the name: the file name, without the part number of a split model
+        let q = quant_of(path)
+            .unwrap_or_else(|| crate::preset::RE_SPLIT.replace(name, "").trim_end_matches(".gguf").into());
         match quants.iter_mut().find(|g| g.quant == q) {
             Some(g) => {
                 g.files.push((path.clone(), *n));
@@ -151,6 +153,46 @@ pub fn fit_label(need: u64, budget: u64, ram: u64) -> (&'static str, u32) {
     }
 }
 
+// -- "fits now": the memory free at this moment ----------------------------------------------------
+
+/// The VRAM a model can use: the free memory of every GPU when its layers can be split across
+/// them, else that of the GPU with the most free. `free`: bytes per device.
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn budget(free: &[u64], split: bool) -> u64 {
+    if split { free.iter().sum() } else { free.iter().copied().max().unwrap_or(0) }
+}
+
+/// Whether a preset lets llama.cpp spread the model over several GPUs: no single device chosen,
+/// no split mode "none".
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn splittable(p: &Preset) -> bool {
+    let device = p.get("device").map_or("", String::as_str);
+    let extra = shell_split(p.get("extra").map_or("", String::as_str));
+    let no_split = extra.windows(2).any(|w| matches!(w[0].as_str(), "-sm" | "--split-mode") && w[1] == "none");
+    !no_split && (device.is_empty() || device.contains(','))
+}
+
+/// The free memory now, from the build itself (`--list-devices`, which other running servers
+/// lower) and the OS: (bytes free per GPU, bytes of RAM available). Blocking (~1 s): run it in a
+/// thread, and again when the user comes back to a screen that shows it.
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn live_memory(inst: &crate::installs::Install) -> (Vec<u64>, u64) {
+    let free = crate::installs::devices(inst).iter().map(|d| d.free << 20).collect();
+    (free, ram_available())
+}
+
+/// `fit_label` with the memory free now (see `live_memory`), multi-GPU aware (see `budget`).
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn fits_now(need: u64, free: &[u64], split: bool, ram_free: u64) -> (&'static str, u32) {
+    fit_label(need, budget(free, split), ram_free)
+}
+
+/// `recommend` with the memory free now.
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn recommend_now(quants: &[Quant], free: &[u64], split: bool, extra: u64) -> Option<usize> {
+    recommend(quants, budget(free, split), extra)
+}
+
 pub fn q4_need(params: u64) -> u64 {
     (params as f64 * Q4_BYTES_PER_PARAM) as u64 + OVERHEAD
 }
@@ -172,11 +214,7 @@ pub fn thousands(n: u64) -> String {
 
 /// Token for gated repos, where huggingface_hub keeps it: $HF_TOKEN or `hf auth login`'s file.
 pub fn token() -> Option<String> {
-    let file = || {
-        let cache = env::var_os("XDG_CACHE_HOME").map_or_else(|| home().join(".cache"), PathBuf::from);
-        let dir = env::var_os("HF_HOME").map_or_else(|| cache.join("huggingface"), PathBuf::from);
-        fs::read_to_string(dir.join("token")).ok()
-    };
+    let file = || fs::read_to_string(crate::models::hf_home().join("token")).ok();
     env::var("HF_TOKEN").ok().or_else(file).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
@@ -331,6 +369,9 @@ pub struct Origin {
     pub repo: String,
     #[serde(default)]
     pub sha256: BTreeMap<String, String>,
+    /// the branch, tag or commit the files come from (None = main)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// The origin of a repo folder; without the file (downloads before it existed) it is read from
@@ -341,7 +382,7 @@ pub fn origin(dir: &Path) -> Option<Origin> {
     }
     // ponytail: an org containing "__" would split wrong here; the origin file covers new downloads
     let (org, name) = dir.file_name()?.to_str()?.split_once("__")?;
-    Some(Origin { repo: format!("{org}/{name}"), sha256: BTreeMap::new() })
+    Some(Origin { repo: format!("{org}/{name}"), ..Origin::default() })
 }
 
 pub fn save_origin(dir: &Path, o: &Origin) {
@@ -366,9 +407,28 @@ pub fn safe_repo_path(p: &str) -> bool {
     })
 }
 
-/// Download one repo file into repo_dir (blocking); Err = message for the user.
+/// The download address of a repo file at `revision` (branch, tag or commit), every part encoded:
+/// a '#' or '%' in a file name is part of the name, not of the URL.
+pub fn resolve_url(repo: &str, revision: &str, file: &str) -> String {
+    format!("{}/{}/resolve/{}/{}", endpoint(), url_path(repo), url_segment(revision), url_path(file))
+}
+
+/// Download one repo file into repo_dir (blocking); Err = message for the user. The revision is the
+/// one the folder's files came from (main unless known otherwise).
 pub fn fetch(
     repo: &str,
+    file: &str,
+    size: u64,
+    sha: Option<&str>,
+    on: &mut dyn FnMut(Dl) -> bool,
+) -> Result<(), String> {
+    fetch_rev(repo, None, file, size, sha, on)
+}
+
+/// `fetch` from `revision` (None = the folder's own, else main), which the folder then remembers.
+pub fn fetch_rev(
+    repo: &str,
+    revision: Option<&str>,
     file: &str,
     size: u64,
     sha: Option<&str>,
@@ -381,12 +441,18 @@ pub fn fetch(
     let path = local(&dir, file);
     fs::create_dir_all(path.parent().unwrap_or(&models_dir())).map_err(|e| e.to_string())?;
     let mut o = origin(&dir).unwrap_or_else(|| Origin { repo: repo.into(), ..Origin::default() });
+    if let Some(r) = revision.filter(|r| !r.trim().is_empty()) {
+        o.revision = (r != "main").then(|| r.to_string());
+    }
+    let rev = o.revision.clone().unwrap_or_else(|| "main".into());
     // a changed remote file of the same size must not pass for the one already here
     let size = if sha.is_some_and(|s| o.sha256.get(file).is_some_and(|old| old != s)) { 0 } else { size };
-    match download(hf(&format!("{}/{repo}/resolve/main/{file}", endpoint())), &path, size, sha, on) {
+    match download(hf(&resolve_url(repo, &rev, file)), &path, size, sha, on) {
         Ok(()) => {
             if let Some(s) = sha {
                 o.sha256.insert(file.into(), s.into());
+            }
+            if sha.is_some() || revision.is_some() {
                 save_origin(&dir, &o);
             }
             Ok(())

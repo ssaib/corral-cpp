@@ -29,11 +29,11 @@ static HELP: &[(&str, Text, Text)] = &[
         ],
         [
             "Vision models (Qwen2.5-VL, Gemma 3, SmolVLM…) have an mmproj-*.gguf file, usually in the same folder. \
-             Without it the model works on text only. It takes extra memory, which llama-fit-params' estimate doesn't \
-             count.",
+             Without it the model works on text only. It takes extra memory: the estimate and «optimize» keep room \
+             for it (and for the draft model).",
             "I modelli vision (Qwen2.5-VL, Gemma 3, SmolVLM…) hanno un file mmproj-*.gguf, di solito nella stessa \
-             cartella. Senza, il modello lavora solo a testo. Occupa memoria in più, che la stima di \
-             llama-fit-params non conta.",
+             cartella. Senza, il modello lavora solo a testo. Occupa memoria in più: la stima e «ottimizza» gli \
+             lasciano spazio (e lo stesso per il modello draft).",
         ],
     ),
     (
