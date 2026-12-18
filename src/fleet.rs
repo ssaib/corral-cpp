@@ -405,6 +405,8 @@ pub fn items(o: &Observed) -> Vec<Item> {
     let local = o.host.is_empty();
     let gpus = m.gpus.iter().filter(|g| g.host.is_empty()).count();
     let own = d.own_log();
+    // counts from the log only when it was read (`probe` doesn't read it): else not known
+    let log_read = !d.lines.is_empty();
     let state = server_state(o);
     let up = state.holds_memory();
     let mut me = Item {
@@ -434,9 +436,9 @@ pub fn items(o: &Observed) -> Vec<Item> {
         let (pp, tg) = own.window.rates(o.now);
         me.prompt_tps = Rate { now: positive(own.last_pp), avg: pp };
         me.gen_tps = Rate { now: d.live.back().copied().filter(|_| up), avg: tg };
-        me.requests = Some(own.totals.requests.max(d.requests));
-        me.tokens_in = prom_u64(&m.prom, "prompt_tokens_total").or(Some(own.totals.prompt_tokens));
-        me.tokens_out = prom_u64(&m.prom, "tokens_predicted_total").or(Some(own.totals.gen_tokens));
+        me.requests = log_read.then_some(own.totals.requests.max(d.requests));
+        me.tokens_in = prom_u64(&m.prom, "prompt_tokens_total").or(log_read.then_some(own.totals.prompt_tokens));
+        me.tokens_out = prom_u64(&m.prom, "tokens_predicted_total").or(log_read.then_some(own.totals.gen_tokens));
         me.gen_secs = m.prom.get("tokens_predicted_seconds_total").copied();
         if up {
             me.memory =
@@ -764,6 +766,27 @@ mod tests {
         assert_eq!(mem[0], Mem { dev: Dev::Gpus, bytes: None, source: MemSource::Process });
         assert_eq!(mem[1].source, MemSource::Unknown);
         assert_eq!(MemSource::Unknown.label(), "n/d");
+    }
+
+    /// Against a real router with a model loaded (CORRAL_REAL_ROUTER=http://127.0.0.1:PORT,
+    /// CORRAL_REAL_ROUTER_PID=its pid): `cargo test real_router_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_router_probe() {
+        let (Ok(base), Ok(pid)) = (std::env::var("CORRAL_REAL_ROUTER"), std::env::var("CORRAL_REAL_ROUTER_PID")) else {
+            return;
+        };
+        let run = RunFile { pid: pid.parse().unwrap(), base, info: info("real", true), ..RunFile::default() };
+        let f = probe(&[run], &crate::common::State::default());
+        eprintln!("{}", serde_json::to_string_pretty(&f.json()).unwrap());
+        let loaded: Vec<&Item> = f.items.iter().filter(|i| i.kind == Kind::Model && i.state == State::Ready).collect();
+        assert!(!loaded.is_empty());
+        for i in loaded {
+            assert_eq!(i.pids.len(), 1, "its own process, found by its port: {i:?}");
+            assert!(i.bytes_on(Dev::Ram).is_some_and(|b| b > 0), "{i:?}");
+            assert!(i.memory.iter().all(|m| m.source == MemSource::Measured), "with --models-memory-margin");
+            assert!(!i.quant.is_empty());
+        }
     }
 
     #[test]

@@ -150,7 +150,6 @@ pub struct ModelLog {
     pub last_pp: f64,
     pub last_tg: f64,
     pub window: Window,
-    pub(crate) queue: QueueWatch,
     last_oom: Option<Instant>,
 }
 
@@ -200,6 +199,8 @@ pub struct Dashboard {
     /// what the log says of the server itself, and (router) of each model by id
     pub(crate) own: ModelLog,
     pub(crate) per_model: BTreeMap<String, ModelLog>,
+    /// requests waiting for a slot, by router model id ("" = the server itself)
+    pub(crate) queues: BTreeMap<String, QueueWatch>,
     /// alerts noticed in the log and the metrics, for `Server::pump`: (router model id or "", what)
     pub(crate) alerts: Vec<(String, Kind)>,
     /// lines replayed from an existing log (an adopted server): no alerts from them
@@ -243,6 +244,7 @@ impl Dashboard {
             children: BTreeMap::new(),
             own: ModelLog::default(),
             per_model: BTreeMap::new(),
+            queues: BTreeMap::new(),
             alerts: vec![],
             replaying: false,
         }
@@ -312,15 +314,14 @@ impl Dashboard {
         let now = Instant::now();
         if m.health == "ok" && !self.info.router {
             let waiting = m.prom.get("requests_deferred").copied().unwrap_or(0.0);
-            if let Some((waiting, secs)) = self.own.queue.see(now, waiting) {
+            if let Some((waiting, secs)) = self.queues.entry(String::new()).or_default().see(now, waiting) {
                 self.alerts.push((String::new(), Kind::QueueGrowing { waiting, secs }));
             }
         }
         if m.health == "ok" && self.info.router {
             for s in &m.models {
                 let waiting = s.prom.get("requests_deferred").copied().unwrap_or(0.0);
-                let log = self.per_model.entry(s.id.clone()).or_default();
-                if let Some((waiting, secs)) = log.queue.see(now, waiting) {
+                if let Some((waiting, secs)) = self.queues.entry(s.id.clone()).or_default().see(now, waiting) {
                     self.alerts.push((s.id.clone(), Kind::QueueGrowing { waiting, secs }));
                 }
             }
@@ -573,12 +574,11 @@ mod tests {
             ..Metrics::default()
         };
         d.metrics(waiting(2.0));
-        d.own.queue = QueueWatch::default();
         assert!(d.take_alerts().is_empty());
         // pretend it has waited long enough: the watch is fed the time by `metrics`
         let mut q = QueueWatch::default();
         q.see(Instant::now() - Duration::from_secs(40), 2.0);
-        d.own.queue = q;
+        d.queues.insert(String::new(), q);
         d.metrics(waiting(2.0));
         assert!(matches!(d.take_alerts()[..], [(_, Kind::QueueGrowing { waiting: 2, .. })]));
     }

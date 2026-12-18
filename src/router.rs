@@ -367,8 +367,9 @@ pub struct Status {
     pub progress: Option<f64>,
     /// the last sign of a request (its counters moved, it was loaded on demand)
     pub last_active: Option<Instant>,
-    /// when it was seen loaded first, this time
+    /// when it loaded (None: it was loaded already when Corral first saw it, at `seen_at`)
     pub loaded_at: Option<Instant>,
+    pub seen_at: Option<Instant>,
     /// its slots: read only for the model a screen watches (see `Server::watch_model`)
     pub slots: Vec<crate::server::Slot>,
     /// its process, and what it holds: RAM in bytes, VRAM in MiB (None = not known)

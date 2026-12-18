@@ -144,13 +144,16 @@ pub fn apply(models: &mut Vec<Status>, e: &Event, now: Instant) {
         Event::Status { model, status, progress, exit, memory } => {
             let i = find(models, model);
             let m = &mut models[i];
+            let was = loaded(&m.state);
             m.state = status.clone();
             m.progress = if matches!(status.as_str(), "loading" | "downloading") { *progress } else { None };
             if loaded(status) {
                 (m.failed, m.exit) = (false, None);
-                m.loaded_at = m.loaded_at.or(Some(now));
+                if !was {
+                    (m.loaded_at, m.seen_at) = (Some(now), None);
+                }
             } else {
-                m.loaded_at = None;
+                (m.loaded_at, m.seen_at) = (None, None);
             }
             if status == "loading" {
                 (m.failed, m.exit) = (false, None);
@@ -192,13 +195,17 @@ pub fn merge(before: &[Status], list: Vec<Status>, now: Instant) -> Vec<Status> 
     list.into_iter()
         .map(|mut m| {
             let Some(b) = before.iter().find(|b| b.id == m.id) else {
-                m.loaded_at = loaded(&m.state).then_some(now);
+                m.seen_at = loaded(&m.state).then_some(now); // loaded since when: not known
                 return m;
             };
             m.prom = b.prom.clone();
             m.prom_at = b.prom_at;
             m.last_active = b.last_active;
-            m.loaded_at = if loaded(&m.state) { b.loaded_at.or(Some(now)) } else { None };
+            (m.loaded_at, m.seen_at) = match (loaded(&m.state), loaded(&b.state)) {
+                (true, true) => (b.loaded_at, b.seen_at),
+                (true, false) => (Some(now), None),
+                (false, _) => (None, None),
+            };
             if matches!(m.state.as_str(), "loading" | "downloading") && b.state == m.state {
                 m.progress = b.progress;
             }
@@ -214,13 +221,24 @@ pub fn merge(before: &[Status], list: Vec<Status>, now: Instant) -> Vec<Status> 
 }
 
 /// What changed between two looks at the models, worth an alert. `asked`: models someone here
-/// unloaded on purpose.
-pub fn changes(before: &[Status], after: &[Status], asked: &HashSet<String>) -> Vec<(String, Kind)> {
+/// unloaded on purpose; `went_loading`: models the events said started loading in between (one
+/// that failed at once is no longer loading, but it took the room all the same).
+pub fn changes(
+    before: &[Status],
+    after: &[Status],
+    asked: &HashSet<String>,
+    went_loading: &[String],
+) -> Vec<(String, Kind)> {
     let mut out = vec![];
     // who is taking the room: a model loading now, or loaded since the last look
-    let newcomer = after.iter().find(|a| {
-        a.state == "loading" || (loaded(&a.state) && before.iter().any(|b| b.id == a.id && !loaded(&b.state)))
-    });
+    let newcomers: Vec<&str> = after
+        .iter()
+        .filter(|a| {
+            a.state == "loading" || (loaded(&a.state) && before.iter().any(|b| b.id == a.id && !loaded(&b.state)))
+        })
+        .map(|a| a.id.as_str())
+        .chain(went_loading.iter().map(String::as_str))
+        .collect();
     for a in after {
         let Some(b) = before.iter().find(|b| b.id == a.id) else { continue };
         let bad_exit = a.failed || a.exit.is_some_and(|c| c != 0);
@@ -229,9 +247,9 @@ pub fn changes(before: &[Status], after: &[Status], asked: &HashSet<String>) -> 
                 let code = a.exit.unwrap_or(-1) as i32;
                 out.push((a.id.clone(), Kind::Crashed { code, error: String::new() }));
             } else if !asked.contains(&a.id)
-                && let Some(n) = newcomer.filter(|n| n.id != a.id)
+                && let Some(n) = newcomers.iter().find(|n| **n != a.id)
             {
-                out.push((a.id.clone(), Kind::Evicted { by: n.id.clone() }));
+                out.push((a.id.clone(), Kind::Evicted { by: n.to_string() }));
             }
         } else if a.state == "unloaded" && bad_exit && (b.state == "loading" || !b.failed) && !loaded(&b.state) {
             out.push((a.id.clone(), Kind::LoadFailed { code: a.exit }));
@@ -296,12 +314,20 @@ impl Supervisor {
     /// alerts, by model id.
     pub fn tick(&mut self, now: Instant, api: &dyn Api, vram: &BTreeMap<u32, Option<u64>>) -> Vec<(String, Kind)> {
         let before = self.models.clone();
+        let mut went_loading = vec![];
         if let Some(rx) = &self.feed {
             for f in rx.try_iter() {
                 match f {
                     Feed::Up => (self.source, self.list_now) = (Source::Events, true),
                     Feed::Event(Event::Reload) => self.list_now = true,
-                    Feed::Event(e) => apply(&mut self.models, &e, now),
+                    Feed::Event(e) => {
+                        if let Event::Status { model, status, .. } = &e
+                            && status == "loading"
+                        {
+                            went_loading.push(model.clone());
+                        }
+                        apply(&mut self.models, &e, now)
+                    }
                     Feed::Down(_) => self.source = Source::Reconnecting,
                     Feed::Unsupported => self.source = Source::Polling,
                 }
@@ -370,7 +396,7 @@ impl Supervisor {
             self.memo.hold(id); // from the user, or a ttl: the pin doesn't fight it
         }
         let asked: HashSet<String> = asked_now.keys().cloned().collect();
-        let mut out = changes(&before, &self.models, &asked);
+        let mut out = changes(&before, &self.models, &asked, &went_loading);
         let rules = lock(&self.shared.rules).clone();
         if let Some(rules) = rules {
             for d in policy::decide(now, &self.models, &rules, &mut self.memo) {
@@ -493,7 +519,9 @@ mod tests {
         );
         assert_eq!(after[1].progress, Some(0.4));
         assert_eq!((after[2].pid, after[2].loaded_at), (None, None), "unloaded: its process is gone");
-        assert_eq!(after[3].loaded_at, Some(t1), "first seen loaded now");
+        assert_eq!((after[3].loaded_at, after[3].seen_at), (None, Some(t1)), "loaded already when first seen");
+        let again = merge(&after, vec![st("c", "loaded")], t1 + Duration::from_secs(1));
+        assert_eq!(again[0].loaded_at, Some(t1 + Duration::from_secs(1)), "seen loading: since when is known");
     }
 
     #[test]
@@ -502,23 +530,35 @@ mod tests {
         // a loads, b goes to make room
         let before = [st("a", "unloaded"), st("b", "loaded")];
         let after = [st("a", "loading"), Status { exit: Some(0), ..st("b", "unloaded") }];
-        assert_eq!(changes(&before, &after, &none), [("b".to_string(), Kind::Evicted { by: "a".into() })]);
-        assert!(changes(&before, &after, &HashSet::from(["b".to_string()])).is_empty(), "unloaded on purpose");
+        assert_eq!(changes(&before, &after, &none, &[]), [("b".to_string(), Kind::Evicted { by: "a".into() })]);
+        assert!(changes(&before, &after, &HashSet::from(["b".to_string()]), &[]).is_empty(), "unloaded on purpose");
         // alone: an unload nobody here asked for, not an eviction
-        assert!(changes(&[st("b", "loaded")], &[st("b", "unloaded")], &none).is_empty());
+        assert!(changes(&[st("b", "loaded")], &[st("b", "unloaded")], &none, &[]).is_empty());
+        // c took the room and failed at once: only the events saw it loading
+        let failed_c = Status { failed: true, exit: Some(1), ..st("c", "unloaded") };
+        let before = [st("b", "loaded"), st("c", "unloaded")];
+        let after = [Status { exit: Some(0), ..st("b", "unloaded") }, failed_c];
+        let out = changes(&before, &after, &none, &["c".to_string()]);
+        assert_eq!(
+            out,
+            [("b".to_string(), Kind::Evicted { by: "c".into() }), ("c".into(), Kind::LoadFailed { code: Some(1) })]
+        );
         // a load that failed, seen through the events (loading) or a poll (failed appears)
         let failed = Status { failed: true, exit: Some(1), ..st("c", "unloaded") };
         assert_eq!(
-            changes(&[st("c", "loading")], std::slice::from_ref(&failed), &none),
+            changes(&[st("c", "loading")], std::slice::from_ref(&failed), &none, &[]),
             [("c".into(), Kind::LoadFailed { code: Some(1) })]
         );
-        assert_eq!(changes(&[st("c", "unloaded")], std::slice::from_ref(&failed), &none).len(), 1);
-        assert!(changes(std::slice::from_ref(&failed), std::slice::from_ref(&failed), &none).is_empty(), "told once");
-        assert!(changes(&[], &[failed], &none).is_empty(), "already failed before Corral looked");
+        assert_eq!(changes(&[st("c", "unloaded")], std::slice::from_ref(&failed), &none, &[]).len(), 1);
+        assert!(
+            changes(std::slice::from_ref(&failed), std::slice::from_ref(&failed), &none, &[]).is_empty(),
+            "told once"
+        );
+        assert!(changes(&[], &[failed], &none, &[]).is_empty(), "already failed before Corral looked");
         // a loaded model that died
         let died = Status { failed: true, exit: Some(139), ..st("d", "unloaded") };
         assert_eq!(
-            changes(&[st("d", "loaded")], &[died], &none),
+            changes(&[st("d", "loaded")], &[died], &none, &[]),
             [("d".into(), Kind::Crashed { code: 139, error: String::new() })]
         );
     }
@@ -580,6 +620,44 @@ mod tests {
         api.fail.borrow_mut().push(("b".into(), "HTTP 500".into()));
         let out = s.tick(at(71), &api, &BTreeMap::new());
         assert_eq!(out, [("b".to_string(), Kind::RuleFailed { error: "HTTP 500".into() })]);
+    }
+
+    /// Against a real router (CORRAL_REAL_ROUTER=http://127.0.0.1:PORT, started with
+    /// --models-max 1, model "a" loaded, "b" loadable, "c" with a preset that can't load):
+    /// `cargo test real_router -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_router_events_evictions_and_failures() {
+        let Ok(base) = std::env::var("CORRAL_REAL_ROUTER") else { return };
+        let api = Http::new(&base, "", true);
+        let shared = Arc::new(Shared::default());
+        let mut s = Supervisor::new(&base, "", 0, true, shared, true);
+        let mut alerts = vec![];
+        let mut sources = HashSet::new();
+        let t0 = Instant::now();
+        let mut step = 0;
+        while t0.elapsed() < Duration::from_secs(25) {
+            let out = s.tick(Instant::now(), &api, &BTreeMap::new());
+            for a in &out {
+                eprintln!("{:>5.1}s {a:?}", t0.elapsed().as_secs_f64());
+            }
+            alerts.extend(out);
+            sources.insert(format!("{:?}", s.source));
+            let secs = t0.elapsed().as_secs();
+            if step == 0 && secs >= 3 {
+                api.act("b", true); // evicts a (models-max 1)
+                step = 1;
+            } else if step == 1 && secs >= 10 {
+                api.act("c", true); // fails
+                step = 2;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        eprintln!("sources {sources:?}; models {:?}", s.models.iter().map(|m| (&m.id, &m.state)).collect::<Vec<_>>());
+        assert!(sources.contains("Events"), "{sources:?}");
+        assert!(alerts.contains(&("a".to_string(), Kind::Evicted { by: "b".into() })), "{alerts:?}");
+        assert!(alerts.iter().any(|(id, k)| id == "c" && matches!(k, Kind::LoadFailed { .. })), "{alerts:?}");
+        assert!(alerts.contains(&("b".to_string(), Kind::Evicted { by: "c".into() })), "{alerts:?}");
     }
 
     #[test]

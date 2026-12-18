@@ -51,7 +51,7 @@ impl Memo {
 }
 
 fn idle_since(m: &Status) -> Option<Instant> {
-    match (m.last_active, m.loaded_at) {
+    match (m.last_active, m.loaded_at.or(m.seen_at)) {
         (Some(a), Some(l)) => Some(a.max(l)),
         (a, l) => a.or(l),
     }

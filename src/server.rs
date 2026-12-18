@@ -1995,6 +1995,126 @@ mod tests {
         assert!(!pid_alive(0));
     }
 
+    /// A router's API on a local port: GET /models answers `models` (changeable), its events are
+    /// not there (404), loads and unloads are noted in `posts`.
+    fn fake_router(models: Arc<Mutex<String>>, posts: Arc<Mutex<Vec<String>>>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (models, posts) = (models.clone(), posts.clone());
+                thread::spawn(move || {
+                    let mut r = BufReader::new(&s);
+                    let (mut first, mut line, mut length) = (String::new(), String::new(), 0usize);
+                    let _ = r.read_line(&mut first);
+                    while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                        line.clear();
+                    }
+                    let mut body = vec![0; length];
+                    let _ = r.read_exact(&mut body);
+                    let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (code, text) = match path.split('?').next().unwrap_or("") {
+                        "/health" => (200, "{}".to_string()),
+                        "/models" => (200, lock(&models).clone()),
+                        "/metrics" => (200, "llamacpp:tokens_predicted_total 1\n".to_string()),
+                        "/models/load" | "/models/unload" => {
+                            lock(&posts).push(format!("{path} {}", String::from_utf8_lossy(&body)));
+                            (200, r#"{"success":true}"#.to_string())
+                        }
+                        _ => (404, "{}".to_string()),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
+                    let _ = (&s).write_all(head.as_bytes());
+                    let _ = (&s).write_all(text.as_bytes());
+                });
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_router_watched_by_its_owner_applies_rules_and_tells_alerts() {
+        let me = std::process::id();
+        let models = Arc::new(Mutex::new(
+            r#"{"data":[{"id":"a","status":{"value":"loaded","args":["s","--port","1"]}},{"id":"b","status":{"value":"unloaded"}}]}"#
+                .to_string(),
+        ));
+        let posts = Arc::new(Mutex::new(vec![]));
+        let base = fake_router(models.clone(), posts.clone());
+        // its log already says it ran out of memory once: history, not news
+        let log = BASE.join(format!("router-{me}.log"));
+        fs::write(&log, "0.01 E srv  cudaMalloc failed: out of memory\n").unwrap();
+        let alias = format!("fleet-{me}");
+        let run = RunFile {
+            pid: me,
+            base,
+            log: log.clone(),
+            started: unix_now(),
+            keep: true, // this test process plays the router: never stopped
+            info: Info { alias: alias.clone(), router: true, ..Info::default() },
+            owner: me,
+            owner_mark: my_mark(),
+            mark: my_mark(),
+            ..RunFile::default()
+        };
+        let mut s = Server::new(run, None, vec![], true);
+        assert!(s.in_charge());
+        s.set_rules(BTreeMap::from([("b".to_string(), crate::router::Rule { pin: true, ttl_min: None })]));
+        s.watch_model(Some("a".into()));
+        let mine = |s: &mut Server| {
+            s.pump();
+            alerts::since(0).into_iter().filter(|a| a.server == alias).map(|a| a.kind).collect::<Vec<_>>()
+        };
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) && lock(&posts).is_empty() {
+            mine(&mut s);
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(lock(&posts)[..], ["/models/load {\"model\":\"b\"}"], "the pinned model loaded again");
+        let seen = mine(&mut s);
+        assert!(seen.contains(&Kind::PinReloaded), "{seen:?}");
+        assert!(!seen.iter().any(|k| matches!(k, Kind::OutOfMemory { .. })), "{seen:?}");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) && s.dash.m.source != Source::Polling {
+            mine(&mut s);
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(s.dash.m.source, Source::Polling, "no events in this build: GET /models every second");
+        assert_eq!(s.dash.m.models.len(), 2);
+        // a line written now is news; an unload asked here is not an eviction
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"0.02 E srv  ErrorOutOfDeviceMemory\n")
+            .unwrap();
+        s.control().unload("a").unwrap();
+        *lock(&models) =
+            r#"{"data":[{"id":"a","status":{"value":"unloaded"}},{"id":"b","status":{"value":"loading"}}]}"#.into();
+        let t0 = Instant::now();
+        let mut seen = vec![];
+        while t0.elapsed() < Duration::from_secs(10) && !seen.iter().any(|k| matches!(k, Kind::OutOfMemory { .. })) {
+            seen = mine(&mut s);
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(seen.iter().any(|k| matches!(k, Kind::OutOfMemory { .. })), "{seen:?}");
+        thread::sleep(Duration::from_millis(1500));
+        let seen = mine(&mut s);
+        assert!(!seen.iter().any(|k| matches!(k, Kind::Evicted { .. })), "{seen:?}");
+        assert!(
+            alerts::read(&alerts::events_path(), KEEP_READ).iter().any(|a| a.server == alias),
+            "recorded: in charge"
+        );
+        drop(s);
+        let _ = fs::remove_file(&log);
+    }
+
+    const KEEP_READ: usize = 1000;
+
     #[test]
     fn adoption_cleans_what_is_verifiably_gone() {
         let _alone = crate::fake::all_servers(); // it adopts every server in run/
