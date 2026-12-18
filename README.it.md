@@ -12,11 +12,17 @@ in locale su Linux, macOS e Windows:
   con llama-fit-params e misurati con llama-bench;
 - **server**: un modello sotto una dashboard live (slot, token/s, metriche, log), oppure più modelli su un
   solo endpoint con il router di llama-server;
+- **sala controllo**: tutto ciò che gira a colpo d'occhio, con una mappa della memoria di ogni GPU e della
+  RAM, i modelli di un router caricati, scaricati, fissati o scaricati quando inattivi, gli avvisi e lo
+  storico di ogni modello;
+- **arena e benchmark**: un prompt a più modelli affiancati, velocità a confronto tra build di llama.cpp,
+  quantizzazioni e preset, lo speculative decoding misurato con e senza il suo draft;
 - **agent e flussi**: ricette per coding, multi-agent, RAG, vision e agent nella Web UI, con le config
-  pronte per OpenCode, Qwen Code e Python e un test di ogni modello;
+  pronte per OpenCode, Qwen Code, Open WebUI, Continue, Cline/Roo Code, aider e Python, una API key per
+  client e un test di ogni modello;
 - **news**: build di llama.cpp, nuovi modelli GGUF, notizie IA dai feed RSS, novità di Corral;
-- **da terminale e come servizio**: avvio, elenco e arresto dei server senza interfaccia, e avvio con il
-  computer con riavvio automatico se un server cade;
+- **da terminale e come servizio**: avvio, elenco, monitoraggio (`ps`, `top`, metriche Prometheus) e
+  arresto dei server senza interfaccia, e avvio con il computer con riavvio automatico se un server cade;
 - **host remoti**: i server di altri computer via SSH, collegati qui con un tunnel: dashboard, prova e
   config dei client come per un server locale;
 - **un modello su più computer**: le GPU di altri host prestate a llama-server con l'RPC di llama.cpp,
@@ -72,25 +78,140 @@ selezionato; a lo avvia subito. I risultati finiscono anche nello storico dei be
 Nell'editor del preset, il riquadro sotto la tabella spiega il parametro selezionato; ? apre la spiegazione
 completa.
 
+## Sala controllo e multi-modello
+
+La sala controllo (v nel menu, in una dashboard o in un editor, o un clic sul contatore dei server in alto)
+mostra tutto ciò che gira su questo computer e i server collegati da altri host:
+
+- in alto i totali e una mappa della memoria: una barra per ogni GPU e per la RAM, con un segmento per ogni
+  modello che la occupa. Ogni dato dice da dove viene (misurato da llama.cpp, dal driver, o stimato); ciò
+  che non si sa compare come «n/d», mai come 0;
+- poi un albero: i server singoli, e il router di ogni profilo multi-modello con i suoi modelli sotto,
+  ognuno con stato, regole, richieste e velocità;
+- in basso i dettagli di quello selezionato (file, quantizzazione e preset, velocità degli ultimi 5 minuti,
+  richieste ed errori, memoria, tempo di attività, indirizzo, le sue righe di log), o il suo storico (h:
+  24 h, 7 giorni, 30 giorni) o gli ultimi avvisi (!).
+
+| tasto | |
+|---|---|
+| invio | la dashboard del server |
+| l · u | carica · scarica un modello del router (chiede se sta servendo una richiesta) |
+| r | riavvia (un modello del router: lo scarica e lo ricarica) |
+| s · S | ferma (un secondo s lo uccide) · ferma tutti (chiede, elencandoli) |
+| a | avvia un altro modello: prima controlla la memoria |
+| p · i · g | un modello del router: fissa · scarica dopo N minuti di inattività · le sue GPU |
+| k · c · t · e | lascia attivo all'uscita · copia l'URL · prova un prompt · modifica il suo preset o profilo |
+| [ ] | il server precedente / successivo (su una dashboard: la dashboard di quel server, nulla si ferma) |
+
+**Regole.** Un modello fissato viene ricaricato quando il router lo scarica (per fare spazio, o perché è
+terminato), al massimo qualche volta prima che Corral rinunci; uno che scarichi tu resta scaricato. Un
+modello con un tempo di inattività viene scaricato dopo quei minuti senza richieste (uno fissato mai). Le
+GPU scelgono dove va un modello (`--device`, e la ripartizione tra più GPU). Fissato e inattività valgono
+subito per il router in esecuzione, le GPU dal suo prossimo avvio. L'editor del profilo mostra e modifica
+le stesse regole nella tabella dei modelli. La dashboard del router, la sala controllo e
+`corral load`/`unload` caricano e scaricano per conto di Corral, così uno scaricamento chiesto da te non è
+preso per un'espulsione e un modello fissato non gli va contro.
+
+**Avviare un altro modello** (a): Corral stima quanto serve al modello (ciò che il router ha misurato,
+altrimenti llama-fit-params, altrimenti la dimensione del file) rispetto alla memoria libera ora. Se ci
+sta parte; se ci sta scaricando altri modelli li elenca (prima quelli usati meno di recente, mai uno
+fissato) e chiede; se non ci sta propone un preset più leggero del modello, di avviarlo comunque o di
+annullare.
+
+**Avvisi**: un crash, la memoria esaurita, un modello espulso per fare spazio o che non si carica, una
+coda che continua a crescere, i riavvii abbandonati, un modello fissato ricaricato o uno inattivo
+scaricato. Compaiono come notifica in qualsiasi schermata (i più gravi anche sul desktop) e restano
+elencati nella sala controllo; sono conservati in `events.jsonl`, i numeri di ogni modello in `history/`.
+
+Chiudere Corral ferma solo i server che ha avviato lui e che non sono segnati «lascia attivo» (k); prima
+chiede, e mostra quali restano. I server di un altro Corral, di `corral start --foreground` e di un servizio
+restano attivi, e un server avviato altrove compare qui entro pochi secondi.
+
+## Tasti
+
+Una lettera vuol dire la stessa cosa in ogni schermata che ha quell'azione: invio apre, esc o q torna
+indietro senza fermare né cancellare nulla, Ctrl+C esce (prima chiede, se dei server si fermerebbero),
+? o F1 elenca i tasti della schermata, a avvia, s ferma, r riavvia, x toglie, n nuovo, e esporta, c copia,
+d dettagli, / filtra, spazio pausa.
+
+Da 0.6: la stima della memoria è su m (era v), l'INI di un profilo su i (era v), i preset orfani su X
+(era o), la pausa di un log su spazio (era p); v è la sala controllo ovunque; uscire da una dashboard non
+ferma più il server (lo fa s). Avviare un modello già in esecuzione chiede se aprire la sua dashboard o
+avviarne un'altra copia.
+
+## API key per client
+
+Sulla riga «API key (generale, per client)» di un preset o delle opzioni del router di un profilo, invio
+apre le sue chiavi: una generale (tua, un valore qualsiasi) e una per client, generata (n nuova,
+r rinomina, x revoca, c copia). Le config esportate per un client usano la sua chiave, altrimenti quella
+generale; revocare la chiave di un client lascia funzionare gli altri. Le chiavi arrivano a llama-server in
+un file privato (`run/keys/` nella cartella dati, `--api-key-file`), mai sulla riga di comando; dopo una
+modifica Corral propone di riavviare il server, che le legge all'avvio. llama-server non scrive nel log
+quale chiave ha usato una richiesta.
+
+## Altri strumenti
+
+- **Arena** (r nel menu): lo stesso prompt a 2–4 modelli attivi (server singoli, modelli di un router,
+  server di altri host), le risposte in streaming affiancate, ognuna con tempo al primo token, token/s,
+  token e motivo della fine; t imposta prompt di sistema, temperatura, token massimi e «uno alla volta»
+  (velocità corrette su una sola GPU), c copia una risposta, e salva il confronto in markdown in
+  `export/arena/`.
+- **Confronto dei benchmark**: tab passa, nella schermata dei benchmark, tra lo storico, ogni
+  configurazione tra le build di llama.cpp (la variazione dalla build precedente, ▲/▼), e le
+  quantizzazioni e i preset di un modello affiancati.
+- **Speculative decoding**: nell'editor del preset, invio sul modello draft propone solo i modelli locali
+  che possono fare da draft a questo (stesso tokenizer, molto più piccoli, i migliori prima), invio sul
+  tipo speculative i valori che questo llama.cpp conosce; b su quelle righe avvia il modello con e senza
+  draft e mostra l'accelerazione.
+- **Aggiornamenti di llama.cpp** (installazioni): u installa accanto la build più recente della release
+  attiva, controlla che parta e ci passa; z torna all'installazione usata prima (la più nuova resta).
+- **Disco** (D nell'elenco dei modelli): lo spazio per sorgente (la cartella di Corral, le cartelle extra,
+  le cache di llama.cpp e Hugging Face, LM Studio), lo stesso file tenuto in più posti (l li unisce con un
+  hard link sullo stesso disco, x ne elimina uno), i modelli non avviati da N giorni (g).
+- **Elenco dei modelli**: * segna un preferito (in cima all'elenco), t imposta etichette tue, / filtra per
+  nome, cartella, quantizzazione ed etichette.
+- Eliminare o ricompilare qualcosa che un server attivo usa viene rifiutato, con la proposta di fermarlo
+  prima. Importare un preset condiviso mostra prima ciò che va oltre il modo in cui gira il modello
+  (argomenti extra, host, API key, host RPC, file) e non lo seleziona.
+- La ricerca su Hugging Face, i file di un repo e le news giudicano se un modello ci sta con la memoria
+  libera ora, accanto ai modelli già attivi.
+
 ## Da terminale
 
 ```sh
 corral start qwen3-8b --preset lungo   # un modello (anche solo una parte del nome); aspetta che sia pronto
 corral start --profile coding          # un profilo multi-modello
-corral status                          # i server attivi (--json per gli script)
+corral status                          # i server attivi e i modelli di ogni router (--json per gli script)
+corral ps                              # ogni modello: memoria e sua fonte, contesto, slot, coda, tok/s
+corral top                             # richieste e tok/s, aggiornati ogni 2 s (--once: un'occhiata)
 corral models                          # i modelli con i loro preset, e i profili
-corral stop qwen3                      # per nome, porta o pid; --all li ferma tutti
+corral load coding qwen3-coder         # carica (o scarica) un modello di un profilo multi-modello attivo
+corral restart qwen3                   # ferma e riavvia, con il preset con cui era partito
+corral stop qwen3                      # per nome, porta o pid (vince il pid); --pid N, --all li ferma tutti
 corral service install --profile coding   # parte con il computer e riparte se cade
 corral service list
 corral service remove coding
 ```
 
-I servizi usano systemd (Linux) e launchd (macOS); su Linux, per farli partire anche senza accedere,
-serve `loginctl enable-linger`. Su Windows un servizio è uno script nella cartella Esecuzione automatica:
-il server parte quando accedi, in una finestra ridotta a icona (chiuderla ferma il server), e non riparte
-se cade. Un server avviato da terminale compare in «server attivi» della
-prossima interfaccia aperta, e viceversa. Il JSON di `status --json` e `models --json` è lo stesso in
-entrambe le lingue: lo leggono gli script e il Corral degli altri computer.
+I servizi usano systemd (Linux), launchd (macOS) e l'Utilità di pianificazione (Windows: un'attività
+nella cartella `Corral` che parte quando accedi, senza finestra, e riavvia il server se cade, 3 volte a un
+minuto l'una dall'altra; un nuovo `corral service install` ci sposta il servizio di un Corral precedente
+dalla cartella Esecuzione automatica). Su Linux, per farli partire anche senza accedere, serve
+`loginctl enable-linger`. `corral stop` ferma davvero il server di un servizio, fino al prossimo avvio;
+mentre un servizio gira valgono le regole del suo profilo (fissato, inattività). Un server avviato da
+terminale compare nella sala controllo della prossima interfaccia aperta, e viceversa.
+
+`corral ps --json` dà tutto l'albero con la sua memoria (ogni dato con la sua fonte, `null` quando non si
+sa); `corral status --prom` stampa il formato testo di Prometheus, una serie per server o modello con le
+etichette `server`, `model` e `host`, e solo i valori noti: `corral_server_up`,
+`corral_server_start_time_seconds`, `corral_model_state`, `corral_requests_processing`,
+`corral_requests_deferred`, `corral_requests_total`, `corral_prompt_tokens_total`,
+`corral_tokens_predicted_total`, `corral_tokens_predicted_seconds_total`, `corral_slots`,
+`corral_slots_busy`, `corral_context_used_tokens`, `corral_context_size_tokens`,
+`corral_generation_tokens_per_second`, `corral_prompt_tokens_per_second`, `corral_memory_bytes` (etichette
+`device`: gpuN, gpus, ram, e `source`), `corral_gpu_memory_used_bytes`, `corral_gpu_memory_total_bytes`,
+`corral_ram_available_bytes`. Il JSON di `status --json` e `models --json` è lo stesso in entrambe le
+lingue: lo leggono gli script e il Corral degli altri computer.
 
 ## Via SSH
 
@@ -133,7 +254,10 @@ passano in rete, poi ogni host li tiene in cache (`~/.cache/llama.cpp/rpc`).
 ## Dati
 
 Nella cartella dati: `state.json` (preset, profili, impostazioni), `installs/`, `models/`, `logs/`,
-`routers/` (gli INI dei profili multi-modello), `export/` (le config salvate per i client), `cache/`.
+`routers/` (gli INI dei profili multi-modello), `export/` (le config salvate per i client, i confronti
+dell'arena), `run/` (i server attivi, i file delle API key), `history/` ed `events.jsonl` (i numeri di
+ogni modello, gli avvisi), `cache/`. Più finestre di Corral, comandi e servizi possono salvare
+`state.json` insieme: ogni salvataggio si fonde con ciò che gli altri hanno salvato.
 
 ## Sviluppo
 
@@ -146,13 +270,14 @@ condividono (percorsi, stato salvato, HTTP, processi, la palette).
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
-cargo llvm-cov --ignore-filename-regex 'fake\.rs' --summary-only   # coverage (cargo install cargo-llvm-cov)
+cargo llvm-cov --ignore-filename-regex 'fake(_tool)?\.rs' --summary-only   # coverage (cargo install cargo-llvm-cov)
 ```
 
 I test non toccano né la rete né i tuoi dati: sotto `cargo test` la cartella dati e la home sono
-cartelle temporanee, ogni richiesta web va a un finto server locale (Hugging Face, GitHub, feed RSS) e
-su Linux e macOS llama.cpp e ssh sono finti anche loro (`src/fake.rs`): schermate, comandi, server,
-router, host remoti e tunnel girano davvero, contro quei finti. Le schermate si provano disegnandole
+cartelle temporanee, ogni richiesta web va a un finto server locale (Hugging Face, GitHub, feed RSS), e
+llama.cpp e ssh sono finti anche loro (`src/fake.rs`): schermate, comandi, server, router, host remoti e
+tunnel girano davvero, contro quei finti, anche su Windows, dove `examples/fake_tool.rs` fa le veci degli
+script di shell dei finti (`cargo test` lo compila; i finti host vogliono lo `sh` di Git for Windows). Le schermate si provano disegnandole
 nel `TestBackend` di ratatui con tasti e clic simulati (`src/tui/tests.rs`);
 `CORRAL_SHOW=1 cargo test tui:: -- --nocapture --test-threads 1` stampa ogni schermata disegnata.
 Con un llama.cpp e un modello veri:
@@ -165,7 +290,7 @@ Ogni testo è scritto nelle due lingue nel punto in cui si usa: `tr!("Start", "A
 e girano in italiano; un test disegna il menu in inglese.
 
 La CI esegue gli stessi controlli su Linux, macOS e Windows, una compilazione con Rust 1.88, la
-coverage, che non deve scendere sotto l'85% delle righe, e `cargo audit` sulle dipendenze (vulnerabilità note).
+coverage (esclusi i finti), che non deve scendere sotto l'85% delle righe, e `cargo audit` sulle dipendenze (vulnerabilità note).
 Gira su main e sulle pull request, non per una modifica al solo README o alle licenze.
 Una release è un commit che imposta la versione in `Cargo.toml` e in cima a entrambi i changelog, più un tag
 `vX.Y.Z` su quel commit: il workflow Release crea la release su GitHub con le note di quella versione e ci
