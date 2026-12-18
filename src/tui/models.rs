@@ -1135,6 +1135,8 @@ mod tests {
 
     #[test]
     fn delete_refused_while_a_server_uses_the_model() {
+        // before its sleeper starts: a test that adopts every server in run/ would stop it
+        let _servers = crate::fake::shared_servers();
         let m = model("test__W8Guard", "W8Guard-Q4_0.gguf");
         let mut c = ctx();
         let info = Info { alias: "w8-guard".into(), model: ps(&m), ..Info::default() };
@@ -1154,6 +1156,8 @@ mod tests {
 
     #[test]
     fn the_running_commands_name_the_files_in_use() {
+        // before its sleeper starts: a test that adopts every server in run/ would stop it
+        let _servers = crate::fake::shared_servers();
         let m = model("test__W8Cmd", "W8Cmd-Q4_0.gguf");
         let draft = model("test__W8Cmd", "W8Cmd-draft-Q4_0.gguf");
         let mut c = ctx();
