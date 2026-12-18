@@ -300,33 +300,15 @@ pub(crate) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Main GGUF files (no mmproj, only the first part of a split model).
+/// Main GGUF files (no mmproj, only the first part of a split model) in Corral's own folders.
+/// The pickers want every model the Models screen shows: `models::all_paths`.
 pub fn local_models() -> Vec<PathBuf> {
-    let mut out = vec![];
-    for d in model_dirs() {
-        let mut found = vec![];
-        walk(&d, &mut found);
-        found.sort();
-        out.extend(found.into_iter().filter(|p| {
-            let name = fname(&ps(p)).to_lowercase();
-            !name.contains("mmproj") && RE_SPLIT.captures(&name).is_none_or(|m| &m[1] == "00001")
-        }));
-    }
-    out
+    model_dirs().iter().flat_map(|d| crate::models::main_ggufs(d)).collect()
 }
 
+/// Bytes of a model, all the parts of a split one.
 pub fn model_size(p: &Path) -> u64 {
-    let name = ps(p);
-    let name = fname(&name);
-    if !RE_SPLIT.is_match(name) {
-        return fs::metadata(p).map_or(0, |m| m.len());
-    }
-    let stem = RE_SPLIT.replace(name, "");
-    let parts = fs::read_dir(p.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten().filter(|e| {
-        let n = e.file_name().to_string_lossy().into_owned();
-        RE_SPLIT.is_match(&n) && RE_SPLIT.replace(&n, "") == stem
-    });
-    parts.map(|e| e.metadata().map_or(0, |m| m.len())).sum()
+    crate::models::parts(p).iter().map(|f| fs::metadata(f).map_or(0, |m| m.len())).sum()
 }
 
 pub fn mmprojs_near(p: &Path) -> Vec<PathBuf> {
@@ -944,8 +926,9 @@ pub fn fit_params(inst: &Install, model: &Path, preset: &Preset) -> Result<Fit, 
     if !fp.is_file() {
         return Err(tr!("this install has no llama-fit-params", "questa installazione non ha llama-fit-params").into());
     }
-    supported_flags(&fp); // fit-params has its own flag set: build_cmd filters by it
-    let mut cmd = build_cmd(&fp, model, preset, Some(MEMORY_KEYS));
+    let flags = supported_flags(&fp); // fit-params has its own flag set: build_cmd filters by it
+    let (p, keys) = fit_input(preset, flags.as_deref());
+    let mut cmd = build_cmd(&fp, model, &p, Some(&keys));
     cmd.extend(["-lv".into(), "4".into()]);
     let out = capture(Command::new(&cmd[0]).args(&cmd[1..]), Duration::from_secs(180))?;
     let lines = |pred: &dyn Fn(&str) -> Option<String>| out.stderr.lines().filter_map(pred).collect::<Vec<_>>();
@@ -961,6 +944,31 @@ pub fn fit_params(inst: &Install, model: &Path, preset: &Preset) -> Result<Fit, 
         tail: if out.ok { vec![] } else { tail[tail.len().saturating_sub(5)..].to_vec() },
         fitted: out.stdout.trim().to_string(),
     })
+}
+
+/// What llama-fit-params gets for `p`: the memory settings, plus the mmproj and the draft model when
+/// this build of it takes them (`flags`: its --help); when it doesn't, their size is added to the
+/// VRAM it must leave free (-fitt, 1024 MiB by default), so the estimate keeps room for them.
+pub fn fit_input(p: &Preset, flags: Option<&Flags>) -> (Preset, Vec<&'static str>) {
+    let mut keys = MEMORY_KEYS.to_vec();
+    let mut p = p.clone();
+    let mut extra_mib = 0;
+    for key in ["mmproj", "draft"] {
+        let Some(v) = p.get(key).filter(|v| !v.is_empty()) else { continue };
+        let takes = flags.is_some() && FIELDS.iter().any(|f| f.key == key && supported(f, flags));
+        if takes {
+            keys.push(key);
+        } else {
+            extra_mib += model_size(Path::new(v)).div_ceil(1 << 20);
+        }
+    }
+    if extra_mib > 0 {
+        let base = p.get("fit_target").filter(|v| !v.is_empty()).map_or("1024", String::as_str);
+        let each: Vec<String> =
+            base.split(',').map(|x| (x.trim().parse::<u64>().unwrap_or(1024) + extra_mib).to_string()).collect();
+        p.insert("fit_target".into(), each.join(","));
+    }
+    (p, keys)
 }
 
 /// Copy llama-fit-params' `-c N -ngl N [-ts a,b] [-ot "pattern=buffer,…"]` into the preset

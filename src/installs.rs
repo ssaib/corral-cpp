@@ -536,12 +536,6 @@ fn swap_in(new: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A path to compare with another: absolute, resolved when it exists, case-insensitive on Windows.
-fn path_key(p: &Path) -> PathBuf {
-    let p = fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
-    if cfg!(windows) { PathBuf::from(ps(&p).to_lowercase()) } else { p }
-}
-
 /// A running server uses `inst`: the program of one of `running_cmds` (each a command line,
 /// program first) is in the install's folders. Deleting or reinstalling it now would fail (Windows)
 /// or pull the files from under the server.

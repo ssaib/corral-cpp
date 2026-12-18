@@ -121,3 +121,9 @@ pub fn url_segment(s: &str) -> String {
 pub fn url_path(p: &str) -> String {
     p.split('/').map(url_segment).collect::<Vec<_>>().join("/")
 }
+
+/// A path to compare with another: absolute, resolved when it exists, case-insensitive on Windows.
+pub fn path_key(p: &Path) -> PathBuf {
+    let p = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
+    if cfg!(windows) { PathBuf::from(ps(&p).to_lowercase()) } else { p }
+}

@@ -68,28 +68,48 @@ pub fn sources(state: &State) -> Vec<(&'static str, PathBuf, bool)> {
     v
 }
 
-/// Every main GGUF (no mmproj, first part of a split model) in every source.
+/// A model file a scan shows: not an mmproj, and the first part of a split model.
+pub fn is_main(p: &Path) -> bool {
+    let name = fname(&ps(p)).to_lowercase();
+    !name.contains("mmproj") && RE_SPLIT.captures(&name).is_none_or(|m| &m[1] == "00001")
+}
+
+/// The main GGUF files under `root` (see `is_main`), sorted: the one walk every scan makes.
+pub fn main_ggufs(root: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    preset::walk(root, &mut found);
+    found.retain(|p| is_main(p));
+    found.sort();
+    found
+}
+
+/// Every main GGUF in every source of the state (Corral's folders, the added ones, the llama.cpp
+/// and Hugging Face caches, LM Studio).
 pub fn scan(state: &State) -> Vec<Local> {
+    scan_sources(&sources(state))
+}
+
+/// `scan` over the given sources (as `sources` lists them); a file reached twice (the HF cache
+/// links snapshots to blobs) is listed once, under the first source.
+pub fn scan_sources(sources: &[(&'static str, PathBuf, bool)]) -> Vec<Local> {
     let mut out = vec![];
     let mut seen = HashSet::new();
-    for (source, root, managed) in sources(state) {
-        let mut found = vec![];
-        preset::walk(&root, &mut found);
-        found.sort();
-        for p in found {
-            let name = fname(&ps(&p)).to_lowercase();
-            if name.contains("mmproj") || RE_SPLIT.captures(&name).is_some_and(|m| &m[1] != "00001") {
-                continue;
-            }
-            // the HF cache links snapshots to blobs: the same blob may show up in several snapshots
+    for (source, root, managed) in sources {
+        for p in main_ggufs(root) {
             if !seen.insert(fs::canonicalize(&p).unwrap_or_else(|_| p.clone())) {
                 continue;
             }
-            let folder = folder_label(&root, &p);
-            out.push(Local { size: preset::model_size(&p), folder, path: p, source, managed });
+            let folder = folder_label(root, &p);
+            out.push(Local { size: preset::model_size(&p), folder, path: p, source, managed: *managed });
         }
     }
     out
+}
+
+/// Every model the Models screen shows, as paths: what the pickers (router profile, agent recipes,
+/// draft model, LoRA) offer.
+pub fn all_paths(state: &State) -> Vec<PathBuf> {
+    scan(state).into_iter().map(|m| m.path).collect()
 }
 
 /// "org/repo" for repo-shaped folders (models--org--repo, org__repo), else the folder under the root.
@@ -127,6 +147,55 @@ pub fn parts(p: &Path) -> Vec<PathBuf> {
         .collect();
     v.sort();
     v
+}
+
+/// Flags of llama-server (and keys of a router's INI, the same without dashes) whose value is a
+/// model file; a LoRA can carry ":scale" and come in a comma-separated list.
+const MODEL_FLAGS: &[&str] =
+    &["m", "model", "mm", "mmproj", "md", "model-draft", "spec-draft-model", "lora", "lora-scaled"];
+
+/// The model files a command line names, the models of its router INI (--models-preset) included.
+pub fn files_of(cmd: &[String]) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut add = |key: &str, v: &str| {
+        if !MODEL_FLAGS.contains(&key) {
+            return;
+        }
+        for item in v.split(',').filter(|s| !s.trim().is_empty()) {
+            let item = item.trim();
+            let file = match item.rsplit_once(':') {
+                Some((f, scale)) if key.starts_with("lora") && scale.parse::<f64>().is_ok() => f,
+                _ => item,
+            };
+            out.push(PathBuf::from(file));
+        }
+    };
+    for w in cmd.windows(2) {
+        let key = w[0].trim_start_matches('-');
+        if w[0].starts_with('-') && key == "models-preset" {
+            for line in fs::read_to_string(&w[1]).unwrap_or_default().lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    add(k.trim(), v.trim());
+                }
+            }
+        } else if w[0].starts_with('-') {
+            add(key, &w[1]);
+        }
+    }
+    out
+}
+
+/// A running server uses `model` (any of its parts): as its model, mmproj, draft or LoRA, or as a
+/// model of a router's INI. Deleting or replacing it now fails on Windows and pulls the file from
+/// under the server elsewhere.
+pub fn in_use(model: &Path, running_cmds: &[Vec<String>]) -> bool {
+    in_use_with(model, running_cmds, &[])
+}
+
+/// `in_use`, also counting `served`: the models a router serves that its command line doesn't name.
+pub fn in_use_with(model: &Path, running_cmds: &[Vec<String>], served: &[PathBuf]) -> bool {
+    let mine: HashSet<PathBuf> = parts(model).iter().chain([&model.to_path_buf()]).map(|p| path_key(p)).collect();
+    running_cmds.iter().flat_map(|c| files_of(c)).chain(served.iter().cloned()).any(|f| mine.contains(&path_key(&f)))
 }
 
 pub fn total_size(models: &[Local]) -> u64 {
@@ -320,16 +389,81 @@ pub fn parse_preset(text: &str, fallback_name: &str) -> Result<(String, Preset, 
     Ok((name, out, dropped))
 }
 
-/// Import a preset file for `model` as a new preset (name made unique) and select it.
-pub fn import_preset(state: &mut State, model: &Path, file: &Path) -> Result<(String, usize), String> {
+/// Preset values that change more than how the model runs: arbitrary flags, who can reach the
+/// server, its key, other computers. An imported preset shows them before they're saved.
+pub const SENSITIVE: &[&str] = &["extra", "host", "api_key", "rpc"];
+/// Preset values that are files of this computer.
+pub const PATH_KEYS: &[&str] = &["mmproj", "draft", "lora", "chat_template_file"];
+
+/// A preset file read for import, not saved yet (see `read_import`).
+#[derive(Debug, Default)]
+pub struct Imported {
+    /// free for this model ("name", else "name 2", …)
+    pub name: String,
+    pub values: Preset,
+    /// values left out: unknown keys and values llama-server would refuse
+    pub dropped: usize,
+    /// (key, value) of the values to show and confirm: SENSITIVE keys and paths
+    pub sensitive: Vec<(String, String)>,
+    /// paths left out because they don't exist on this computer, as messages for the user
+    pub missing: Vec<String>,
+}
+
+/// Read a preset file for `model` without saving anything: the UI shows `sensitive` and `missing`,
+/// then `add_import` saves it once confirmed.
+pub fn read_import(state: &State, model: &Path, file: &Path) -> Result<Imported, String> {
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let stem = fname(&ps(file)).trim_end_matches(".json").trim_end_matches(".preset").to_string();
-    let (name, values, dropped) = parse_preset(&text, &stem)?;
-    let taken: Vec<String> = preset::preset_names(state, model);
-    let name = unique(&name, &taken);
-    preset::add_preset(state, model, &name, values)?;
-    save_state(state)?;
-    Ok((name, dropped))
+    let (name, mut values, dropped) = parse_preset(&text, &stem)?;
+    let mut imp = Imported { name: unique(&name, &preset::preset_names(state, model)), dropped, ..Default::default() };
+    for key in PATH_KEYS {
+        if let Some(v) = values.get(*key).filter(|v| !v.is_empty() && !expand(v).exists()) {
+            imp.missing.push(trf!(
+                "{key}: {v} isn't on this computer: left out",
+                "{key}: {v} non c'è su questo computer: tralasciato"
+            ));
+            values.remove(*key);
+        }
+    }
+    imp.sensitive = values
+        .iter()
+        .filter(|(k, v)| !v.is_empty() && (SENSITIVE.contains(&k.as_str()) || PATH_KEYS.contains(&k.as_str())))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    imp.values = values;
+    Ok(imp)
+}
+
+/// Save an import as a new preset of `model`. The model keeps running with the preset it had: an
+/// imported one is used only once chosen. Writes state.json.
+pub fn add_import(state: &mut State, model: &Path, imp: &Imported) -> Result<(), String> {
+    let name = imp.name.trim();
+    if name.is_empty() {
+        return Err(tr!("the name can't be empty", "il nome non può essere vuoto").into());
+    }
+    if state.presets.get(&ps(model)).is_some_and(|n| n.contains_key(name)) {
+        return Err(trf!("a preset \"{name}\" already exists", "esiste già un preset \"{name}\""));
+    }
+    // pin the current one: a new name could sort first and take over (and the virtual "default" of a
+    // model with no saved preset would vanish)
+    let current = preset::preset_name(state, model);
+    let named = state.presets.entry(ps(model)).or_default();
+    named.entry(current.clone()).or_default();
+    named.insert(name.into(), imp.values.clone());
+    preset::select_preset(state, model, &current);
+    save_state(state)
+}
+
+/// Import a preset file for `model` as a new preset (name made unique), without selecting it and
+/// without its sensitive values (see `SENSITIVE`; they count as dropped): what can't be shown and
+/// confirmed isn't taken. The screens that confirm use `read_import` + `add_import`.
+pub fn import_preset(state: &mut State, model: &Path, file: &Path) -> Result<(String, usize), String> {
+    let mut imp = read_import(state, model, file)?;
+    let before = imp.values.len();
+    imp.values.retain(|k, _| !SENSITIVE.contains(&k.as_str()));
+    let dropped = imp.dropped + imp.missing.len() + before - imp.values.len();
+    add_import(state, model, &imp)?;
+    Ok((imp.name, dropped))
 }
 
 /// `name`, or "name 2", "name 3"… when taken.

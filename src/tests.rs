@@ -2187,3 +2187,128 @@ mod installs_w3 {
         installs::remove(&first).unwrap();
     }
 }
+
+mod models_w3 {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::common::{self, ps};
+    use crate::{models, preset};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = common::BASE.parent().unwrap().join(format!("w3m-{tag}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn file(p: &Path, bytes: usize) -> PathBuf {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, vec![7u8; bytes]).unwrap();
+        p.to_path_buf()
+    }
+
+    #[test]
+    fn one_scanner_for_every_source() {
+        let d = tmp("scan");
+        let a = file(&d.join("mine").join("org__r").join("A-Q4_K_M.gguf"), 10);
+        file(&d.join("mine").join("org__r").join("mmproj-A-F16.gguf"), 5);
+        let s1 = file(&d.join("cache").join("B-Q8_0-00001-of-00002.gguf"), 7);
+        file(&d.join("cache").join("B-Q8_0-00002-of-00002.gguf"), 3);
+        let sources = [("corral", d.join("mine"), true), ("HF cache", d.join("cache"), false)];
+        let found = models::scan_sources(&sources);
+        assert_eq!(found.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [a.clone(), s1.clone()]);
+        assert_eq!((found[1].size, found[1].source, found[1].managed), (10, "HF cache", false));
+        assert_eq!(models::main_ggufs(&d.join("cache")), [s1.clone()]);
+        assert_eq!(preset::model_size(&s1), 10, "all the parts");
+        // the pickers see what the Models screen sees: the caches too
+        let mut state = common::State::default();
+        state.model_dirs.push(ps(&d.join("cache")));
+        assert!(models::all_paths(&state).contains(&s1));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn models_in_use_by_servers_and_routers() {
+        let d = tmp("inuse");
+        let m = file(&d.join("M-Q4_K_M-00001-of-00002.gguf"), 1);
+        let part2 = file(&d.join("M-Q4_K_M-00002-of-00002.gguf"), 1);
+        let mm = file(&d.join("mmproj-F16.gguf"), 1);
+        let lora = file(&d.join("style.gguf"), 1);
+        let other = file(&d.join("Other-Q8_0.gguf"), 1);
+        let cmd = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
+        let srv =
+            cmd(&["llama-server", "-m", &ps(&m), "--mmproj", &ps(&mm), "--lora-scaled", &format!("{}:0.5", ps(&lora))]);
+        assert!(models::in_use(&m, &[srv.clone()]) && models::in_use(&part2, &[srv.clone()]), "any part of it");
+        assert!(models::in_use(&mm, &[srv.clone()]) && models::in_use(&lora, &[srv.clone()]));
+        assert!(!models::in_use(&other, &[srv.clone()]));
+        // a router: its models are in the INI it was started with
+        let ini = d.join("p.ini");
+        fs::write(&ini, format!("version = 1\n\n[x]\nmodel = {}\nmd = {}\n", ps(&other), ps(&mm))).unwrap();
+        let router = cmd(&["llama-server", "--models-preset", &ps(&ini), "--port", "8080"]);
+        assert!(models::in_use(&other, &[router.clone()]));
+        assert!(!models::in_use(&lora, &[router.clone()]));
+        assert!(models::in_use_with(&lora, &[router], &[lora.clone()]), "what a router says it serves");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn importing_a_preset_shows_what_it_would_change() {
+        let d = tmp("import");
+        let m = file(&d.join("Imp-Q4_K_M.gguf"), 1);
+        let lora = file(&d.join("style-lora.gguf"), 1);
+        let preset_file = d.join("shared.preset.json");
+        let values = serde_json::json!({
+            "ctx": "8192",
+            "extra": "--host 0.0.0.0 --tools all",
+            "host": "0.0.0.0",
+            "mmproj": ps(&d.join("not-here").join("mmproj.gguf")),
+            "lora": ps(&lora),
+        });
+        let doc = serde_json::json!({"corral_preset": 1, "name": "shared", "values": values});
+        fs::write(&preset_file, doc.to_string()).unwrap();
+        let mut s = common::State::default();
+        let imp = models::read_import(&s, &m, &preset_file).unwrap();
+        assert_eq!(imp.name, "shared");
+        let keys: Vec<&str> = imp.sensitive.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["extra", "host", "lora"]);
+        assert!(imp.missing.len() == 1 && imp.missing[0].contains("mmproj") && !imp.values.contains_key("mmproj"));
+        assert!(s.presets.is_empty(), "reading saves nothing");
+        models::add_import(&mut s, &m, &imp).unwrap();
+        assert_eq!(preset::preset_name(&s, &m), "default", "the model keeps its preset");
+        assert_eq!(preset::get_named(&s, &m, "shared")["extra"], "--host 0.0.0.0 --tools all");
+        // the plain import leaves the sensitive values out
+        let (name, dropped) = models::import_preset(&mut s, &m, &preset_file).unwrap();
+        assert_eq!((name.as_str(), dropped), ("shared 2", 3), "extra, host, the missing mmproj");
+        let p = preset::get_named(&s, &m, "shared 2");
+        assert_eq!((p["extra"].as_str(), p["host"].as_str(), p["ctx"].as_str()), ("", "127.0.0.1", "8192"));
+        assert_eq!(preset::preset_name(&s, &m), "default");
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn memory_estimate_counts_mmproj_and_draft() {
+    let d = common::BASE.parent().unwrap().join("w3-fit");
+    std::fs::create_dir_all(&d).unwrap();
+    let (mm, draft) = (d.join("mmproj-F16.gguf"), d.join("Draft-Q8_0.gguf"));
+    std::fs::write(&mm, vec![0u8; 3 << 20]).unwrap();
+    std::fs::write(&draft, vec![0u8; (2 << 20) + 1]).unwrap();
+    let mut p = defaults(&d.join("M-Q4_K_M.gguf"));
+    p.insert("mmproj".into(), common::ps(&mm));
+    p.insert("draft".into(), common::ps(&draft));
+    // a fit-params that takes neither: 3 + 3 MiB more to leave free
+    let plain: preset::Flags = ["-c", "-ngl", "-fitt", "--help"].map(String::from).into();
+    let (q, keys) = preset::fit_input(&p, Some(&plain));
+    assert_eq!(q["fit_target"], "1030");
+    assert!(!keys.contains(&"mmproj") && !keys.contains(&"draft"));
+    p.insert("fit_target".into(), "512,256".into());
+    assert_eq!(preset::fit_input(&p, None).0["fit_target"], "518,262", "unknown build: per GPU");
+    // one that takes them gets them, and the margin stays
+    let full: preset::Flags = ["-c", "-ngl", "-fitt", "--mmproj", "-md"].map(String::from).into();
+    let (q, keys) = preset::fit_input(&p, Some(&full));
+    assert_eq!(q["fit_target"], "512,256");
+    let cmd = build_cmd(Path::new("fp"), Path::new("m.gguf"), &q, Some(&keys));
+    assert!(cmd.windows(2).any(|w| w[0] == "--mmproj") && cmd.windows(2).any(|w| w[0] == "-md"), "{cmd:?}");
+    let _ = std::fs::remove_dir_all(d);
+}
