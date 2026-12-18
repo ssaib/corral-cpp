@@ -24,7 +24,7 @@ type Found = (Vec<Local>, Vec<bool>);
 // -- in use: the servers running here that hold a file (B14) ----------------------------------------
 
 /// The command lines of this computer's running servers, program first, as `installs::in_use` and
-/// `models::in_use` read them: (server id, its name, command).
+/// `models::in_use_with` read them: (server id, its name, command).
 // TODO(Server::command): once server.rs has `Server::command()`, `command_of` is that call; this
 // rebuilds the command from what the dashboard knows (install, model, mmproj, the preset's draft
 // and LoRA, a router's INI and profile).

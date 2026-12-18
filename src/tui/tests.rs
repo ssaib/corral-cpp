@@ -671,11 +671,7 @@ pub fn import_turn() -> std::sync::MutexGuard<'static, ()> {
 
 /// Stop a server this process didn't start (`corral start`'s), and wait for it.
 pub fn stop_pid(pid: u32) {
-    // server::stop_pid is for the Unix tests only
-    #[cfg(unix)]
     crate::server::stop_pid(pid, Duration::from_secs(5));
-    #[cfg(not(unix))]
-    crate::server::stop_pid_checked(pid, Duration::from_secs(5));
 }
 
 /// A port nobody listens on right now.
@@ -1657,14 +1653,14 @@ mod last_flows {
         h.tick();
         let screen = h.draw();
         assert!(screen.contains("Kept") && screen.contains("resta attivo"), "{screen}");
-        stop_all_adopted(&mut h, pid);
+        stop_adopted(&mut h, pid);
     }
 
-    /// Stop the adopted server: here (unlike a real next Corral) this process is its parent, so
-    /// once it ends it must be reaped, or it stays a zombie that looks alive (Unix: on Windows a
-    /// process that ended isn't alive, whoever holds it).
-    fn stop_all_adopted(h: &mut Harness, pid: u32) {
-        for s in &mut h.app.ctx.servers {
+    /// Stop the server this test adopted (`pid`): here (unlike a real next Corral) this process is
+    /// its parent, so once it ends it must be reaped, or it stays a zombie that looks alive (Unix:
+    /// on Windows a process that ended isn't alive, whoever holds it).
+    fn stop_adopted(h: &mut Harness, pid: u32) {
+        for s in h.app.ctx.servers.iter_mut().filter(|s| s.pid == pid) {
             s.set_keep(false);
             s.stop();
         }
@@ -1678,7 +1674,7 @@ mod last_flows {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
+        h.tick_until(|h| h.app.ctx.servers.iter().all(|s| s.pid != pid || !s.running()));
     }
 
     // the old install is a build of a variant this system's fake assets have: Linux's Vulkan,
@@ -2160,6 +2156,35 @@ mod control_room {
 
     fn state_of(h: &Harness, end: &str) -> Option<IState> {
         item(h, end).map(|i| i.state)
+    }
+
+    #[test]
+    fn a_restart_keeps_the_preset_it_ran_as_saved_now() {
+        let _servers = fake::shared_servers(); // its server starts before the harness
+        let (mut ctx, m) = super::servers::served("Recorded-Q4_K_M.gguf", "scelto-cr");
+        let mut long = preset::get_preset(&ctx.state, &m);
+        long.insert("alias".into(), "lungo-cr".into());
+        long.insert("port".into(), free_port());
+        preset::put_named(&mut ctx.state, &m, "lungo", &long);
+        let mut launch = server::model_launch(&fake::install(), "b9999", &m, &long);
+        server::name_preset(&mut launch, "lungo");
+        ctx.servers.push(server::Server::start(&launch, vec![]).unwrap());
+        // the selected preset stays the other one; "lungo" changes while it runs
+        long.insert("ctx".into(), "8192".into());
+        preset::put_named(&mut ctx.state, &m, "lungo", &long);
+        assert_ne!(preset::preset_name(&ctx.state, &m), "lungo");
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| state_of(h, "lungo-cr") == Some(IState::Ready));
+        let pid = h.app.ctx.servers[0].pid;
+        h.key(KeyCode::Home).key(KeyCode::Char('r'));
+        assert!(h.modal_open() && h.draw().contains("riavvio lungo-cr"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| h.app.ctx.servers.first().is_some_and(|s| s.pid != pid && s.running()));
+        let s = &h.app.ctx.servers[0];
+        assert_eq!((s.dash.alias(), s.preset()), ("lungo-cr", "lungo"));
+        let cmd = s.command().unwrap().join(" ");
+        assert!(cmd.contains("-c 8192"), "the preset as saved now: {cmd}");
+        stop_all(&mut h);
     }
 
     #[test]
