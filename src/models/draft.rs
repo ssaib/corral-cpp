@@ -1,8 +1,6 @@
 //! Speculative decoding: which local models can draft for a target (the same tokenizer, much
 //! smaller), and which `--spec-type` values a build offers. Pure logic (reading GGUF headers and
 //! running `--help` block: run them in a thread).
-// the screens that use it come with the next release
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -45,6 +45,7 @@
 //!   scroll the text. PgUp/PgDn/Home/End and the wheel over a log always scroll the log.
 
 pub mod agent;
+pub mod arena;
 pub mod bench;
 pub mod config;
 pub mod dashboard;

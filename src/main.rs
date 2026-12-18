@@ -26,6 +26,7 @@ macro_rules! trf {
 }
 
 mod agent;
+mod arena;
 mod bench;
 mod cli;
 mod common;

@@ -16,10 +16,11 @@ use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
 use crate::common::*;
 use crate::lang::pick;
+use crate::models::draft::{self, Candidate};
 use crate::preset::{self, Choices, FIELDS, Fit, Flags, Gguf, OT_PRESETS};
 use crate::remote::{self, RpcLink};
 use crate::server::{self, Launch, Server};
-use crate::{help, installs};
+use crate::{bench, help, installs};
 
 fn sec_color(sec: &str) -> u32 {
     match sec {
@@ -49,8 +50,12 @@ pub struct Config {
     picks: Vec<PathBuf>, // files offered by the open file chooser
     hosts: Vec<String>,  // hosts offered by the open RPC chooser
     shown: Option<Shown>,
-    changed: bool,   // edited while the model runs: a restart applies it
-    refreshed: bool, // the free VRAM read again for this visit
+    changed: bool,                                 // edited while the model runs: a restart applies it
+    refreshed: bool,                               // the free VRAM read again for this visit
+    drafts: Option<Task<(Vec<Candidate>, usize)>>, // the draft chooser's models, being found
+    specs: Option<Task<Vec<String>>>,              // the build's --spec-type values, being read
+    spec_types: Option<Vec<String>>,               // … once read
+    spec_rows: Vec<String>,                        // values offered by the open --spec-type chooser
 }
 
 /// What the screen shows that is worked out from the preset (and asks the disk): made again
@@ -92,6 +97,10 @@ impl Config {
             shown: None,
             changed: false,
             refreshed: false,
+            drafts: None,
+            specs: None,
+            spec_types: None,
+            spec_rows: vec![],
         };
         c.table.list.set_len(c.rows().len());
         c
@@ -193,22 +202,15 @@ impl Config {
             return ctx.toast(msg, WARN);
         }
         let cur = self.preset[f.key].clone();
+        if f.key == "spec_type" {
+            return self.find_spec_types(ctx);
+        }
         match f.choices {
             Choices::Free => self.table.edit_text(&cur),
             Choices::List(choices) => ctx
                 .ask("list", choices_modal(pick(f.label), choices, &cur, tr!("(server default)", "(default server)"))),
             Choices::Mmproj => self.choose_file(ctx, pick(f.label), self.near.clone(), &cur),
-            Choices::Model => {
-                let models = crate::models::all_paths(&ctx.state)
-                    .into_iter()
-                    .filter(|p| *p != self.model && !is_lora(p))
-                    .collect();
-                let title = tr!(
-                    "draft model (same family/vocabulary, much smaller)",
-                    "modello draft (stessa famiglia/vocabolario, molto più piccolo)"
-                );
-                self.choose_file(ctx, title, models, &cur)
-            }
+            Choices::Model => self.find_drafts(ctx),
             Choices::Lora => {
                 let loras = crate::models::all_paths(&ctx.state).into_iter().filter(|p| is_lora(p)).collect();
                 self.choose_file(ctx, pick(f.label), loras, &cur)
@@ -279,11 +281,112 @@ impl Config {
         }
     }
 
+    /// The draft chooser first reads the local models' tokenizers (in the background).
+    fn find_drafts(&mut self, ctx: &mut Ctx) {
+        if self.drafts.is_some() {
+            return;
+        }
+        let (state, model) = (ctx.state.clone(), self.model.clone());
+        self.drafts = Some(Task::once(move || {
+            let all: Vec<PathBuf> =
+                crate::models::all_paths(&state).into_iter().filter(|p| *p != model && !is_lora(p)).collect();
+            let found = draft::candidates(&model, &all);
+            let others = all.len() - found.len();
+            (found, others)
+        }));
+    }
+
+    /// The models that can draft for this one (same tokenizer, much smaller), best first.
+    fn choose_draft(&mut self, ctx: &mut Ctx, found: Vec<Candidate>, others: usize) {
+        let cur = self.preset["draft"].clone();
+        let mut rows: Vec<_> = found
+            .iter()
+            .map(|c| {
+                let share = trf!("{:.0}% of the size", "{:.0}% della dimensione", c.share * 100.0);
+                let note = if c.same_family {
+                    sp(trf!("● {share} · same family", "● {share} · stessa famiglia"), st(OK))
+                } else {
+                    sp(trf!("{share} · other family", "{share} · altra famiglia"), st(DIM))
+                };
+                vec![cell(fname(&ps(&c.path)).to_string()), sp(size(c.size), st(DIM)), note]
+            })
+            .collect();
+        if found.is_empty() {
+            let none = tr!(
+                "(no compatible model: same tokenizer, at most a quarter of the size)",
+                "(nessun modello compatibile: stesso tokenizer, al più un quarto della dimensione)"
+            );
+            rows.push(vec![sp(none, st(DIM)), cell(""), cell("")]);
+        }
+        rows.push(vec![sp(tr!("none", "nessuno"), st(DIM)), cell(""), cell("")]);
+        rows.push(vec![sp(tr!("path…", "percorso…"), st(DIM)), cell(""), cell("")]);
+        let off = usize::from(found.is_empty());
+        // nothing chosen yet: the best one
+        let fallback = if cur.is_empty() && !found.is_empty() { 0 } else { found.len() + off };
+        let sel = found.iter().position(|c| ps(&c.path) == cur).unwrap_or(fallback);
+        self.picks = found.into_iter().map(|c| c.path).collect();
+        let mut body = vec![];
+        if others > 0 {
+            body.push(Line::from(sp(
+                trf!(
+                    "{others} other local models have another tokenizer or are too big to help",
+                    "altri {others} modelli locali hanno un altro tokenizer o sono troppo grandi per aiutare"
+                ),
+                st(DIM),
+            )));
+        }
+        let title = tr!("draft model · compatible ones", "modello draft · quelli compatibili");
+        let head = ["file", tr!("size", "dimensione"), tr!("why", "perché")];
+        ctx.ask("file", Modal::choose(title, &head, rows, sel).with_body(body));
+    }
+
+    /// The --spec-type chooser offers what this build knows: its --help is read first.
+    fn find_spec_types(&mut self, ctx: &mut Ctx) {
+        if let Some(types) = self.spec_types.clone() {
+            return self.choose_spec_type(ctx, &types);
+        }
+        let Some(inst) = ctx.hw.inst.clone() else { return self.choose_spec_type(ctx, &[]) };
+        if self.specs.is_none() {
+            let srv = installs::server(&inst);
+            self.specs = Some(Task::once(move || draft::build_spec_types(&srv)));
+        }
+    }
+
+    fn choose_spec_type(&mut self, ctx: &mut Ctx, types: &[String]) {
+        let mut values: Vec<String> = vec![String::new()];
+        if types.is_empty() {
+            // the build's list couldn't be read: the ones Corral knows
+            if let Some(Choices::List(known)) = FIELDS.iter().find(|f| f.key == "spec_type").map(|f| &f.choices) {
+                values.extend(known.iter().filter(|v| !v.is_empty()).map(|v| v.to_string()));
+            }
+        } else {
+            values.extend(types.iter().cloned());
+        }
+        let cur = self.preset["spec_type"].clone();
+        let rows = values
+            .iter()
+            .map(|v| {
+                let shown =
+                    if v.is_empty() { tr!("(server default)", "(default server)").to_string() } else { v.clone() };
+                vec![cell(shown), sp(spec_note(v, !self.preset["draft"].is_empty()), st(DIM))]
+            })
+            .collect();
+        let sel = values.iter().position(|v| *v == cur).unwrap_or(0);
+        self.spec_rows = values;
+        let title = tr!("speculative type · this build's", "tipo speculative · quelli di questa build");
+        ctx.ask("spec", Modal::choose(title, &[tr!("value", "valore"), tr!("what it does", "cosa fa")], rows, sel));
+    }
+
     fn answer(&mut self, tag: &str, a: &Answer, ctx: &mut Ctx) {
         let f = &FIELDS[self.field().unwrap_or(0)];
         let n_dev = ctx.hw.devs.len();
         let n_files = self.picks.len().max(1); // the "(none found)" row stands in for an empty list
         match (tag, a) {
+            ("spec", Answer::Pick(i)) => {
+                if let Some(v) = self.spec_rows.get(*i).cloned() {
+                    self.set(ctx, "spec_type", v);
+                }
+            }
             ("list", Answer::Pick(i)) => {
                 if let Choices::List(c) = f.choices {
                     self.set(ctx, f.key, c[*i].to_string());
@@ -432,6 +535,40 @@ impl Config {
 }
 
 impl Config {
+    /// b measures speculative decoding: the cursor is on its rows and the preset speculates.
+    fn spec_bench(&self) -> bool {
+        self.field().is_some_and(|i| FIELDS[i].sec == "draft") && bench::speculates(&self.preset)
+    }
+}
+
+/// What a --spec-type value does, for its chooser (`draft`: the preset has a draft model).
+fn spec_note(v: &str, draft: bool) -> String {
+    let note = match v {
+        "" if draft => tr!("draft-simple with the draft model", "draft-simple col modello draft"),
+        "" => tr!("off, unless a draft model is set", "spento, salvo un modello draft impostato"),
+        "none" => tr!("off", "spento"),
+        "draft-simple" | "draft" => tr!(
+            "a smaller model drafts (needs the draft model)",
+            "un modello più piccolo propone (serve il modello draft)"
+        ),
+        "draft-mtp" | "mtp" => {
+            tr!("the model's own MTP heads: no draft model", "le teste MTP del modello: nessun draft")
+        }
+        "draft-eagle3" | "eagle3" => tr!("an EAGLE3 head as the draft model", "una testa EAGLE3 come modello draft"),
+        v if v.starts_with("ngram") => tr!(
+            "n-grams from the context: no draft model, good on code and edits",
+            "n-grammi dal contesto: nessun draft, buono su codice e modifiche"
+        ),
+        _ => "",
+    };
+    if draft || !(v.starts_with("draft-simple") || v.starts_with("draft-eagle3")) {
+        note.to_string()
+    } else {
+        trf!("{note} · no draft model set", "{note} · nessun modello draft impostato")
+    }
+}
+
+impl Config {
     /// Under the table: what the selected parameter does, then what the keys do right now.
     fn help_panel(&self) -> (String, Vec<Line<'static>>) {
         let Some(i) = self.field() else {
@@ -455,6 +592,21 @@ impl Config {
                     tr!("llama-fit-params: working out the memory…", "llama-fit-params: calcolo memoria…")
                 ),
                 st(LOAD),
+            )
+        } else if self.drafts.is_some() || self.specs.is_some() {
+            let what = if self.drafts.is_some() {
+                tr!("reading the local models' tokenizers…", "leggo i tokenizer dei modelli locali…")
+            } else {
+                tr!("reading the build's speculative types…", "leggo i tipi speculative della build…")
+            };
+            sp(format!("{} {what}", spinner()), st(CYAN))
+        } else if fl.sec == "draft" && bench::speculates(&self.preset) {
+            sp(
+                tr!(
+                    "b: benchmark with and without speculative decoding · ? explanation",
+                    "b: benchmark con e senza speculative decoding · ? spiegazione"
+                ),
+                st(CYAN),
             )
         } else if fl.sec == "moe" && dense {
             sp(
@@ -498,7 +650,7 @@ impl Screen for Config {
         k.extend([
             (KeyCode::Char('a'), "a", tr!("start server", "avvia server")),
             (KeyCode::Char('m'), "m", tr!("memory estimate", "stima memoria")),
-            (KeyCode::Char('b'), "b", "benchmark"),
+            (KeyCode::Char('b'), "b", if self.spec_bench() { tr!("bench draft", "bench draft") } else { "benchmark" }),
             (KeyCode::Char('o'), "o", tr!("optimize", "ottimizza")),
             (KeyCode::Char('?'), "?", tr!("help", "aiuto")),
             (
@@ -635,6 +787,9 @@ impl Screen for Config {
         if let Ev::Answer(ALREADY, Answer::Pick(i)) = ev {
             return on_already(ctx, *i, &self.model, &self.preset);
         }
+        if let Ev::Answer("specbench", Answer::Yes) = ev {
+            return Act::Push(Box::new(super::bench::SpecBench::new(&self.model, &self.preset)));
+        }
         if let Ev::Answer(tag, a) = ev {
             self.answer(tag, a, ctx);
             return Act::None;
@@ -672,6 +827,29 @@ impl Screen for Config {
                 self.toggle();
                 Act::None
             }
+            Some(KeyCode::Char('b')) if self.spec_bench() => {
+                let mut body = vec![Line::from(sp(
+                    tr!(
+                        "llama-server starts twice, one run after the other: with this preset's speculative decoding, then without; the same prompt to both",
+                        "llama-server parte due volte, una prova dopo l'altra: con lo speculative decoding di questo preset, poi senza; lo stesso prompt a entrambe"
+                    ),
+                    st(FG),
+                ))];
+                let running = running_copy(ctx, &self.model).is_some();
+                if running {
+                    body.push(Line::default());
+                    body.push(Line::from(sp(
+                        tr!(
+                            "⚠ this model is already running: two copies may not fit in memory",
+                            "⚠ questo modello è già in esecuzione: due copie potrebbero non stare in memoria"
+                        ),
+                        st(WARN),
+                    )));
+                }
+                let title = tr!("benchmark with and without the draft", "benchmark con e senza draft");
+                ctx.ask("specbench", Modal::confirm(title, body, !running));
+                Act::None
+            }
             Some(KeyCode::Char('b')) => Act::Push(Box::new(super::bench::Bench::new(ctx, &self.model, &self.preset))),
             Some(KeyCode::Char('o')) => Act::Push(Box::new(super::tune::Tune::new(ctx, &self.model))),
             Some(KeyCode::Char('?')) => {
@@ -702,6 +880,13 @@ impl Screen for Config {
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
         if !std::mem::replace(&mut self.refreshed, true) {
             ctx.refresh_devices(); // the free VRAM it shows, with the servers running now (B19)
+        }
+        if let Some((found, others)) = super::answer(&mut self.drafts) {
+            self.choose_draft(ctx, found, others);
+        }
+        if let Some(types) = super::answer(&mut self.specs) {
+            self.spec_types = Some(types.clone());
+            self.choose_spec_type(ctx, &types);
         }
         if let Some(t) = self.est.as_mut()
             && let Some(r) = t.poll().pop()
@@ -883,4 +1068,84 @@ pub(crate) fn explain(f: &preset::Field) -> Vec<Line<'static>> {
         lines.push(row(tr!("values", "valori"), shown.join(" · ")));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::{Harness, ctx};
+
+    /// A GGUF with a tokenizer (gpt2 / qwen2, 3 tokens), then `padding` bytes.
+    fn gguf_with_vocab(padding: usize) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(5u64.to_le_bytes());
+        let string = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        for (k, v) in
+            [("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]
+        {
+            string(&mut b, k);
+            b.extend(8u32.to_le_bytes());
+            string(&mut b, v);
+        }
+        string(&mut b, "qwen3.block_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend(28u32.to_le_bytes());
+        string(&mut b, "tokenizer.ggml.tokens");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        for t in ["a", "b", "c"] {
+            string(&mut b, t);
+        }
+        b.extend(vec![0u8; padding]);
+        b
+    }
+
+    #[test]
+    fn draft_chooser_offers_the_compatible_models_and_spec_types() {
+        let dir = crate::hub::models_dir().join("test__drafts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small) = (dir.join("Drafted-8B-Q4_K_M.gguf"), dir.join("Drafter-0.6B-Q4_K_M.gguf"));
+        std::fs::write(&big, gguf_with_vocab(200_000)).unwrap();
+        std::fs::write(&small, gguf_with_vocab(10_000)).unwrap();
+        let c = ctx();
+        let mut h = Harness::new(Box::new(Config::new(&c, &big, None)), c);
+        h.select("modello draft").key(KeyCode::Enter);
+        h.tick_until(|h| h.modal_open());
+        let screen = h.draw();
+        assert!(screen.contains("Drafter-0.6B") && screen.contains("stessa famiglia"), "{screen}");
+        assert!(!screen.contains("1  Drafted-8B"), "not itself: {screen}");
+        h.key(KeyCode::Enter); // the best one is preselected
+        let screen = h.draw();
+        assert!(screen.contains("Drafter-0.6B") && screen.contains("bench draft"), "{screen}");
+        assert!(screen.contains("b: benchmark con e senza speculative decoding"), "{screen}");
+        // the speculative types: this build's --help can't be read, so the ones Corral knows
+        h.select("tipo speculative").key(KeyCode::Enter);
+        h.tick_until(|h| h.modal_open());
+        let screen = h.draw();
+        assert!(screen.contains("ngram-mod") && screen.contains("n-grammi dal contesto"), "{screen}");
+        h.key(KeyCode::Char('4')); // (server default), draft-simple, draft-mtp, ngram-mod
+        assert!(h.draw().contains("ngram-mod"), "{}", h.draw());
+        // b: with and without, after a question
+        h.key(KeyCode::Char('b'));
+        assert!(h.draw().contains("benchmark con e senza draft"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        assert_eq!(h.title(), "benchmark speculative");
+        h.tick();
+        assert!(h.draw().contains("✖"), "the fake install has no llama-server: {}", h.draw());
+    }
+
+    #[test]
+    fn spec_type_notes() {
+        assert!(spec_note("ngram-mod", false).contains("n-grammi"));
+        assert!(spec_note("draft-simple", false).contains("nessun modello draft impostato"));
+        assert!(!spec_note("draft-simple", true).contains("nessun modello draft impostato"));
+        assert!(spec_note("", true).contains("col modello draft"));
+        assert_eq!(spec_note("future-kind", false), "");
+    }
 }

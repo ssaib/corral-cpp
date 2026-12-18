@@ -86,7 +86,6 @@ pub fn params(p: &Preset) -> Vec<String> {
 /// tries them all and runs out of memory on a model bigger than the VRAM: then llama-fit-params
 /// sizes them first (and, for MoE models, which experts stay in RAM). A llama-bench with -fitt
 /// fits by itself, with the preset's margin. Blocking: about a second.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<String>, String> {
     let auto = matches!(p.get("ngl").map_or("", String::as_str), "" | "auto");
     if !auto || p.get("fit").is_some_and(|f| f == "off") {
@@ -116,7 +115,6 @@ pub fn fitted_params(inst: &Install, model: &Path, p: &Preset) -> Result<Vec<Str
 
 /// `params` plus -fitt (the preset's margin, else llama.cpp's 1024 MiB) when llama-bench's `help`
 /// has it; None = it can't fit by itself.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn self_fit(p: &Preset, help: &str) -> Option<Vec<String>> {
     if !help.contains("--fit-target") {
         return None;
@@ -214,7 +212,6 @@ fn run(
 
 /// `measure` with preset `name`'s values `p`: the layers on auto are sized first (see
 /// `fitted_params`), and the record keeps the preset's name and the build, for `compare`.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn measure_preset(
     inst: &Install,
     model: &Path,
@@ -237,7 +234,6 @@ pub fn measure_preset(
 
 /// The build a record ran on: saved since Corral 0.7; for older records the tag in a release
 /// install's name (rel-b1234-… → "b1234"), else the install's name.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn build_of(r: &Record) -> String {
     if !r.build.is_empty() {
         return r.build.clone();
@@ -246,14 +242,12 @@ pub fn build_of(r: &Record) -> String {
 }
 
 /// The build number in "b1234 · abc" / "b1234" (None = a source build's commit, an install name).
-#[allow(dead_code)] // API for the screens, not wired yet
 fn build_no(b: &str) -> Option<u64> {
     installs::tag_no(b.split(' ').next().unwrap_or(""))
 }
 
 /// The runs of one setup on one build: their averages.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // API for the screens, not wired yet
 pub struct Row {
     pub build: String,
     pub runs: usize,
@@ -266,7 +260,6 @@ pub struct Row {
 /// One setup (a model file with the same llama-bench arguments) across the builds it ran on,
 /// oldest build first.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // API for the screens, not wired yet
 pub struct Setup {
     pub model: String,
     /// the model without its quantization (`preset::base_alias`): what compares quantizations
@@ -279,10 +272,8 @@ pub struct Setup {
 
 impl Setup {
     /// The newest build against the one before, in percent: (pp, tg); None with a single build.
-    #[allow(dead_code)] // API for the screens, not wired yet
     pub fn change(&self) -> Option<(f64, f64)> {
         let [.., before, now] = &self.rows[..] else { return None };
-        let pct = |a: f64, b: f64| if a > 0.0 { (b - a) / a * 100.0 } else { 0.0 };
         Some((pct(before.pp, now.pp), pct(before.tg, now.tg)))
     }
 }
@@ -290,7 +281,6 @@ impl Setup {
 /// The history grouped by model family, then quantization and preset, each setup across builds
 /// (builds by number; others in the order they were first run). Shows whether an update made a
 /// setup faster or slower, and how quantizations and presets of a model compare.
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn compare(history: &[Record]) -> Vec<Setup> {
     let mut setups: Vec<Setup> = vec![];
     for r in history {
@@ -332,4 +322,92 @@ pub fn compare(history: &[Record]) -> Vec<Setup> {
     }
     setups.sort_by(|a, b| (&a.family, &a.quant, &a.preset, &a.args).cmp(&(&b.family, &b.quant, &b.preset, &b.args)));
     setups
+}
+
+/// The change from `a` to `b`, in percent (0 when `a` is 0).
+pub fn pct(a: f64, b: f64) -> f64 {
+    if a > 0.0 { (b - a) / a * 100.0 } else { 0.0 }
+}
+
+/// The setups of model `family`, each on its newest build: how its quantizations and presets
+/// compare today.
+pub fn latest<'a>(setups: &'a [Setup], family: &str) -> Vec<(&'a Setup, &'a Row)> {
+    setups.iter().filter(|s| s.family == family).filter_map(|s| Some((s, s.rows.last()?))).collect()
+}
+
+// -- speculative decoding --------------------------------------------------------------------------
+
+/// What the before/after run asks: code, where drafts guess right most often, at temperature 0
+/// so both runs write the same answer.
+pub const SPEC_PROMPT: &str = "Write a Python function that parses a CSV file of orders (id, customer, amount, date) \
+     and returns the total amount per customer per month, with type hints and a docstring.";
+
+/// The request of each run (see `SPEC_PROMPT`).
+pub fn spec_options() -> crate::arena::Options {
+    crate::arena::Options { system: String::new(), temperature: Some(0.0), max_tokens: 256, together: true }
+}
+
+/// The preset speculates: a draft model, or a --spec-type that needs none (n-grams, MTP).
+pub fn speculates(p: &Preset) -> bool {
+    let v = |k: &str| p.get(k).map_or("", String::as_str);
+    !v("draft").is_empty() || !matches!(v("spec_type"), "" | "none")
+}
+
+/// The preset with speculative decoding off: the run to compare with.
+pub fn without_draft(p: &Preset) -> Preset {
+    let mut out = p.clone();
+    for k in ["draft", "spec_type", "ngld", "draft_max", "draft_min"] {
+        out.insert(k.into(), String::new());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(quant: &str, builds: &[(&str, f64)]) -> Setup {
+        let rows = builds
+            .iter()
+            .map(|(b, tg)| Row { build: b.to_string(), runs: 1, pp: 100.0, tg: *tg, last: String::new() })
+            .collect();
+        Setup {
+            model: format!("/m/M-{quant}.gguf"),
+            family: "M".into(),
+            quant: quant.into(),
+            preset: "normal".into(),
+            args: String::new(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn the_newest_build_of_each_setup() {
+        let setups = [setup("Q4_K_M", &[("b1", 40.0), ("b2", 44.0)]), setup("Q8_0", &[("b2", 30.0)])];
+        let l = latest(&setups, "M");
+        assert_eq!(
+            l.iter().map(|(s, r)| (s.quant.as_str(), r.tg)).collect::<Vec<_>>(),
+            [("Q4_K_M", 44.0), ("Q8_0", 30.0)]
+        );
+        assert!(latest(&setups, "Other").is_empty());
+        assert_eq!(pct(40.0, 44.0), 10.0);
+        assert_eq!(pct(0.0, 44.0), 0.0);
+    }
+
+    #[test]
+    fn speculation_on_and_off() {
+        let p: Preset = [("draft", "/m/small.gguf"), ("spec_type", "draft-simple"), ("ngl", "all")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert!(speculates(&p));
+        let off = without_draft(&p);
+        assert!(!speculates(&off));
+        assert_eq!((off["draft"].as_str(), off["ngl"].as_str()), ("", "all"));
+        let ngram: Preset = [("spec_type".to_string(), "ngram-mod".to_string())].into();
+        assert!(speculates(&ngram));
+        let none: Preset = [("spec_type".to_string(), "none".to_string())].into();
+        assert!(!speculates(&none));
+        assert_eq!(spec_options().temperature, Some(0.0));
+    }
 }
