@@ -118,10 +118,10 @@ impl Tune {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let model = self.model.clone();
-        let plans: Vec<Plan> = self.rows.iter().map(|r| r.plan.clone()).collect();
+        let plans: Vec<(&'static str, Plan)> = self.rows.iter().map(|r| (r.tier.name(), r.plan.clone())).collect();
         let layers = self.gguf.as_ref().map_or(0, |g| g.layers);
         self.task = Some(Task::spawn(move |tx| {
-            for (i, plan) in plans.iter().enumerate() {
+            for (i, (name, plan)) in plans.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -134,7 +134,7 @@ impl Tune {
                 let mut progress = |l: String| {
                     let _ = tx.send(Msg::Line(l));
                 };
-                let rec = bench::measure(&inst, &model, &bench::params(&p), &cancel, &mut progress);
+                let rec = bench::measure_preset(&inst, &model, name, &p, &cancel, &mut progress);
                 let _ = tx.send(Msg::Measured(i, rec.map(|r| (r.pp, r.tg))));
             }
         }));

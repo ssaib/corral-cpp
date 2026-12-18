@@ -27,7 +27,9 @@ enum Msg {
 pub struct Bench {
     model: PathBuf,
     inst: Option<Install>,
-    args: Vec<String>,
+    args: Vec<String>, // what the command line shows
+    name: String,      // the preset measured
+    preset: Preset,
     task: Option<Task<Msg>>,
     cancel: Arc<AtomicBool>,
     last: String,
@@ -43,6 +45,8 @@ impl Bench {
             model: model.into(),
             inst: ctx.hw.inst.clone(),
             args: params(p),
+            name: crate::preset::preset_name(&ctx.state, model),
+            preset: p.clone(),
             task: None,
             cancel: Arc::new(AtomicBool::new(false)),
             last: String::new(),
@@ -70,12 +74,13 @@ impl Bench {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let model = self.model.clone();
-        let args = self.args.clone();
+        let (name, p) = (self.name.clone(), self.preset.clone());
         self.task = Some(Task::spawn(move |tx| {
             let mut progress = |l: String| {
                 let _ = tx.send(Msg::Line(l));
             };
-            let rec = measure(&inst, &model, &args, &cancel, &mut progress);
+            // layers on auto are fitted first; the record keeps the preset and the build
+            let rec = measure_preset(&inst, &model, &name, &p, &cancel, &mut progress);
             let _ = tx.send(Msg::Done(rec));
         }));
     }

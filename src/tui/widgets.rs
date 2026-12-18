@@ -151,13 +151,17 @@ impl<T: Clone> Zones<T> {
     }
 }
 
-/// A row of buttons drawn left to right from `at`; returns the rects (for `Zones`).
+/// A row of buttons drawn left to right from `at` (on to the next row of `at` when they don't
+/// fit); returns the rects (for `Zones`).
 pub fn buttons(f: &mut Frame, at: Rect, items: &[(&str, bool)], color: u32, ctx: &Ctx) -> Vec<Rect> {
-    let mut x = at.x;
+    let (mut x, mut y) = (at.x, at.y);
     let mut out = vec![];
     for (label, focused) in items {
         let w = len(label) as u16 + 4;
-        let r = Rect::new(x, at.y, w.min(at.right().saturating_sub(x)), 1);
+        if x > at.x && x + w > at.right() && y + 1 < at.bottom() {
+            (x, y) = (at.x, y + 1);
+        }
+        let r = Rect::new(x, y, w.min(at.right().saturating_sub(x)), 1);
         let style = if *focused && no_colors() {
             bold(FG).add_modifier(Modifier::REVERSED)
         } else if *focused {

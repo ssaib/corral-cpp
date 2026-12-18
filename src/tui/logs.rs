@@ -16,14 +16,10 @@ use crate::common::*;
 const TAIL: usize = 5000; // lines kept by the viewer
 const TAIL_BYTES: u64 = 2 << 20; // read from the end of the file: enough for TAIL lines
 
-fn ago(t: SystemTime) -> String {
-    let s = SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs());
-    match s {
-        0..60 => tr!("now", "ora").into(),
-        60..3600 => trf!("{} min ago", "{} min fa", s / 60),
-        3600..86400 => trf!("{} h ago", "{} h fa", s / 3600),
-        _ => trf!("{} d ago", "{} g fa", s / 86400),
-    }
+/// When a log was last written, as `common::ago` says it.
+fn modified(t: SystemTime) -> String {
+    let secs = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    ago(unix_now(), secs)
 }
 
 pub struct Logs {
@@ -61,7 +57,7 @@ impl Screen for Logs {
         let rows = self
             .files
             .iter()
-            .map(|(p, n, t)| vec![sp(fname(&ps(p)).to_string(), bold(FG)), cell(size(*n)), sp(ago(*t), st(DIM))])
+            .map(|(p, n, t)| vec![sp(fname(&ps(p)).to_string(), bold(FG)), cell(size(*n)), sp(modified(*t), st(DIM))])
             .collect();
         self.list.draw(f, area, &["file", tr!("size", "dimensione"), tr!("modified", "modificato")], rows, ctx);
     }

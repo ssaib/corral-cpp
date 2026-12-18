@@ -39,7 +39,7 @@ impl Agents {
     }
 
     fn start(&mut self, i: usize, ctx: &mut Ctx) {
-        let models = preset::local_models();
+        let models = crate::models::all_paths(&ctx.state);
         if models.is_empty() {
             return ctx.error(tr!(
                 "no local models: download one (menu › search HF)",

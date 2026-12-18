@@ -349,7 +349,11 @@ impl Dashboard {
             model.push(sp(format!(" + {}", fname(&info.mmproj)), st(FG)));
         }
         let version = info.version.split(" ·").next().unwrap_or("");
-        model.push(sp(format!("  ·  {} · {} · {version}", info.install, info.backend), st(DIM)));
+        let build: Vec<&str> =
+            [info.install.as_str(), &info.backend, version].into_iter().filter(|s| !s.is_empty()).collect();
+        if !build.is_empty() {
+            model.push(sp(format!("  ·  {}", build.join(" · ")), st(DIM)));
+        }
         let params: Vec<String> = info.settings.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let params = Line::from(vec![k(tr!("parameters", "parametri")), sp(params.join(" · "), st(FG))]);
         let never_ready = self.url.is_none() && m.health != "ok";

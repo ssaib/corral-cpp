@@ -2047,4 +2047,19 @@ mod interface {
         h.key(KeyCode::Char('r'));
         h.tick_until(|h| h.draw().contains("nuova riga"));
     }
+
+    #[test]
+    fn every_export_format_fits_at_80_columns() {
+        let mut ctx = ctx();
+        ctx.state.routers.insert("tabs".into(), crate::router::Profile::default());
+        let export = crate::tui::agent::Export::new(&ctx, "tabs");
+        let mut h = Harness::new(Box::new(export), ctx).sized(80, 24);
+        let s = h.draw();
+        for f in crate::agent::FORMATS {
+            assert!(s.contains(crate::lang::pick(f)), "{} missing at 80x24:\n{s}", crate::lang::pick(f));
+        }
+        h.click_on("aider");
+        assert!(h.draw().contains("aider"), "{}", h.draw());
+        h.key(KeyCode::PageDown).key(KeyCode::Home).key(KeyCode::Tab);
+    }
 }

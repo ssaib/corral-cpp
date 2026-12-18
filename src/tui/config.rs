@@ -199,7 +199,10 @@ impl Config {
                 .ask("list", choices_modal(pick(f.label), choices, &cur, tr!("(server default)", "(default server)"))),
             Choices::Mmproj => self.choose_file(ctx, pick(f.label), self.near.clone(), &cur),
             Choices::Model => {
-                let models = preset::local_models().into_iter().filter(|p| *p != self.model && !is_lora(p)).collect();
+                let models = crate::models::all_paths(&ctx.state)
+                    .into_iter()
+                    .filter(|p| *p != self.model && !is_lora(p))
+                    .collect();
                 let title = tr!(
                     "draft model (same family/vocabulary, much smaller)",
                     "modello draft (stessa famiglia/vocabolario, molto più piccolo)"
@@ -207,7 +210,7 @@ impl Config {
                 self.choose_file(ctx, title, models, &cur)
             }
             Choices::Lora => {
-                let loras = preset::local_models().into_iter().filter(|p| is_lora(p)).collect();
+                let loras = crate::models::all_paths(&ctx.state).into_iter().filter(|p| is_lora(p)).collect();
                 self.choose_file(ctx, pick(f.label), loras, &cur)
             }
             Choices::Ot => {
