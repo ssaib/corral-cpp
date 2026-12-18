@@ -99,7 +99,7 @@ impl News {
                 }
             }
             "models" if i.need > 0 => {
-                let (label, color) = room.label(i.need);
+                let (label, color) = room.label(i.need, hf::new_model_splits());
                 sp(format!("{label} ~{}", size(i.need)), st(color))
             }
             "corral" if i.tag == env!("CARGO_PKG_VERSION") => sp(tr!("this version", "questa versione"), bold(OK)),

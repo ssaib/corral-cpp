@@ -29,6 +29,8 @@ struct Copy {
     linkable: bool,
     /// a link (the HF cache's snapshots point at its blobs): deleting it frees nothing
     symlink: bool,
+    /// in a folder of Corral's or of the user's: another app's (a cache, LM Studio) is only read
+    managed: bool,
 }
 
 /// What the background scan found.
@@ -47,6 +49,7 @@ fn scan(state: &State) -> Report {
     let sources = models::sources(state);
     let files = disk::gguf_files(&sources);
     let source_of = |p: &Path| files.iter().find(|f| f.1 == p).map_or("?", |f| f.0);
+    let managed = |p: &Path| sources.iter().any(|(_, dir, mine)| *mine && p.starts_with(dir));
     let paths: Vec<PathBuf> = files.iter().map(|f| f.1.clone()).collect();
     let dups = disk::duplicates(&paths)
         .into_iter()
@@ -60,6 +63,7 @@ fn scan(state: &State) -> Report {
                     size: fs::metadata(p).map_or(0, |m| m.len()),
                     linkable: first.is_some() && volume(p) == first,
                     symlink: fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
+                    managed: managed(p),
                     path: p.clone(),
                 })
                 .collect()
@@ -79,6 +83,28 @@ fn scan(state: &State) -> Report {
         models: models::scan_sources(&sources),
         free: disk_free(&crate::hub::models_dir()),
     }
+}
+
+/// What deleting `model` makes Corral forget about it (its presets, star, tags), when there is any.
+fn forgotten(ctx: &Ctx, model: &Path) -> Option<Line<'static>> {
+    let key = ps(model);
+    let mut what = vec![];
+    if let Some(named) = ctx.state.presets.get(&key) {
+        let names: Vec<&str> = named.keys().map(String::as_str).collect();
+        what.push(trf!("its presets ({})", "i suoi preset ({})", names.join(", ")));
+    }
+    if ctx.state.favorites.contains(&key) {
+        what.push(tr!("its star", "la stella").to_string());
+    }
+    if let Some(tags) = ctx.state.tags.get(&key).filter(|t| !t.is_empty()) {
+        let tags: Vec<String> = tags.iter().map(|t| format!("#{t}")).collect();
+        what.push(trf!("its tags ({})", "le etichette ({})", tags.join(" ")));
+    }
+    if what.is_empty() {
+        return None;
+    }
+    let msg = trf!("and Corral forgets {}", "e Corral dimentica {}", what.join(", "));
+    Some(Line::from(sp(msg, st(WARN))))
 }
 
 /// The copies of a report, one row each: (group, index in the group).
@@ -186,6 +212,25 @@ impl Disk {
                 let Some((g, k)) = self.copy_rows().get(self.list.sel).copied() else { return };
                 let Some(r) = &self.report else { return };
                 let c = &r.dups[g][k];
+                if k == 0 {
+                    return ctx.toast(
+                        tr!(
+                            "this is the copy that stays: delete one of the others",
+                            "questa è la copia che resta: elimina una delle altre"
+                        ),
+                        WARN,
+                    );
+                }
+                if !c.managed {
+                    let source = c.source;
+                    return ctx.toast(
+                        trf!(
+                            "{source} manages it: delete it there, or link it (l)",
+                            "lo gestisce {source}: cancellalo da lì, o collegalo (l)"
+                        ),
+                        WARN,
+                    );
+                }
                 if c.symlink {
                     return ctx.toast(
                         tr!(
@@ -263,6 +308,9 @@ impl Disk {
                 let mut body: Vec<Line<'static>> =
                     plan.iter().map(|f| Line::from(cell(format!("  {}", short(&ps(f)))))).collect();
                 body.push(Line::default());
+                if let Some(l) = forgotten(ctx, &subject) {
+                    body.push(l);
+                }
                 body.push(Line::from(sp(
                     trf!(
                         "frees {} · it can't be undone. Delete it?",
@@ -335,8 +383,10 @@ impl Disk {
                 let c = &r.dups[g][k];
                 let what = match k {
                     0 => sp(tr!("kept", "tenuta"), st(OK)),
-                    _ if c.linkable => sp(tr!("l link · x delete", "l lega · x elimina"), st(WARN)),
-                    _ => sp(tr!("other disk: x delete", "altro disco: x elimina"), st(WARN)),
+                    _ if c.linkable && c.managed => sp(tr!("l link · x delete", "l lega · x elimina"), st(WARN)),
+                    _ if c.linkable => sp(tr!("l link", "l lega"), st(WARN)),
+                    _ if c.managed => sp(tr!("other disk: x delete", "altro disco: x elimina"), st(WARN)),
+                    _ => sp(tr!("other disk", "altro disco"), st(DIM)),
                 };
                 let dir = c.path.parent().map_or(String::new(), |d| short(&ps(d)));
                 vec![
@@ -639,5 +689,36 @@ mod tests {
         assert!(!old.exists() && k.toasted("eliminato W8Unused"), "{:?}", k.toasts());
         k.tick_until(|k| !k.draw().contains("W8Unused-Q4_0"));
         let _ = fs::remove_dir_all(old.parent().unwrap());
+    }
+
+    /// R4-7: the copy that stays and the copies in other apps' folders are not deleted here; a
+    /// delete says what Corral forgets of the file (its presets, star, tags).
+    #[test]
+    fn copies_kept_or_of_other_apps_are_not_deleted() {
+        let keep = file("test__R4DiskA", "R4Disk-Q4_0.gguf", "r4-disk-kept");
+        let other = crate::common::home().join(".lmstudio").join("models").join("r4").join("R4Disk-Q4_0.gguf");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::copy(&keep, &other).unwrap();
+        let mine = file("test__R4DiskB", "R4Disk-Q4_0.gguf", "r4-disk-kept");
+        let mut c = ctx();
+        let mut p = crate::preset::get_preset(&c.state, &mine);
+        p.insert("ctx".into(), "4096".into());
+        crate::preset::put_preset(&mut c.state, &mine, &p).unwrap();
+        c.state.favorites.push(ps(&mine));
+        let mut k = disk(c);
+        k.key(KeyCode::Tab);
+        k.select("test__R4DiskA").key(KeyCode::Char('x'));
+        assert!(!k.modal_open() && k.toasted("la copia che resta"), "{:?}\n{}", k.toasts(), k.draw());
+        k.select("LM Studio").key(KeyCode::Char('x'));
+        assert!(!k.modal_open() && k.toasted("lo gestisce LM Studio"), "{:?}\n{}", k.toasts(), k.draw());
+        assert!(keep.exists() && other.exists());
+        k.select("test__R4DiskB").key(KeyCode::Char('x'));
+        let s = k.draw();
+        assert!(s.contains("e Corral dimentica i suoi preset (default), la stella"), "{s}");
+        k.key(KeyCode::Char('n'));
+        assert!(mine.exists());
+        let _ = fs::remove_dir_all(keep.parent().unwrap());
+        let _ = fs::remove_dir_all(mine.parent().unwrap());
+        let _ = fs::remove_dir_all(other.parent().unwrap());
     }
 }

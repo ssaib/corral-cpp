@@ -884,6 +884,7 @@ mod multi_model {
             h.draw();
         }
         h.key(KeyCode::Home).key(KeyCode::Enter);
+        h.tick_until(|h| h.modal_open()); // the local models are found in the background
         // one question per role: a model for each
         for _ in 0..6 {
             if !h.modal_open() {
@@ -1133,6 +1134,7 @@ mod with_fake_llama_cpp {
         // the advanced ones, the LoRA among them
         h.key(KeyCode::Char('t'));
         open_row(&mut h, "adattatore LoRA");
+        h.tick_until(|h| h.modal_open()); // the LoRA files are found in the background
         h.key(KeyCode::End).key(KeyCode::Enter).ctrl('u').typed(&ps(&draft)).key(KeyCode::Enter);
         open_row(&mut h, "caricamento modello");
         h.typed("4");
