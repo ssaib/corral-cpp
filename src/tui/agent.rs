@@ -132,8 +132,8 @@ impl Agents {
         )));
         t.push(Line::from(sp(
             tr!(
-                "then: configs for OpenCode, Qwen Code, Python and environment variables, and a test of each model",
-                "poi: config per OpenCode, Qwen Code, Python e variabili d'ambiente, e un test di ogni modello"
+                "then: configs for OpenCode, Qwen Code, Open WebUI, Continue, Cline / Roo, aider, Python and environment variables, and a test of each model",
+                "poi: config per OpenCode, Qwen Code, Open WebUI, Continue, Cline / Roo, aider, Python e variabili d'ambiente, e un test di ogni modello"
             ),
             st(DIM),
         )));
@@ -436,5 +436,29 @@ impl Screen for Export {
 
     fn resume(&mut self, ctx: &mut Ctx) {
         self.rebuild(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::{Harness, ctx};
+
+    #[test]
+    fn every_client_format_copies_and_saves() {
+        let mut h = Harness::new(Box::new(Export::new(&ctx(), "clients")), ctx());
+        for (i, name) in FORMATS.iter().enumerate() {
+            let (file, _, _) = agent::render(
+                i,
+                &agent::Target { name: "clients".into(), base: String::new(), key: String::new(), models: vec![] },
+            );
+            let screen = h.draw();
+            assert!(screen.contains(file.as_str()), "{} shows {file}: {screen}", pick(*name));
+            h.key(KeyCode::Char('c')).key(KeyCode::Char('w'));
+            let path = BASE.join("export").join("clients").join(&file);
+            assert!(path.is_file(), "{} saved to {}", pick(*name), path.display());
+            h.key(KeyCode::Tab);
+        }
+        assert!(h.draw().contains("opencode.json"), "back to the first one");
     }
 }
