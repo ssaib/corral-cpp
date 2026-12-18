@@ -20,6 +20,8 @@
 //!    screen and refresh it in `resume` or when it changes. HTTP, processes, downloads and folder
 //!    scans go in `Task::spawn(move |tx| …)`, sending progress through `tx`; drain it with
 //!    `task.poll()`.
+//!    A screen that wants a router to read a model's slots says so in `tick` with
+//!    `ctx.watch(..)`: only the screen on top ticks, so the reading stops on every way out.
 //! 4. Questions: `ctx.ask("tag", Modal::confirm(..))`; the answer arrives in `on()` as
 //!    `Ev::Answer("tag", Answer::…)`. Notices: `ctx.toast(..)`, `ctx.error(..)`.
 //! 5. Logic stays outside `tui` (installs, hub, preset, server, dashboard, bench, tune…), with no
@@ -34,14 +36,16 @@
 //! A letter means the same on every screen that has that action (in the main menu the letters
 //! open its cards):
 //! - enter: open, or the row's main action · esc, q, right click: back, never stopping or deleting
-//!   anything · Ctrl+C: quit (first it asks, when servers of this computer would stop) ·
-//!   ? (F1 where ? explains a parameter): the keys of the screen;
+//!   anything · Ctrl+C: quit, from every screen (first it asks, when servers of this computer would
+//!   stop: the dashboards too, where s stops the server) · ? (F1 where ? explains a parameter): the
+//!   keys of the screen;
 //! - a start · s stop (a second s kills) · r restart, again, refresh (rename in the lists of named
 //!   things) · x remove or delete · n new · e export (in the control room: edit the preset or the
 //!   profile) · c copy · o open outside Corral (the browser, a host's own Corral; in the preset
 //!   editor and the menu: optimize) · p presets, a profile (in the control room: pin a router's
 //!   model) · v the control room · m memory estimate (menu from a dashboard that ended) ·
-//!   d details · f warnings only · / filter · space pause · t try (in the arena: its options);
+//!   d details (in the editors: reset to defaults) · f warnings only · / filter · space pause ·
+//!   t try (in the arena: its options);
 //! - the menu's letters: a start server · o optimize · c search HF · s suggested · r arena ·
 //!   v control room · m multi-model · g agents · h remote hosts · l logs · n news · i installs;
 //! - the control room: enter a server's dashboard · l / u load / unload a router's model · r
@@ -311,6 +315,20 @@ fn hw_task(state: &State) -> Task<HwMsg> {
     })
 }
 
+/// The port a restart keeps: the one the server `had`, when it had moved off its preset's port
+/// `want` (taken at its start and still taken) and is free again. Otherwise the restart would take
+/// the first free port from `want`, maybe a lower one, and the programs using it would lose it.
+fn kept_port(host: &str, want: &str, had: Option<u16>) -> Option<u16> {
+    let (want, had) = (want.parse::<u16>().ok()?, had?);
+    if had <= want || had > want.saturating_add(200) {
+        return None;
+    }
+    let taken: Vec<u16> =
+        crate::server::running_now().iter().filter_map(|r| r.base.rsplit(':').next()?.parse().ok()).collect();
+    let free = |p| crate::server::pick_port(host, p, &taken) == Some(p);
+    (!free(want) && free(had)).then_some(had)
+}
+
 /// What a restart starts again (see `Ctx::restart`).
 #[derive(Clone)]
 enum Relaunch {
@@ -350,6 +368,12 @@ pub struct Ctx {
     alert_seq: u64,
     /// the servers (id, pid) the routers' rules were handed to: a new one gets them too
     ruled: Vec<(u64, u32)>,
+    /// (server id, model id) whose slots the screen on top wants read, said again at every tick
+    watch_wanted: Option<(u64, String)>,
+    /// (server id, its pid, model id) the routers were told to read the slots of
+    watching: Option<(u64, u32, String)>,
+    /// (alias, host) of the servers whose crash `restart_crashed` told in this turn
+    crash_told: Vec<(String, String)>,
 }
 
 impl Ctx {
@@ -387,6 +411,9 @@ impl Ctx {
             // what was noticed before this Corral's screens existed isn't news
             alert_seq: crate::fleet::alerts::since(0).last().map_or(0, |a| a.seq),
             ruled: vec![],
+            watch_wanted: None,
+            watching: None,
+            crash_told: vec![],
         }
     }
 
@@ -398,6 +425,33 @@ impl Ctx {
     /// The servers of this computer running now, but `but` (a server's id).
     pub fn others_running(&self, but: Option<u64>) -> usize {
         self.servers.iter().filter(|s| s.running() && s.host().is_none() && Some(s.id) != but).count()
+    }
+
+    /// The screen on top wants router server `id` to read the slots of `model` (None: of none).
+    /// Call it at every `tick`: what no screen on top asks for stops (see `apply_watch`).
+    pub fn watch(&mut self, want: Option<(u64, String)>) {
+        self.watch_wanted = want;
+    }
+
+    /// Tell the routers what the screen on top asked for in its tick (and forget the ask).
+    fn apply_watch(&mut self) {
+        let want = self.watch_wanted.take();
+        let pid_of = |c: &Ctx, id: u64| c.servers.iter().find(|s| s.id == id).map(|s| s.pid);
+        let now = want.as_ref().and_then(|(id, m)| Some((*id, pid_of(self, *id)?, m.clone())));
+        if now == self.watching {
+            return;
+        }
+        if let Some((id, pid, _)) = self.watching.take()
+            && let Some(s) = self.servers.iter().find(|s| s.id == id && s.pid == pid)
+        {
+            s.watch_model(None);
+        }
+        if let Some((id, pid, model)) = &now
+            && let Some(s) = self.servers.iter().find(|s| s.id == *id && s.pid == *pid)
+        {
+            s.watch_model(Some(model.clone()));
+        }
+        self.watching = now;
     }
 
     pub fn set_mouse(&mut self, p: Option<Position>) {
@@ -429,6 +483,7 @@ impl Ctx {
         for i in 0..self.servers.len() {
             let Some(restart) = self.servers[i].restart() else { continue };
             let s = &self.servers[i];
+            self.crash_told.push((s.dash.alias().to_string(), s.host().unwrap_or("").to_string()));
             let code = s.dash.exit_code.unwrap_or(-1);
             let what = trf!("{} stopped (code {code})", "{} si è fermato (codice {code})", s.dash.alias());
             let error = last_error(s.log_path());
@@ -469,15 +524,18 @@ impl Ctx {
     }
 
     /// Each new alert about one of these servers as a toast, in its tone. A crash of a server
-    /// started here is told by `restart_crashed` already.
+    /// started here is told by `restart_crashed` already (one adopted from run/ isn't: told here).
     fn show_alerts(&mut self) {
         use crate::fleet::alerts::{self, Kind};
+        let crash_told = std::mem::take(&mut self.crash_told);
         let new = alerts::since(self.alert_seq);
         let Some(last) = new.last() else { return };
         self.alert_seq = last.seq;
         for a in new {
             let ours = self.servers.iter().any(|s| s.dash.alias() == a.server && s.host().unwrap_or("") == a.host);
-            let told = a.model.is_empty() && matches!(a.kind, Kind::Crashed { .. } | Kind::GaveUp { .. });
+            let told = a.model.is_empty()
+                && matches!(a.kind, Kind::Crashed { .. } | Kind::GaveUp { .. })
+                && crash_told.iter().any(|(alias, host)| *alias == a.server && *host == a.host);
             if !ours || told {
                 continue;
             }
@@ -567,6 +625,12 @@ impl Ctx {
             .inst
             .clone()
             .ok_or(tr!("no active llama.cpp install", "nessuna installazione di llama.cpp attiva"))?;
+        // the port it had: kept when it had moved off its preset's port (see `kept_port`)
+        let had = self
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.dash.info.endpoint.rsplit(':').next()?.parse().ok());
         let launch = match what {
             Relaunch::Model(m, recorded) => {
                 // the preset it ran, as saved now (the selected one if that's gone or wasn't recorded)
@@ -575,7 +639,10 @@ impl Ctx {
                     true => recorded.clone(),
                     false => crate::preset::preset_name(&self.state, m),
                 };
-                let p = crate::preset::get_named(&self.state, m, &name);
+                let mut p = crate::preset::get_named(&self.state, m, &name);
+                if let Some(port) = kept_port(&p["host"], &p["port"], had) {
+                    p.insert("port".into(), port.to_string());
+                }
                 if !crate::preset::rpc_hosts(&p).is_empty() {
                     return Err(tr!(
                         "the preset now uses other hosts' GPUs: start it from the preset",
@@ -587,7 +654,16 @@ impl Ctx {
                 crate::server::name_preset(&mut launch, &name);
                 launch
             }
-            Relaunch::Profile(name) => crate::server::profile_launch(&self.state, &inst, &self.hw.version, name)?,
+            Relaunch::Profile(name) => {
+                let mut state = self.state.clone();
+                if let Some(prof) = state.routers.get_mut(name) {
+                    let o = crate::router::opts(prof);
+                    if let Some(port) = kept_port(&o["host"], &o["port"], had) {
+                        prof.opts.insert("port".into(), port.to_string());
+                    }
+                }
+                crate::server::profile_launch(&state, &inst, &self.hw.version, name)?
+            }
         };
         for note in &launch.notes {
             self.toast(format!("⚠ {note}"), WARN);
@@ -705,9 +781,36 @@ pub fn run(state: State, problem: Option<String>, yes: bool) -> io::Result<()> {
             thread::park();
         }
     }
-    drop(app); // stops a running server before the terminal goes back to the shell
+    // the servers that stop with Corral, before the terminal goes back to the shell: all at once,
+    // each one's graceful stop can take seconds
+    let stopping = app.ctx.servers.iter().filter(|s| s.stops_on_quit()).count();
+    if stopping > 0 {
+        let msg = if stopping == 1 {
+            tr!("stopping 1 server…", "fermo 1 server…").to_string()
+        } else {
+            trf!("stopping {stopping} servers…", "fermo {stopping} server…")
+        };
+        let _ = term.draw(|f| {
+            let area = f.area();
+            f.render_widget(Block::new().style(bg(BG)), area);
+            let r = Rect { y: area.height / 2, height: 1, ..area };
+            f.render_widget(Paragraph::new(sp(msg, bold(WARN))).centered(), r);
+        });
+    }
+    stop_servers(std::mem::take(&mut app.ctx.servers));
+    drop(app);
     leave();
     res
+}
+
+/// Drop `servers` all at once: each one that `stops_on_quit` stops (waiting up to a few seconds
+/// for its graceful end), side by side instead of one after the other.
+pub(crate) fn stop_servers(servers: Vec<Server>) {
+    thread::scope(|scope| {
+        for s in servers {
+            scope.spawn(move || drop(s));
+        }
+    });
 }
 
 /// The dialogs the loop asks itself (their answers don't reach the screens).
@@ -739,11 +842,7 @@ impl App {
     fn run(&mut self, term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         // a quit signal ends the loop (when it isn't stuck: see common::on_quit); `run` takes it from there
         while !self.stack.is_empty() && !quit_requested() {
-            self.ctx.pump();
-            if let Some(top) = self.stack.last_mut() {
-                let a = top.tick(&mut self.ctx);
-                self.apply(a);
-            }
+            self.turn();
             if self.stack.is_empty() || quit_requested() {
                 break;
             }
@@ -763,6 +862,17 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// One turn of the loop before a frame: background messages, the top screen's tick, what it
+    /// wants the routers to watch.
+    fn turn(&mut self) {
+        self.ctx.pump();
+        if let Some(top) = self.stack.last_mut() {
+            let a = top.tick(&mut self.ctx);
+            self.apply(a);
+        }
+        self.ctx.apply_watch();
     }
 
     /// Give the terminal to `cmd` until it ends (the screen of the shell comes back meanwhile),
@@ -836,7 +946,7 @@ impl App {
                     Ev::Answer(..) => false,
                 };
                 if is_ctrl_c(&ev) {
-                    self.quit(); // everything closes (a dashboard asks about Ctrl+C itself)
+                    self.quit(); // everything closes (first the question, when servers would stop)
                 } else if key(&ev) == Some(KeyCode::Char('?')) {
                     self.help();
                 } else if back {
@@ -996,15 +1106,22 @@ fn quit_question(stopping: &[&Server]) -> Modal {
         )));
     }
     body.push(Line::default());
+    let (stop, keep, next) = if n == 1 {
+        (
+            tr!("stop it and quit", "fermalo ed esci"),
+            tr!("keep it running and quit", "lascialo attivo ed esci"),
+            tr!("the next Corral picks it up", "il prossimo Corral lo riprende"),
+        )
+    } else {
+        (
+            tr!("stop them and quit", "fermali ed esci"),
+            tr!("keep them running and quit", "lasciali attivi ed esci"),
+            tr!("the next Corral picks them up", "il prossimo Corral li riprende"),
+        )
+    };
     let rows = vec![
-        vec![
-            cell(tr!("stop them and quit", "fermali ed esci")),
-            sp(tr!("the models unload", "i modelli si scaricano"), st(DIM)),
-        ],
-        vec![
-            cell(tr!("keep them running and quit", "lasciali attivi ed esci")),
-            sp(tr!("the next Corral picks them up", "il prossimo Corral li riprende"), st(DIM)),
-        ],
+        vec![cell(stop), sp(tr!("the models unload", "i modelli si scaricano"), st(DIM))],
+        vec![cell(keep), sp(next, st(DIM))],
         vec![cell(tr!("cancel", "annulla")), sp(tr!("stay in Corral", "resta in Corral"), st(DIM))],
     ];
     Modal::choose(&title, &[tr!("on quitting", "all'uscita"), ""], rows, 1).with_body(body).with_color(WARN)

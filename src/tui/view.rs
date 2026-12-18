@@ -1,8 +1,8 @@
 //! What the dashboards of one server and of a router share: `ServerView`, the part of a screen
 //! that shows one running server. Its footer keys, the keys s t o c f r v [ ] / space and the log's,
-//! Esc/q/b (back: the server keeps running, never a stop), Ctrl+C (stop, after a question whose
-//! answer starts on No), the log panel and the test prompt's answer. A screen embeds one and adds
-//! its own keys; the control room will host several.
+//! Esc/q/b (back: the server keeps running, never a stop; s stops it, Ctrl+C quits Corral as
+//! everywhere, asking first when servers would stop), the log panel and the test prompt's answer.
+//! A screen embeds one and adds its own keys.
 //!
 //! Arrows: they move the selection where the screen has a list (the router's models) and scroll
 //! the log where it doesn't (`log.arrows`). PgUp/PgDn/Home/End and the wheel over the log always
@@ -80,7 +80,10 @@ impl ServerView {
             k.push((
                 KeyCode::Char('r'),
                 "r",
-                tr!("restart (applies the saved preset)", "riavvia (applica il preset salvato)"),
+                tr!(
+                    "restart (with the preset it ran, as saved now)",
+                    "riavvia (col preset con cui girava, com'è salvato ora)"
+                ),
             ));
         }
         k.extend([
@@ -96,7 +99,6 @@ impl ServerView {
                 tr!("home/end", "home/fine"),
                 tr!("the log's start / end (follow)", "inizio / fine del log (segui)"),
             ),
-            (KeyCode::Null, "ctrl+c", tr!("stop the server (asks)", "ferma il server (chiede)")),
         ]);
         k
     }
@@ -138,24 +140,11 @@ impl ServerView {
             self.push(&mut ctx.servers[i]);
             return Some(Act::None);
         }
-        match ev {
-            Ev::Answer("stop", Answer::Yes) => {
-                ctx.servers[i].stop();
-                return Some(Act::None);
+        if let Ev::Answer("restart", Answer::Yes) = ev {
+            if let Err(e) = ctx.restart(self.id) {
+                ctx.error(e);
             }
-            Ev::Answer("restart", Answer::Yes) => {
-                if let Err(e) = ctx.restart(self.id) {
-                    ctx.error(e);
-                }
-                return Some(Act::None);
-            }
-            _ if is_ctrl_c(ev) && running => {
-                let s = &ctx.servers[i];
-                let q = trf!("stop {}?", "fermo {}?", s.dash.alias());
-                ctx.ask("stop", Modal::ask(&q, false));
-                return Some(Act::None);
-            }
-            _ => {}
+            return Some(Act::None);
         }
         if let Some(KeyCode::Char(c @ ('[' | ']'))) = key(ev) {
             return Some(self.cycle(ctx, c == ']'));
@@ -188,8 +177,8 @@ impl ServerView {
             }
             KeyCode::Char('r') if local => {
                 let q = trf!(
-                    "restart {} with its saved preset? (requests in progress are cut)",
-                    "riavvio {} col preset salvato? (le richieste in corso si interrompono)",
+                    "restart {} with the preset it ran, as saved now? (requests in progress are cut)",
+                    "riavvio {} col preset con cui girava, com'è salvato ora? (le richieste in corso si interrompono)",
                     s.dash.alias()
                 );
                 ctx.ask("restart", Modal::ask(&q, false));
