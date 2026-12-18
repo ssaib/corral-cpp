@@ -90,11 +90,7 @@ impl Harness {
 
     /// One turn of the loop without the terminal: background messages, then the top screen's tick.
     pub fn tick(&mut self) {
-        self.app.ctx.pump();
-        if let Some(top) = self.app.stack.last_mut() {
-            let a = top.tick(&mut self.app.ctx);
-            self.app.apply(a);
-        }
+        self.app.turn();
         if !self.app.stack.is_empty() {
             self.frame();
         }
@@ -750,8 +746,8 @@ mod servers {
         h.key(KeyCode::Enter); // its dashboard again
         assert_eq!(h.depth(), 3);
         h.ctrl('c');
-        assert!(h.modal_open(), "ctrl+c in a dashboard asks before stopping");
-        h.key(KeyCode::Enter); // the default: no
+        assert!(h.modal_open() && h.draw().contains("1 server è attivo qui"), "ctrl+c quits here too: it asks first");
+        h.key(KeyCode::Esc); // stay
         assert!(h.app.ctx.servers[0].running() && h.depth() == 3);
         h.key(KeyCode::Esc);
         assert_eq!(h.depth(), 2, "esc goes back to the list");
@@ -1709,8 +1705,9 @@ mod last_flows {
         h.tick_until(|h| h.depth() == 1);
         let installed = format!("installata rel-b9999-{variant}");
         assert!(h.toasts().iter().any(|t| t.contains(&installed)), "{:?}", h.toasts());
-        h.select(&old.name).key(KeyCode::Char('x')).key(KeyCode::Char('s'));
-        assert!(!dir.exists());
+        // its row (marked ↩: the banner above names it too), whatever other tests installed meanwhile
+        h.select(&format!("{} ↩", old.name)).key(KeyCode::Char('x')).key(KeyCode::Char('s'));
+        assert!(!dir.exists(), "{:?}", h.toasts());
         // a source install rebuilt at another ref (it fails at the fetch: no network in the tests)
         let src = installs::new_source("src-update-test", "cpu", "master", vec![]).unwrap();
         h.app.apply(Act::Push(Box::new(crate::tui::installs::Build::update(src.clone()))));
@@ -1794,7 +1791,9 @@ mod interface {
         let mut h = with_server(Box::new(crate::tui::control::ControlRoom::new()), sleeper("Allarme", "", true));
         alerts::push("", "Allarme", "m1", Kind::Evicted { by: "m2".into() }, false);
         alerts::push("", "Altrove", "m1", Kind::PinReloaded, false); // not one of these servers
-        alerts::push("", "Allarme", "", Kind::Crashed { code: 1, error: String::new() }, false); // told by the restart
+        alerts::push("", "Allarme", "", Kind::Crashed { code: 1, error: String::new() }, false);
+        // its crash told by `restart_crashed` (a server started here): not twice
+        h.app.ctx.crash_told.push(("Allarme".into(), String::new()));
         h.tick();
         let t = h.toasts();
         assert!(t.iter().any(|t| t == "⚠ Allarme · m1: scaricato dal router per fare spazio a m2"), "{t:?}");
@@ -1813,7 +1812,7 @@ mod interface {
         assert!(h.modal_open(), "a running server: quitting asks first");
         let s = h.draw();
         assert!(s.contains("1 server è attivo qui") && s.contains("Quitter"), "{s}");
-        assert!(s.contains("fermali ed esci") && s.contains("lasciali attivi ed esci") && s.contains("annulla"));
+        assert!(s.contains("fermalo ed esci") && s.contains("lascialo attivo ed esci") && s.contains("annulla"), "{s}");
         h.key(KeyCode::Esc);
         assert_eq!(h.depth(), 1, "esc: stay");
         h.key(KeyCode::Char('q')); // the menu's own quit asks the same
@@ -1857,10 +1856,11 @@ mod interface {
         h.key(KeyCode::Char('d'));
         assert!(h.draw().contains("sessione"), "{}", h.draw());
         h.key(KeyCode::Char('d'));
-        // ctrl+c asks, and no is the default
+        // ctrl+c quits, as everywhere: first the question about the servers that would stop
         h.ctrl('c');
-        assert!(h.modal_open() && h.draw().contains("fermo Sleepy?"), "{}", h.draw());
-        h.key(KeyCode::Enter);
+        let s = h.draw();
+        assert!(h.modal_open() && s.contains("1 server è attivo qui") && s.contains("Sleepy"), "{s}");
+        h.key(KeyCode::Esc); // stay
         assert!(h.app.ctx.servers[0].running() && h.depth() == 2);
         // esc: back, running
         h.key(KeyCode::Esc);
@@ -2086,6 +2086,42 @@ mod interface {
     }
 
     #[test]
+    fn altgr_characters_are_typed_and_ctrl_shortcuts_still_work() {
+        // On Windows AltGr arrives as Ctrl+Alt: an Italian keyboard types [ ] @ # { } that way.
+        let altgr = |c| Ev::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        let ctrl = |c| Ev::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let key = |c: KeyCode| Ev::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        for c in ['[', ']', '@', '#', '{', '}', '€'] {
+            assert_eq!(super::widgets::key(&altgr(c)), Some(KeyCode::Char(c)), "{c}");
+        }
+        assert_eq!(super::widgets::key(&ctrl('u')), None, "ctrl+u is a shortcut, not a u");
+        assert!(is_ctrl_c(&ctrl('c')) && !is_ctrl_c(&altgr('c')));
+        let mut t = super::widgets::TextInput::new("");
+        for c in "a[b]@#{}".chars() {
+            t.on(&if c.is_ascii_alphabetic() { key(KeyCode::Char(c)) } else { altgr(c) });
+        }
+        assert_eq!(t.value, "a[b]@#{}");
+        assert!(
+            matches!(t.on(&ctrl('u')), Some(super::widgets::Edit::Changed)) && t.value.is_empty(),
+            "ctrl+u still clears"
+        );
+        assert!(t.on(&ctrl('x')).is_none() && t.value.is_empty(), "other ctrl keys type nothing");
+        // In a screen: a filter typed with AltGr reaches the text box
+        let dir = crate::common::logs();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("llama-test-altgr.log");
+        std::fs::write(&path, "riga [uno]\nriga due\n").unwrap();
+        let mut h = Harness::new(Box::new(crate::tui::logs::Viewer::new(path.clone())), ctx());
+        h.tick_until(|h| h.draw().contains("riga due"));
+        h.key(KeyCode::Char('/'));
+        h.app.event(Event::Key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL | KeyModifiers::ALT)));
+        h.key(KeyCode::Enter);
+        let s = h.draw();
+        assert!(s.contains("riga [uno]") && !s.contains("riga due"), "{s}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn the_log_viewer_filters_and_reads_again() {
         let dir = crate::common::logs();
         std::fs::create_dir_all(&dir).unwrap();
@@ -2186,6 +2222,41 @@ mod control_room {
         assert_eq!((s.dash.alias(), s.preset()), ("lungo-cr", "lungo"));
         let cmd = s.command().unwrap().join(" ");
         assert!(cmd.contains("-c 8192"), "the preset as saved now: {cmd}");
+        stop_all(&mut h);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_port_it_had_moved_to() {
+        let _servers = fake::shared_servers(); // its server starts before the harness
+        let (mut ctx, m) = super::servers::served("Porta-Q4_K_M.gguf", "porta-cr");
+        // the preset's port and the next one are taken: it starts on the third. Below the
+        // ephemeral ports, where the other tests' servers listen meanwhile.
+        let base = 20000 + (std::process::id() % 2000) as u16 * 4;
+        let (want, held) = (0..500u16)
+            .find_map(|n| {
+                let want = base + n * 4;
+                let a = std::net::TcpListener::bind(("127.0.0.1", want)).ok()?;
+                let b = std::net::TcpListener::bind(("127.0.0.1", want.checked_add(1)?)).ok()?;
+                std::net::TcpListener::bind(("127.0.0.1", want + 2)).ok()?;
+                Some((want, [a, b]))
+            })
+            .unwrap();
+        let mut p = preset::get_preset(&ctx.state, &m);
+        p.insert("port".into(), want.to_string());
+        preset::put_preset(&mut ctx.state, &m, &p).unwrap();
+        let launch = server::model_launch(&fake::install(), "b9999", &m, &p);
+        ctx.servers.push(server::Server::start(&launch, vec![]).unwrap());
+        let port = |h: &Harness| h.app.ctx.servers[0].dash.info.endpoint.rsplit(':').next().unwrap().to_string();
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        assert_eq!(port(&h), (want + 2).to_string());
+        h.tick_until(|h| state_of(h, "porta-cr") == Some(IState::Ready));
+        // the one in between is free again, the preset's port still taken: the restart stays put
+        let [_still, between] = held;
+        drop(between);
+        let (pid, id) = (h.app.ctx.servers[0].pid, h.app.ctx.servers[0].id);
+        h.app.ctx.restart(id).unwrap();
+        h.tick_until(|h| h.app.ctx.servers.first().is_some_and(|s| s.pid != pid && s.running()));
+        assert_eq!(port(&h), (want + 2).to_string(), "{:?}", h.toasts());
         stop_all(&mut h);
     }
 
@@ -2301,14 +2372,19 @@ mod control_room {
         // stop one, clear it, then stop all
         h.key(KeyCode::End);
         h.key(KeyCode::Char('s'));
-        assert!(h.modal_open() && h.draw().contains("fermo solo-cr?"), "{}", h.draw());
+        let s = h.draw();
+        assert!(h.modal_open() && s.contains("fermo solo-cr?") && !s.contains("si scaricano"), "router words: {s}");
         h.key(KeyCode::Char('s'));
         h.tick_until(|h| !h.app.ctx.servers[solo(h)].running());
+        // a stop asked for isn't a crash (on Windows it is a kill: code 1)
+        h.tick_until(|h| item(h, "solo-cr").is_some_and(|i| matches!(i.state, IState::Ended { .. })));
+        let s = h.draw();
+        assert!(s.contains("■ fermato") && s.contains("fermato su richiesta") && !s.contains("terminato ("), "{s}");
         h.key(KeyCode::Char('x'));
         assert_eq!(h.app.ctx.servers.len(), 1);
         h.key(KeyCode::Char('S'));
         let s = h.draw();
-        assert!(h.modal_open() && s.contains("fermo tutti i 1 server?") && s.contains("squadra-cr"), "{s}");
+        assert!(h.modal_open() && s.contains("fermo squadra-cr?") && s.contains("si scaricano"), "{s}");
         h.key(KeyCode::Char('s'));
         h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
         stop_all(&mut h);
@@ -2388,6 +2464,234 @@ mod control_room {
         let depth = h.depth();
         h.key(KeyCode::End).key(KeyCode::Enter); // cancel
         assert_eq!((h.depth(), h.app.ctx.servers.len()), (depth, n), "nothing started");
+        stop_all(&mut h);
+    }
+
+    // -- the review's fixes (review-r3-tui-live.md) ------------------------------------------------
+
+    fn kill_hard(pid: u32) {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
+    }
+
+    /// R3-1: a server adopted from run/ (the CLI's, a service's, an earlier Corral's) that dies
+    /// without anyone asking: a toast, not only a line in the alerts.
+    #[test]
+    fn an_adopted_servers_crash_is_told() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Adopted-Q4_K_M.gguf", "adopted-cr");
+        start_single(&mut ctx, &m);
+        let mut original = ctx.servers.pop().unwrap();
+        original.set_keep(true);
+        let pid = original.pid;
+        let found: Vec<server::Server> = server::adopt_new(&[]).into_iter().filter(|s| s.pid == pid).collect();
+        assert_eq!(found.len(), 1, "the next Corral adopts it");
+        drop(original); // kept: it keeps running
+        ctx.servers.extend(found);
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| h.app.ctx.servers[0].dash.m.health == "ok");
+        kill_hard(pid);
+        h.tick_until(|h| !h.app.ctx.servers[0].running());
+        h.tick_until(|h| h.toasts().iter().any(|t| t.contains("adopted-cr si è fermato")));
+        stop_all(&mut h);
+    }
+
+    /// R3-2: the slots of the model selected in the room are read only while the room is on top:
+    /// a right click out of it stops them too, and a second room on the stack doesn't confuse the
+    /// first one.
+    #[test]
+    fn the_watched_slots_follow_the_room_on_top() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, _m) = super::servers::served("Watch-Q4_K_M.gguf", "watch-cr");
+        profile(&mut ctx, "guarda-cr");
+        start_router(&mut ctx, "guarda-cr");
+        let mut h = Harness::new(Box::new(crate::tui::menu::Menu::new()), ctx);
+        h.app.apply(Act::Push(Box::new(ControlRoom::new())));
+        h.tick_until(|h| state_of(h, "/alpha") == Some(IState::Ready));
+        h.key(KeyCode::Down);
+        h.tick_until(|h| item(h, "/alpha").is_some_and(|i| !i.ctx.is_empty()));
+        // out with a right click: no longer read
+        h.right_click();
+        assert_eq!(h.depth(), 1);
+        h.tick_until(|h| item(h, "/alpha").is_some_and(|i| i.ctx.is_empty()));
+        // two rooms: the one on top leaves, the one below reads its model's slots again
+        h.app.apply(Act::Push(Box::new(ControlRoom::new())));
+        h.key(KeyCode::Down);
+        h.tick_until(|h| item(h, "/alpha").is_some_and(|i| !i.ctx.is_empty()));
+        h.app.apply(Act::Push(Box::new(ControlRoom::new())));
+        h.key(KeyCode::Down);
+        h.tick();
+        h.key(KeyCode::Esc);
+        assert_eq!(h.depth(), 2);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            h.tick();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(item(&h, "/alpha").is_some_and(|i| !i.ctx.is_empty()), "the room below watches again");
+        stop_all(&mut h);
+    }
+
+    /// R3-3: Ctrl+C means quit on a dashboard too; its ? window says it once.
+    #[test]
+    fn ctrl_c_quits_from_a_dashboard_and_the_keys_say_so_once() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Keys-Q4_K_M.gguf", "keys-cr");
+        start_single(&mut ctx, &m);
+        let live = crate::tui::dashboard::Live::of(&ctx.servers[0]);
+        let mut h = Harness::new(Box::new(live), ctx);
+        h.key(KeyCode::Char('?'));
+        let s = h.draw();
+        assert_eq!(s.matches("ctrl+c").count(), 1, "{s}");
+        assert!(s.contains("esci da Corral") && !s.contains("ferma il server (chiede)"), "{s}");
+        assert!(s.contains("col preset con cui girava"), "a restart keeps the preset it ran: {s}");
+        h.key(KeyCode::Enter);
+        h.ctrl('c');
+        assert!(h.modal_open() && h.draw().contains("1 server è attivo qui"), "{}", h.draw());
+        h.key(KeyCode::Home).key(KeyCode::Enter); // stop it and quit
+        assert_eq!(h.depth(), 0);
+        stop_all(&mut h);
+    }
+
+    /// R3-4: while the planner's unloads run, the model keys wait: their answer isn't lost, and
+    /// the start follows them, not another request.
+    #[test]
+    fn one_router_request_at_a_time() {
+        use crate::fleet::planner::Verdict;
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Follow-Q4_K_M.gguf", "follow-cr");
+        profile(&mut ctx, "uno-cr");
+        start_router(&mut ctx, "uno-cr");
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| state_of(h, "/alpha") == Some(IState::Ready));
+        let alpha = item(&h, "/alpha").unwrap().key;
+        let start = Start { model: m.clone(), preset: crate::common::DEFAULT_PRESET.into() };
+        h.app.apply(Act::Push(Box::new(ControlRoom::deciding(start, Verdict::AfterUnloading { unload: vec![alpha] }))));
+        h.tick();
+        h.key(KeyCode::Enter); // make room: alpha unloads, then the model starts
+        h.key(KeyCode::Home).key(KeyCode::Down).key(KeyCode::Down).key(KeyCode::Char('l')); // beta, before the answer
+        assert!(h.toasts().iter().any(|t| t.contains("attendi")), "{:?}", h.toasts());
+        h.tick_until(|h| h.depth() == 3);
+        assert!(h.toasts().iter().any(|t| t.contains("scaricati alpha")), "{:?}", h.toasts());
+        stop_all(&mut h);
+    }
+
+    /// R3-6: numbers and labels as they read: "1 server · 1 modello attivo", "parameters" apart
+    /// from its value.
+    #[test]
+    fn counts_and_labels_read_right() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Words-Q4_K_M.gguf", "words-cr");
+        start_single(&mut ctx, &m);
+        let live = crate::tui::dashboard::Live::of(&ctx.servers[0]);
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| state_of(h, "words-cr") == Some(IState::Ready));
+        assert!(h.draw().contains("1 server · 1 modello attivo"), "{}", h.draw());
+        h.app.apply(Act::Push(Box::new(live)));
+        crate::lang::ENGLISH_HERE.with(|english| english.set(true));
+        let s = h.draw();
+        crate::lang::ENGLISH_HERE.with(|english| english.set(false));
+        assert!(s.contains("parameters ngl"), "{s}");
+        stop_all(&mut h);
+    }
+
+    /// R3-8: k on a server another running Corral started: it stops with that one, not with this.
+    #[test]
+    fn keep_off_on_another_corrals_server_says_whose_quit_stops_it() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Theirs-Q4_K_M.gguf", "theirs-cr");
+        start_single(&mut ctx, &m);
+        let mut original = ctx.servers.pop().unwrap();
+        original.set_keep(true);
+        let pid = original.pid;
+        // its owner: another process that runs (here the server itself stands in for that Corral)
+        let path = server::run_dir().join(format!("{pid}.json"));
+        let mut run: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        run["owner"] = pid.into();
+        run["owner_mark"] = 0.into();
+        std::fs::write(&path, run.to_string()).unwrap();
+        let found: Vec<server::Server> = server::adopt_new(&[]).into_iter().filter(|s| s.pid == pid).collect();
+        drop(original);
+        ctx.servers.extend(found);
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| state_of(h, "theirs-cr") == Some(IState::Ready));
+        h.key(KeyCode::Char('k'));
+        assert!(!h.app.ctx.servers[0].keep && !h.app.ctx.servers[0].stops_on_quit());
+        assert!(h.toasts().iter().any(|t| t.contains("del Corral che l'ha avviato")), "{:?}", h.toasts());
+        stop_all(&mut h);
+    }
+
+    /// R3-9: quitting stops the servers side by side, not one after the other.
+    #[test]
+    fn quitting_stops_the_servers_side_by_side() {
+        let _servers = fake::shared_servers();
+        // processes slow to end on the graceful stop (unix: they ignore SIGINT, so each one takes
+        // the whole grace; Windows stops with a kill)
+        #[cfg(windows)]
+        let cmd = ["powershell.exe", "-NoProfile", "-Command", "Start-Sleep 60; #"];
+        #[cfg(unix)]
+        let cmd = ["sh", "-c", "trap '' INT; sleep 60"];
+        let servers: Vec<Server> = (0..3)
+            .map(|n| {
+                let info = crate::dashboard::Info { alias: format!("slow-{n}"), ..Default::default() };
+                let launch = server::Launch {
+                    cmd: cmd.iter().map(|s| s.to_string()).collect(),
+                    env: vec![],
+                    info,
+                    notes: vec![],
+                };
+                Server::start(&launch, vec![]).unwrap()
+            })
+            .collect();
+        let pids: Vec<u32> = servers.iter().map(|s| s.pid).collect();
+        assert!(servers.iter().all(|s| s.stops_on_quit()));
+        let t0 = Instant::now();
+        crate::tui::stop_servers(servers);
+        let took = t0.elapsed();
+        assert!(pids.iter().all(|&p| !crate::common::pid_alive(p)), "all stopped");
+        assert!(took < Duration::from_secs(9), "one after the other would take 3 graces: {took:?}");
+    }
+
+    /// R1-10: no GPU memory to read (no GPU in the fleet) on a GPU build: the planner doesn't
+    /// compare a GPU's need with the free RAM, llama.cpp's --fit decides; on a CPU build it does.
+    #[test]
+    fn no_readable_gpu_memory_lets_fit_decide() {
+        use crate::fleet::planner::Need;
+        use crate::tui::control::Estimate;
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Blind-Q4_K_M.gguf", "blind-cr");
+        ctx.hw.devs.clear(); // nothing reads the GPU (AMD or Intel through Vulkan)
+        ctx.hw.ram = 1 << 30;
+        let need = || Need {
+            per_dev: std::collections::BTreeMap::from([(fleet::Dev::Gpus, 64u64 << 30)]),
+            source: fleet::MemSource::Estimated,
+            split: false,
+        };
+        let estimate = || Estimate {
+            start: Start { model: m.clone(), preset: crate::common::DEFAULT_PRESET.into() },
+            need: Some(need()),
+            lighter: vec![],
+        };
+        // a CPU build: the model goes to the RAM, which is short
+        let mut cpu = ctx;
+        let mut inst = cpu.hw.inst.clone().unwrap();
+        inst.backend = "cpu".into();
+        cpu.hw.inst = Some(inst.clone());
+        let mut h = Harness::new(Box::new(ControlRoom::new()), cpu);
+        let mut room = ControlRoom::new();
+        room.planned(&mut h.app.ctx, estimate());
+        assert!(h.modal_open() && h.draw().contains("memoria insufficiente"), "{}", h.draw());
+        h.key(KeyCode::Esc);
+        // a GPU build whose GPU nobody reads: started, and the toast says why
+        inst.backend = "vulkan".into();
+        h.app.ctx.hw.inst = Some(inst);
+        let a = room.planned(&mut h.app.ctx, estimate());
+        h.app.apply(a);
+        assert!(!h.modal_open(), "{}", h.draw());
+        assert!(h.toasts().iter().any(|t| t.contains("decide --fit")), "{:?}", h.toasts());
+        assert_eq!(h.app.ctx.servers.len(), 1, "started");
         stop_all(&mut h);
     }
 }

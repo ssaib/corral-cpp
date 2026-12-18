@@ -985,8 +985,10 @@ pub struct RouterLive {
     list: List,
     job: Option<Task<Result<String, String>>>,
     target: String, // the model the open unload question is about
-    /// (id, usage) of this computer's profile: read once (the presets come from the disk)
+    /// (id, usage) of this computer's profile: read in the background (the presets come from the
+    /// disk); None = not read yet
     profile: Option<Vec<(String, String)>>,
+    profile_task: Option<Task<Vec<(String, String)>>>,
 }
 
 impl RouterLive {
@@ -1004,7 +1006,7 @@ impl RouterLive {
         // only enter loads or unloads: a digit or a second click on a row just selects it
         let mut list = List::new(0);
         list.enter_only = true;
-        Self { view, list, job: None, target: String::new(), profile: None }
+        Self { view, list, job: None, target: String::new(), profile: None, profile_task: None }
     }
 
     /// (id, state, usage) of each model: the profile's order, then any other the router lists.
@@ -1013,7 +1015,12 @@ impl RouterLive {
         let profile: Vec<(String, String)> = match (s.host(), &self.profile) {
             (Some(_), _) => s.served().iter().map(|m| (m.id.clone(), m.usage.clone())).collect(),
             (None, Some(p)) => p.clone(),
-            (None, None) => Self::profile(ctx, s),
+            // until the presets are read: the ids, their use not known yet
+            (None, None) => ctx
+                .state
+                .routers
+                .get(s.dash.alias())
+                .map_or(vec![], |p| p.models.iter().map(|e| (e.id.clone(), String::new())).collect()),
         };
         let up = s.running(); // down: the last poll's states no longer hold
         let st_of = |id: &str| s.dash.m.models.iter().find(|m| m.id == id).filter(|_| up);
@@ -1034,9 +1041,10 @@ impl RouterLive {
         out
     }
 
-    fn profile(ctx: &Ctx, s: &Server) -> Vec<(String, String)> {
-        let prof = ctx.state.routers.get(s.dash.alias()).cloned().unwrap_or_default();
-        let usage = |e: &Entry| router::entry_preset(&ctx.state, e)["usage"].clone();
+    /// (id, usage) of profile `name`'s models: their presets read the disk (in a task).
+    fn profile(state: &State, name: &str) -> Vec<(String, String)> {
+        let prof = state.routers.get(name).cloned().unwrap_or_default();
+        let usage = |e: &Entry| router::entry_preset(state, e)["usage"].clone();
         prof.models.iter().map(|e| (e.id.clone(), usage(e))).collect()
     }
 
@@ -1084,9 +1092,6 @@ impl Screen for RouterLive {
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         let Some(s) = self.view.server(ctx) else { return };
-        if self.profile.is_none() && s.host().is_none() {
-            self.profile = Some(Self::profile(ctx, s)); // once: it reads the presets from the disk
-        }
         let d = &s.dash;
         let rows = self.rows(ctx, s);
         let list_h = (rows.len() as u16 + 4).clamp(5, 12);
@@ -1247,7 +1252,8 @@ impl Screen for RouterLive {
         let (base, api_key) = (s.base.clone(), s.api_key.clone());
         match key(ev) {
             Some(KeyCode::Char('t')) if running => match cur {
-                Some((id, _, usage)) if usage == "chat" => ctx.ask(
+                // "": its use isn't read yet, chat is the common one
+                Some((id, _, usage)) if usage == "chat" || usage.is_empty() => ctx.ask(
                     "prompt",
                     Modal::prompt(
                         &trf!("test prompt · {id}", "prompt di prova · {id}"),
@@ -1276,10 +1282,20 @@ impl Screen for RouterLive {
     }
 
     fn resume(&mut self, _ctx: &mut Ctx) {
-        self.profile = None; // its presets may have changed meanwhile
+        (self.profile, self.profile_task) = (None, None); // its presets may have changed meanwhile
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if let Some(p) = answer(&mut self.profile_task) {
+            self.profile = Some(p);
+        }
+        if self.profile.is_none()
+            && self.profile_task.is_none()
+            && let Some(s) = self.view.server(ctx).filter(|s| s.host().is_none())
+        {
+            let (state, name) = (ctx.state.clone(), s.dash.alias().to_string());
+            self.profile_task = Some(Task::once(move || Self::profile(&state, &name)));
+        }
         match answer(&mut self.job) {
             Some(Ok(m)) => ctx.toast(format!("✓ {m}"), OK),
             Some(Err(e)) => ctx.error(e),

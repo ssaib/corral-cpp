@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -117,15 +117,24 @@ pub fn wheel(ev: &Ev) -> Option<(i32, Position)> {
     }
 }
 
-/// Ctrl+C.
+/// Ctrl+C (not Ctrl+Alt+C: on Windows that is AltGr, see `typed`).
 pub fn is_ctrl_c(ev: &Ev) -> bool {
-    matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+    matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+        && !k.modifiers.contains(KeyModifiers::ALT))
 }
 
-/// Plain key press (no Ctrl/Alt).
+/// A key without Ctrl/Alt, or a character typed with AltGr: on Windows AltGr arrives as Ctrl+Alt,
+/// and it is how an Italian keyboard types `[ ] @ # { }`. Ctrl+letter alone stays a shortcut.
+fn typed(k: &KeyEvent) -> bool {
+    let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    !k.modifiers.intersects(ctrl_alt)
+        || k.modifiers.contains(ctrl_alt) && matches!(k.code, KeyCode::Char(c) if !c.is_control())
+}
+
+/// Plain key press (no Ctrl/Alt; AltGr characters count as plain).
 pub fn key(ev: &Ev) -> Option<KeyCode> {
     match ev {
-        Ev::Key(k) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(k.code),
+        Ev::Key(k) if typed(k) => Some(k.code),
         _ => None,
     }
 }
@@ -486,7 +495,7 @@ impl TextInput {
         }
         let Ev::Key(k) = ev else { return None };
         let n = self.value.chars().count();
-        if k.modifiers.contains(KeyModifiers::CONTROL) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && !typed(k) {
             return match k.code {
                 KeyCode::Char('u') => {
                     self.value.clear();

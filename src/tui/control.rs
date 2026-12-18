@@ -23,6 +23,7 @@ use super::dashboard::{Test, copy, log_line, quit_note, screen_of, spark, tone_c
 use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, answer, config};
 use crate::common::*;
+use crate::dashboard::Tone;
 use crate::fleet::history::{self, Span as HSpan, Summary};
 use crate::fleet::planner::{self, Need, Verdict};
 use crate::fleet::{self, Dev, Device, Fleet, Item, Kind, MemSource, State as IState, alerts};
@@ -92,10 +93,10 @@ pub struct ControlRoom {
     /// generation speed per item key, one sample a second
     rates: BTreeMap<String, VecDeque<f64>>,
     sampled: Option<Instant>,
-    /// (server id, model id) whose slots its router reads for us
-    watched: Option<(u64, String)>,
-    /// (profile, model id) -> its GPUs, from its preset (read on open: presets may read the disk)
+    /// (profile, model id) -> its GPUs, from its preset (read in the background: presets read
+    /// the disk); None = to read again
     gpus: Option<BTreeMap<(String, String), String>>,
+    gpus_task: Option<Task<BTreeMap<(String, String), String>>>,
     /// a test prompt and its server's id, shown in the bottom pane
     test: Option<(u64, Test)>,
 }
@@ -128,8 +129,8 @@ impl ControlRoom {
             history_at: None,
             rates: BTreeMap::new(),
             sampled: None,
-            watched: None,
             gpus: None,
+            gpus_task: None,
             test: None,
         }
     }
@@ -188,12 +189,12 @@ impl ControlRoom {
         ctx.servers.iter().find(|s| s.id == i.server_id)
     }
 
-    /// The GPUs of every model of every profile, from their presets.
-    fn read_gpus(ctx: &Ctx) -> BTreeMap<(String, String), String> {
+    /// The GPUs of every model of every profile, from their presets (they read the disk: in a task).
+    fn read_gpus(state: &State) -> BTreeMap<(String, String), String> {
         let mut out = BTreeMap::new();
-        for (name, prof) in &ctx.state.routers {
+        for (name, prof) in &state.routers {
             for e in &prof.models {
-                if let Some((dev, ts)) = router::model_gpu(&ctx.state, prof, &e.id)
+                if let Some((dev, ts)) = router::model_gpu(state, prof, &e.id)
                     && !dev.is_empty()
                 {
                     let ts = if ts.is_empty() { String::new() } else { format!(" {ts}") };
@@ -234,9 +235,17 @@ impl ControlRoom {
             left.push(sp(format!(" · {}", i.backend), st(DIM)));
             left.push(sp("   ", st(FG)));
         }
-        left.push(sp(trf!("{} servers", "{} server", f.servers), st(FG)));
+        let servers = match f.servers {
+            1 => tr!("1 server", "1 server").to_string(),
+            n => trf!("{n} servers", "{n} server"),
+        };
+        left.push(sp(servers, st(FG)));
         left.push(sp(" · ", st(FAINT)));
-        left.push(sp(trf!("{} models up", "{} modelli attivi", f.models_up), st(FG)));
+        let up = match f.models_up {
+            1 => tr!("1 model up", "1 modello attivo").to_string(),
+            n => trf!("{n} models up", "{n} modelli attivi"),
+        };
+        left.push(sp(up, st(FG)));
         left.push(sp(" · ", st(FAINT)));
         let q = f.queued;
         left.push(sp(trf!("{q} queued", "{q} in coda"), if q > 0 { bold(WARN) } else { st(FG) }));
@@ -289,8 +298,7 @@ impl ControlRoom {
                 if !wide && !i.host.is_empty() && i.kind != Kind::Model {
                     name[0].content = format!("{} @{}", name[0].content, i.host).into();
                 }
-                let state =
-                    sp(format!("{} {}", state_mark(&i.state), state_text(&i.state)), bold(tone_color(i.state.tone())));
+                let state = state_span(i, ctx, true);
                 let rate = self.rates.get(&i.key);
                 let speed = match i.gen_tps.now {
                     Some(v) if wide => {
@@ -361,7 +369,7 @@ impl ControlRoom {
                 } else {
                     [area, Rect::default()]
                 };
-                let detail = self.detail(f, i);
+                let detail = self.detail(f, i, ctx);
                 let title = trf!("{} · details", "{} · dettagli", i.name);
                 frame.render_widget(Paragraph::new(detail).block(panel(&title, SIDE)), left);
                 if wide && let Some(s) = Self::server(ctx, i) {
@@ -371,12 +379,12 @@ impl ControlRoom {
         }
     }
 
-    fn detail(&self, f: &Fleet, i: &Item) -> Vec<Line<'static>> {
+    fn detail(&self, f: &Fleet, i: &Item, ctx: &Ctx) -> Vec<Line<'static>> {
         let k = |s: &str| sp(format!("{s:<10}"), st(DIM));
         let na = || tr!("n/a", "n/d").to_string();
         let mut t = vec![Line::from(vec![
             k(tr!("state", "stato")),
-            sp(format!("{} {}", state_mark(&i.state), i.state.label()), bold(tone_color(i.state.tone()))),
+            state_span(i, ctx, false),
             sp(if i.host.is_empty() { String::new() } else { trf!(" · on {}", " · su {}", i.host) }, st(CYAN)),
         ])];
         let file = if i.file.is_empty() { na() } else { fname(&i.file).to_string() };
@@ -489,8 +497,23 @@ impl ControlRoom {
 
     // -- the actions ---------------------------------------------------------------------------
 
+    /// A request to a router is under way (says so): one at a time, so that its answer, and the
+    /// start that may follow it (the planner's), aren't lost.
+    fn busy(&self, ctx: &mut Ctx) -> bool {
+        if self.job.is_some() {
+            ctx.toast(
+                tr!("wait: a request to the router is under way", "attendi: è in corso una richiesta al router"),
+                WARN,
+            );
+        }
+        self.job.is_some()
+    }
+
     /// Load or unload router model `i` (`load`), or restart it (`None`: unload, then load).
-    fn model_job(&mut self, ctx: &Ctx, i: &Item, load: Option<bool>) {
+    fn model_job(&mut self, ctx: &mut Ctx, i: &Item, load: Option<bool>) {
+        if self.busy(ctx) {
+            return;
+        }
         let Some(s) = Self::server(ctx, i) else { return };
         let (c, id) = (s.control(), i.model_id.clone());
         self.job = Some(Task::once(move || match load {
@@ -516,8 +539,10 @@ impl ControlRoom {
     fn ask_stop(&mut self, ctx: &mut Ctx, id: u64) {
         let Some(s) = ctx.servers.iter().find(|s| s.id == id) else { return };
         self.target = id.to_string();
-        let q = if s.stops == 0 {
+        let q = if s.stops == 0 && s.dash.is_router() {
             trf!("stop {}? (its models unload)", "fermo {}? (i suoi modelli si scaricano)", s.dash.alias())
+        } else if s.stops == 0 {
+            trf!("stop {}?", "fermo {}?", s.dash.alias())
         } else {
             trf!("kill {}? (it isn't stopping)", "uccido {}? (non si sta fermando)", s.dash.alias())
         };
@@ -540,9 +565,14 @@ impl ControlRoom {
                 ])
             })
             .collect();
-        body.push(Line::default());
-        body.push(Line::from(sp(tr!("their models unload", "i loro modelli si scaricano"), st(DIM))));
-        let title = trf!("stop all {} servers?", "fermo tutti i {} server?", up.len());
+        if up.iter().any(|s| s.dash.is_router()) {
+            body.push(Line::default());
+            body.push(Line::from(sp(tr!("their models unload", "i loro modelli si scaricano"), st(DIM))));
+        }
+        let title = match up.len() {
+            1 => trf!("stop {}?", "fermo {}?", up[0].dash.alias()),
+            n => trf!("stop all {n} servers?", "fermo tutti i {n} server?"),
+        };
         ctx.ask("stop-all", Modal::confirm(&title, body, false));
     }
 
@@ -619,7 +649,7 @@ impl ControlRoom {
         match router::set_model_gpu(&mut ctx.state, &prof, &i.model_id, device, &ts) {
             Ok(name) => {
                 ctx.save();
-                self.gpus = Some(Self::read_gpus(ctx));
+                (self.gpus, self.gpus_task) = (None, None); // read again
                 let on =
                     if device.is_empty() { tr!("any GPU", "qualsiasi GPU").to_string() } else { device.to_string() };
                 ctx.toast(
@@ -712,6 +742,19 @@ impl ControlRoom {
             return self.launch(ctx, e.start);
         };
         let no_gpus = !f.devices.iter().any(|d| matches!(d.dev, Some(Dev::Gpu(_))));
+        let cpu = ctx.hw.inst.as_ref().is_some_and(|i| i.backend.eq_ignore_ascii_case("cpu"));
+        if no_gpus && !cpu && need.per_dev.keys().any(|d| *d != Dev::Ram) {
+            // a GPU whose free memory nothing reads (AMD or Intel through Vulkan, say): comparing
+            // its need with the free RAM would say nonsense
+            ctx.toast(
+                tr!(
+                    "the GPU's free memory can't be read here: llama.cpp's --fit decides what fits",
+                    "la memoria libera della GPU qui non si legge: decide --fit di llama.cpp cosa ci sta"
+                ),
+                WARN,
+            );
+            return self.launch(ctx, e.start);
+        }
         let on_ram = |mut n: Need| {
             if no_gpus && let Some(b) = n.per_dev.remove(&Dev::Gpus) {
                 *n.per_dev.entry(Dev::Ram).or_default() += b; // a computer without GPUs: all in RAM
@@ -799,6 +842,9 @@ impl ControlRoom {
     fn make_room(&mut self, ctx: &mut Ctx, keys: &[String], start: Start) -> Act {
         if keys.is_empty() {
             return self.launch(ctx, start);
+        }
+        if self.busy(ctx) {
+            return Act::None;
         }
         let f = Self::fleet(ctx);
         let jobs: Vec<(crate::server::ModelControl, String)> = keys
@@ -1015,8 +1061,8 @@ impl ControlRoom {
             KeyCode::Char('r') => {
                 self.target = sid.to_string();
                 let q = trf!(
-                    "restart {alias} with its saved preset? (requests in progress are cut)",
-                    "riavvio {alias} col preset salvato? (le richieste in corso si interrompono)"
+                    "restart {alias} with the preset it ran, as saved now? (requests in progress are cut)",
+                    "riavvio {alias} col preset con cui girava, com'è salvato ora? (le richieste in corso si interrompono)"
                 );
                 ctx.ask("restart", Modal::ask(&q, false));
             }
@@ -1040,8 +1086,14 @@ impl ControlRoom {
                     s.set_keep(!s.keep);
                     let msg = if s.keep {
                         trf!("{alias} stays running when Corral quits", "{alias} resta attivo all'uscita di Corral")
-                    } else {
+                    } else if s.stops_on_quit() {
                         trf!("{alias} stops when Corral quits", "{alias} si ferma all'uscita di Corral")
+                    } else {
+                        // another Corral, still running, started it: it stops with that one
+                        trf!(
+                            "{alias} stops when the Corral that started it quits",
+                            "{alias} si ferma all'uscita del Corral che l'ha avviato"
+                        )
                     };
                     ctx.toast(msg, OK);
                 }
@@ -1091,15 +1143,6 @@ impl ControlRoom {
         }
         Act::None
     }
-
-    /// Stop reading the slots of the model watched for us.
-    fn unwatch(&mut self, ctx: &Ctx) {
-        if let Some((id, _)) = self.watched.take()
-            && let Some(s) = ctx.servers.iter().find(|s| s.id == id)
-        {
-            s.watch_model(None);
-        }
-    }
 }
 
 // -- pieces ----------------------------------------------------------------------------------------
@@ -1115,6 +1158,21 @@ fn state_mark(s: &IState) -> &'static str {
         IState::Ended { .. } => "■",
         IState::Lost => "⚠",
     }
+}
+
+/// Its state as the room shows it (`short`: the tree's narrow column). A server that ended
+/// because a stop was asked reads as stopped, not as a crash: on Windows a stop is a kill, and
+/// its exit code says 1.
+fn state_span(i: &Item, ctx: &Ctx, short: bool) -> Span<'static> {
+    let asked = matches!(i.state, IState::Ended { .. })
+        && i.kind != Kind::Model
+        && ctx.servers.iter().any(|s| s.id == i.server_id && s.stop_was_asked());
+    if asked {
+        let text = if short { tr!("stopped", "fermato") } else { tr!("stopped on request", "fermato su richiesta") };
+        return sp(format!("■ {text}"), bold(tone_color(Tone::Info)));
+    }
+    let text = if short { state_text(&i.state) } else { i.state.label() };
+    sp(format!("{} {}", state_mark(&i.state), text), bold(tone_color(i.state.tone())))
 }
 
 /// A state in a few words: the tree's column is narrow.
@@ -1378,9 +1436,6 @@ impl Screen for ControlRoom {
     }
 
     fn draw(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        if self.gpus.is_none() {
-            self.gpus = Some(Self::read_gpus(ctx)); // once: presets may read the disk
-        }
         let f = Self::fleet(ctx);
         self.follow(&f);
         let mem_h = f.devices.len() as u16 + 2;
@@ -1456,13 +1511,29 @@ impl Screen for ControlRoom {
         }
         let Some(code) = key(ev) else { return Act::Pass };
         if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
-            self.unwatch(ctx);
             return Act::Pass;
         }
         self.key(code, ctx)
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        {
+            let f = Self::fleet(ctx);
+            // the selected router model's slots: read for us while it's selected and the room on top
+            let want = self
+                .selected(&f)
+                .filter(|i| i.kind == Kind::Model && i.host.is_empty())
+                .map(|i| (i.server_id, i.model_id.clone()));
+            ctx.watch(want);
+            // the models' GPUs from their presets, read again after a change (or back from a screen)
+            if let Some(g) = answer(&mut self.gpus_task) {
+                self.gpus = Some(g);
+            }
+            if self.gpus.is_none() && self.gpus_task.is_none() {
+                let state = ctx.state.clone();
+                self.gpus_task = Some(Task::once(move || Self::read_gpus(&state)));
+            }
+        }
         if let Some((_, t)) = self.test.as_mut() {
             t.poll();
         }
@@ -1516,20 +1587,6 @@ impl Screen for ControlRoom {
             }
             self.rates.retain(|k, _| f.get(k).is_some());
         }
-        // the selected router model's slots: read for us while it's selected
-        let want = self
-            .selected(&f)
-            .filter(|i| i.kind == Kind::Model && i.host.is_empty())
-            .map(|i| (i.server_id, i.model_id.clone()));
-        if want != self.watched {
-            self.unwatch(ctx);
-            if let Some((id, model)) = &want
-                && let Some(s) = ctx.servers.iter().find(|s| s.id == *id)
-            {
-                s.watch_model(Some(model.clone()));
-            }
-            self.watched = want;
-        }
         if let Some((id, _)) = &self.test
             && !ctx.servers.iter().any(|s| s.id == *id)
         {
@@ -1539,7 +1596,7 @@ impl Screen for ControlRoom {
     }
 
     fn resume(&mut self, _ctx: &mut Ctx) {
-        self.gpus = None; // presets and profiles may have changed meanwhile
+        (self.gpus, self.gpus_task) = (None, None); // presets and profiles may have changed meanwhile
     }
 }
 

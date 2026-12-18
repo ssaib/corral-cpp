@@ -344,7 +344,8 @@ impl Dashboard {
     /// The compact view: what the panels say, in three lines (d shows them all).
     fn summary(&self) -> Vec<Line<'static>> {
         let (info, m) = (&self.info, &self.m);
-        let k = |s: &str| sp(format!("{s:<10}"), st(DIM));
+        // "parameters" takes 10 columns: one more keeps it apart from its value
+        let k = |s: &str| sp(format!("{s:<11}"), st(DIM));
         let mut model = vec![k(tr!("model", "modello")), sp(fname(&info.model).to_string(), bold(FG))];
         if !info.mmproj.is_empty() {
             model.push(sp(format!(" + {}", fname(&info.mmproj)), st(FG)));
