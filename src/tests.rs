@@ -937,7 +937,8 @@ mod multi {
         let v: serde_json::Value = serde_json::from_str(&oc).unwrap();
         let p = &v["providers"]["corral"];
         assert_eq!(p["settings"]["baseURL"], "http://127.0.0.1:8080/v1");
-        assert_eq!(p["models"]["worker"]["limit"]["context"], 65536);
+        // the worker's 64k are shared by its 4 slots: a request gets 16k
+        assert_eq!(p["models"]["worker"]["limit"]["context"], 16384);
         assert_eq!(p["models"]["planner"]["capabilities"]["tools"], true);
         assert!(p.get("env").is_none()); // no API key, no variable
         assert_eq!(v["model"], "corral/planner");
@@ -949,7 +950,46 @@ mod multi {
         assert!(py.contains("create_agent") && py.contains("Crew(") && !py.contains("embeddings"));
         let (_, _, env) = agent::render(3, &t);
         assert!(env.contains("OPENAI_BASE_URL") && env.contains("http://127.0.0.1:8080/v1"));
+        // the other clients
+        let (file, _, owui) = agent::render(4, &t);
+        assert_eq!(file, "openwebui.env");
+        assert!(owui.lines().any(|l| l == "OPENAI_API_BASE_URL=http://127.0.0.1:8080/v1"), "{owui}");
+        let (_, _, cont) = agent::render(5, &t);
+        for want in ["schema: v1", "provider: openai", "model: \"worker\"", "contextLength: 16384", "- tool_use"] {
+            assert!(cont.contains(want), "{want} in {cont}");
+        }
+        let (_, _, cline) = agent::render(6, &t);
+        assert!(cline.contains("OpenAI Compatible") && cline.contains("planner"), "{cline}");
+        let (_, _, aider) = agent::render(7, &t);
+        assert!(aider.contains("model: \"openai/planner\"") && aider.contains("weak-model: \"openai/worker\""));
+        // unified KV or auto slots: the whole context for each request
+        let p =
+            |np: &str, extra: &str| common::Preset::from([("np".into(), np.into()), ("extra".into(), extra.into())]);
+        assert_eq!(agent::slot_ctx(&p("4", ""), 65536), 16384);
+        assert_eq!(agent::slot_ctx(&p("4", "--kv-unified"), 65536), 65536);
+        assert_eq!(agent::slot_ctx(&p("-1", ""), 65536), 65536);
+        assert_eq!(agent::slot_ctx(&p("1", ""), 65536), 65536);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exported_scripts_quote_their_values() {
+        let t = agent::Target {
+            name: "a\nrm -rf ~".into(),
+            base: "http://127.0.0.1:8080".into(),
+            key: r#"k'$(x)"`y’z"#.into(),
+            models: vec![agent::Served { id: "m".into(), ctx: 4096, usage: "chat".into(), ..Default::default() }],
+        };
+        let sh = agent::env_script(&t, false);
+        assert!(sh.contains(r#"export OPENAI_API_KEY='k'\''$(x)"`y’z'"#), "{sh}");
+        assert!(!sh.lines().any(|l| l.starts_with("rm")), "a name can't break out of the comment: {sh}");
+        let ps = agent::env_script(&t, true);
+        assert!(ps.contains(r#"$env:OPENAI_API_KEY = 'k''$(x)"`y’’z'"#), "{ps}");
+        assert_eq!(agent::sh_quote(""), "''");
+        assert_eq!(agent::ps_quote("a'b"), "'a''b'");
+        // the YAML formats are valid YAML strings whatever the key holds
+        let (_, _, cont) = agent::render(5, &t);
+        assert!(cont.contains(r#"apiKey: "k'$(x)\"`y’z""#), "{cont}");
     }
 
     #[test]
@@ -1824,4 +1864,90 @@ fn toggles_explicit_when_the_build_lacks_the_other_side() {
     off.insert("jinja".into(), "off".into());
     assert_eq!(preset::args(&off, only, Some(&both)), ["--no-jinja"]);
     assert_eq!(preset::args(&off, only, Some(&only_on)), ["--kv-offload"], "no --no-jinja here: left out");
+}
+
+/// A GGUF header with `kvs` key/values written by `body`.
+fn gguf_bytes(kvs: u64, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(kvs.to_le_bytes());
+    body(&mut b);
+    b
+}
+
+fn gguf_str(b: &mut Vec<u8>, x: &str) {
+    b.extend((x.len() as u64).to_le_bytes());
+    b.extend(x.as_bytes());
+}
+
+#[test]
+fn gguf_crafted_headers_are_refused() {
+    // arrays of arrays nested 100k deep: refused, no stack overflow
+    let deep = gguf_bytes(2, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "llama");
+        gguf_str(b, "x.nested");
+        b.extend(9u32.to_le_bytes());
+        for _ in 0..100_000 {
+            b.extend(9u32.to_le_bytes()); // element type: array
+            b.extend(1u64.to_le_bytes());
+        }
+    });
+    assert!(preset::gguf_read(&mut &deep[..]).is_none());
+    // an array of strings claiming 2^60 elements: refused at once, not read until the end
+    let long = gguf_bytes(2, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "llama");
+        gguf_str(b, "x.tags");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((1u64 << 60).to_le_bytes());
+    });
+    assert!(preset::gguf_read(&mut &long[..]).is_none());
+    // a string claiming 2^40 bytes: no allocation
+    let big = gguf_bytes(1, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        b.extend((1u64 << 40).to_le_bytes());
+    });
+    assert!(preset::gguf_read(&mut &big[..]).is_none());
+}
+
+#[test]
+fn gguf_vocabulary() {
+    let b = gguf_bytes(6, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "qwen3");
+        gguf_str(b, "qwen3.block_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend(28u32.to_le_bytes());
+        gguf_str(b, "tokenizer.ggml.model");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "gpt2");
+        gguf_str(b, "tokenizer.ggml.pre");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "qwen2");
+        gguf_str(b, "tokenizer.ggml.token_type"); // i32 array, skipped
+        b.extend(9u32.to_le_bytes());
+        b.extend(5u32.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        b.extend([0u8; 12]);
+        gguf_str(b, "tokenizer.ggml.tokens");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        for t in ["a", "b", "<|im_end|>"] {
+            gguf_str(b, t);
+        }
+    });
+    let v = preset::gguf_vocab_read(&mut &b[..]).unwrap();
+    assert_eq!(
+        v,
+        preset::Vocab { arch: "qwen3".into(), model: "gpt2".into(), pre: "qwen2".into(), size: 3, layers: 28 }
+    );
+    assert_eq!(preset::gguf_read(&mut &b[..]).map(|g| g.layers), Some(28));
 }

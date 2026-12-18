@@ -729,6 +729,100 @@ pub fn gguf_info(p: &Path) -> Option<Gguf> {
 }
 
 pub fn gguf_read(r: &mut impl Read) -> Option<Gguf> {
+    let mut g = Gguf { arch: String::new(), layers: 0, experts: 0, ctx: 0 };
+    let key = |g: &Gguf, k: &str, what: &str| !g.arch.is_empty() && k.strip_prefix(g.arch.as_str()) == Some(what);
+    gguf_walk(r, &mut |m| match m {
+        Ask::Want(k, t) => {
+            (k == "general.architecture" && t == 8)
+                || (matches!(t, 4 | 5)
+                    && ["block_count", "expert_count", "context_length"].iter().any(|w| key(&g, k, &format!(".{w}"))))
+        }
+        Ask::Got(k, v) => {
+            match v {
+                Meta::Str(a) if k == "general.architecture" => g.arch = a,
+                Meta::Int(n) => {
+                    let n = u32::try_from(n).unwrap_or(0);
+                    if key(&g, k, ".block_count") {
+                        g.layers = n;
+                    } else if key(&g, k, ".expert_count") {
+                        g.experts = n;
+                    } else {
+                        g.ctx = n;
+                    }
+                }
+                _ => {}
+            }
+            g.layers > 0 && g.experts > 0 && g.ctx > 0 // all there: stop reading
+        }
+    })?;
+    (!g.arch.is_empty()).then_some(g)
+}
+
+/// What a draft model must share with the model it drafts for: the tokenizer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vocab {
+    pub arch: String,
+    /// tokenizer.ggml.model ("gpt2", "llama", …) and .pre (the pre-tokenizer, "qwen2", …)
+    pub model: String,
+    pub pre: String,
+    /// tokens in the vocabulary
+    pub size: u64,
+    pub layers: u32,
+}
+
+/// The tokenizer facts of a GGUF file (see `Vocab`); reads the header up to the token list.
+pub fn gguf_vocab(p: &Path) -> Option<Vocab> {
+    gguf_vocab_read(&mut io::BufReader::new(fs::File::open(p).ok()?))
+}
+
+pub fn gguf_vocab_read(r: &mut impl Read) -> Option<Vocab> {
+    let mut v = Vocab::default();
+    gguf_walk(r, &mut |m| match m {
+        Ask::Want(k, _) => {
+            matches!(
+                k,
+                "general.architecture" | "tokenizer.ggml.model" | "tokenizer.ggml.pre" | "tokenizer.ggml.tokens"
+            ) || (!v.arch.is_empty() && k.strip_prefix(v.arch.as_str()) == Some(".block_count"))
+        }
+        Ask::Got(k, m) => {
+            match (k, m) {
+                ("general.architecture", Meta::Str(s)) => v.arch = s,
+                ("tokenizer.ggml.model", Meta::Str(s)) => v.model = s,
+                ("tokenizer.ggml.pre", Meta::Str(s)) => v.pre = s,
+                ("tokenizer.ggml.tokens", Meta::Len(n)) => v.size = n,
+                (_, Meta::Int(n)) => v.layers = u32::try_from(n).unwrap_or(0),
+                _ => {}
+            }
+            v.size > 0 // the token list comes after the rest of the tokenizer's keys
+        }
+    })?;
+    (!v.arch.is_empty()).then_some(v)
+}
+
+/// A metadata value as far as Corral reads them: integers and booleans, strings, an array's length.
+#[derive(Debug, PartialEq)]
+enum Meta {
+    Int(i64),
+    Str(String),
+    Len(u64),
+    Other,
+}
+
+/// What `gguf_walk` asks its visitor: whether it wants a key's value (key, type), then the value
+/// (true = stop reading).
+enum Ask<'a> {
+    Want(&'a str, u32),
+    Got(&'a str, Meta),
+}
+
+/// Arrays of arrays nest at most this deep (llama.cpp writes one level), and hold at most this many
+/// elements (a vocabulary has ~260k): a crafted file can't exhaust the stack or keep us busy.
+const GGUF_DEPTH: u32 = 4;
+const GGUF_LEN: u64 = 1 << 26;
+
+/// Read the key/values of a GGUF header, asking `visit` which ones it wants. None = not a GGUF
+/// (v2+), or a malformed or truncated header before the visitor was done.
+fn gguf_walk(r: &mut impl Read, visit: &mut dyn FnMut(Ask) -> bool) -> Option<()> {
     fn n<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
         let mut b = [0; N];
         r.read_exact(&mut b).ok().map(|_| b)
@@ -761,46 +855,78 @@ pub fn gguf_read(r: &mut impl Read) -> Option<Gguf> {
             _ => return None,
         })
     }
-    fn value(r: &mut impl Read, t: u32) -> Option<()> {
+    /// An array's header (element type, length), within the bounds.
+    fn array(r: &mut impl Read) -> Option<(u32, u64)> {
+        let (et, len) = (u32_(r)?, u64_(r)?);
+        (len <= GGUF_LEN).then_some((et, len))
+    }
+    fn skip_value(r: &mut impl Read, t: u32, depth: u32) -> Option<()> {
         match t {
             8 => {
                 let len = u64_(r)?;
                 skip(r, len)
             }
-            9 => {
-                let (et, len) = (u32_(r)?, u64_(r)?);
+            9 if depth < GGUF_DEPTH => {
+                let (et, len) = array(r)?;
                 match width(et) {
                     Some(w) => skip(r, w.checked_mul(len)?),
-                    None => (0..len).try_for_each(|_| value(r, et)),
+                    None => (0..len).try_for_each(|_| skip_value(r, et, depth + 1)),
                 }
             }
+            9 => None,
             t => skip(r, width(t)?),
         }
+    }
+    fn read_value(r: &mut impl Read, t: u32) -> Option<Meta> {
+        let int = |b: &[u8], signed: bool| {
+            let mut x = [0u8; 8];
+            x[..b.len()].copy_from_slice(b);
+            let u = u64::from_le_bytes(x);
+            if signed && b.len() < 8 && b[b.len() - 1] & 0x80 != 0 {
+                (u | (u64::MAX << (8 * b.len()))) as i64 // sign-extend
+            } else {
+                u as i64
+            }
+        };
+        Some(match t {
+            0 | 7 => Meta::Int(int(&n::<1>(r)?, false)),
+            1 => Meta::Int(int(&n::<1>(r)?, true)),
+            2 => Meta::Int(int(&n::<2>(r)?, false)),
+            3 => Meta::Int(int(&n::<2>(r)?, true)),
+            4 => Meta::Int(int(&n::<4>(r)?, false)),
+            5 => Meta::Int(int(&n::<4>(r)?, true)),
+            10 | 11 => Meta::Int(int(&n::<8>(r)?, true)),
+            8 => Meta::Str(string(r)?),
+            9 => {
+                let (et, len) = array(r)?;
+                match width(et) {
+                    Some(w) => skip(r, w.checked_mul(len)?)?,
+                    None => (0..len).try_for_each(|_| skip_value(r, et, 1))?,
+                }
+                Meta::Len(len)
+            }
+            t => {
+                skip(r, width(t)?)?;
+                Meta::Other
+            }
+        })
     }
     if &n::<4>(r)? != b"GGUF" || u32_(r)? < 2 {
         return None;
     }
     let (_tensors, kvs) = (u64_(r)?, u64_(r)?);
-    let mut g = Gguf { arch: String::new(), layers: 0, experts: 0, ctx: 0 };
     for _ in 0..kvs {
         let (key, t) = (string(r)?, u32_(r)?);
-        let int = matches!(t, 4 | 5) && !g.arch.is_empty();
-        if key == "general.architecture" && t == 8 {
-            g.arch = string(r)?;
-        } else if int && key == format!("{}.block_count", g.arch) {
-            g.layers = u32_(r)?;
-        } else if int && key == format!("{}.expert_count", g.arch) {
-            g.experts = u32_(r)?;
-        } else if int && key == format!("{}.context_length", g.arch) {
-            g.ctx = u32_(r)?;
+        if visit(Ask::Want(&key, t)) {
+            let v = read_value(r, t)?;
+            if visit(Ask::Got(&key, v)) {
+                break;
+            }
         } else {
-            value(r, t)?;
-        }
-        if g.layers > 0 && g.experts > 0 && g.ctx > 0 {
-            break;
+            skip_value(r, t, 0)?;
         }
     }
-    (!g.arch.is_empty()).then_some(g)
+    Some(())
 }
 
 /// llama-fit-params' verdict on what fits in memory with the preset's memory settings.
