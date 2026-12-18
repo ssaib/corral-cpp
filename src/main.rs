@@ -32,6 +32,7 @@ mod common;
 mod dashboard;
 #[cfg(test)]
 mod fake;
+mod fleet;
 mod gpu;
 mod help;
 mod hub;

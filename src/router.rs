@@ -57,6 +57,7 @@ pub struct Rule {
     pub ttl_min: Option<u32>,
 }
 
+#[allow(dead_code)] // API for the control room, not wired yet
 impl Rule {
     pub fn is_empty(&self) -> bool {
         !self.pin && self.ttl_min.is_none()
@@ -64,6 +65,7 @@ impl Rule {
 }
 
 /// Set the rule of model `id` in profile `prof` (an empty one goes).
+#[allow(dead_code)] // API for the control room, not wired yet
 pub fn set_rule(prof: &mut Profile, id: &str, rule: Rule) {
     if rule.is_empty() {
         prof.rules.remove(id);
@@ -74,6 +76,7 @@ pub fn set_rule(prof: &mut Profile, id: &str, rule: Rule) {
 
 /// The GPUs model `id` of a profile runs on: its preset's `device` and `ts` ("" = llama.cpp
 /// decides). None: no such model.
+#[allow(dead_code)] // API for the control room, not wired yet
 pub fn model_gpu(state: &State, prof: &Profile, id: &str) -> Option<(String, String)> {
     let e = prof.models.iter().find(|e| e.id == id)?;
     let p = entry_preset(state, e);
@@ -85,6 +88,7 @@ pub fn model_gpu(state: &State, prof: &Profile, id: &str) -> Option<(String, Str
 /// split `ts` (e.g. "3,1", "" = llama.cpp's): written into the preset the entry runs with (a named
 /// preset is shared with the model's other uses), taken by the router at its next start. Returns
 /// the preset's name.
+#[allow(dead_code)] // API for the control room, not wired yet
 pub fn set_model_gpu(state: &mut State, prof: &Profile, id: &str, device: &str, ts: &str) -> Result<String, String> {
     let e = prof
         .models
@@ -558,7 +562,10 @@ mod tests {
         )
         .unwrap();
         let m = parse_models(&v);
-        assert_eq!((m[0].port, m[0].file.as_str(), m[0].quant.as_str()), (Some(63317), "C:\\m\\Small-Q4_K_M.gguf", "Q4_K - Medium"));
+        assert_eq!(
+            (m[0].port, m[0].file.as_str(), m[0].quant.as_str()),
+            (Some(63317), "C:\\m\\Small-Q4_K_M.gguf", "Q4_K - Medium")
+        );
         assert_eq!((m[0].n_ctx, m[0].n_ctx_train, m[0].size), (Some(2048), Some(8192), Some(103668480)));
         assert_eq!((m[1].port, m[1].n_ctx_train), (None, Some(4096)));
     }

@@ -25,19 +25,38 @@ pub const QUEUE_PATIENCE: Duration = Duration::from_secs(30);
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
     /// ended by itself with this code; its log's last error line
-    Crashed { code: i32, error: String },
+    Crashed {
+        code: i32,
+        error: String,
+    },
     /// a log line that says memory ran out
-    OutOfMemory { line: String },
+    OutOfMemory {
+        line: String,
+    },
     /// the router unloaded the model to make room (for `by`, "" = not known)
-    Evicted { by: String },
-    LoadFailed { code: Option<i64> },
-    QueueGrowing { waiting: u64, secs: u64 },
+    Evicted {
+        by: String,
+    },
+    LoadFailed {
+        code: Option<i64>,
+    },
+    QueueGrowing {
+        waiting: u64,
+        secs: u64,
+    },
     /// crashed too often: not restarted again
-    GaveUp { restarts: usize, error: String },
+    GaveUp {
+        restarts: usize,
+        error: String,
+    },
     PinReloaded,
     PinGaveUp,
-    TtlUnloaded { idle_min: u64 },
-    RuleFailed { error: String },
+    TtlUnloaded {
+        idle_min: u64,
+    },
+    RuleFailed {
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,14 +120,18 @@ impl Alert {
             Kind::TtlUnloaded { idle_min } => {
                 trf!("{who}: idle for {idle_min} min, unloaded", "{who}: inattivo da {idle_min} min, scaricato")
             }
-            Kind::RuleFailed { error } => trf!("{who}: rule not applied{}", "{who}: regola non applicata{}", tail(error)),
+            Kind::RuleFailed { error } => {
+                trf!("{who}: rule not applied{}", "{who}: regola non applicata{}", tail(error))
+            }
         }
     }
 
     /// How bad: the colour a screen gives it.
     pub fn tone(&self) -> Tone {
         match self.kind {
-            Kind::Crashed { .. } | Kind::OutOfMemory { .. } | Kind::LoadFailed { .. } | Kind::GaveUp { .. } => Tone::Bad,
+            Kind::Crashed { .. } | Kind::OutOfMemory { .. } | Kind::LoadFailed { .. } | Kind::GaveUp { .. } => {
+                Tone::Bad
+            }
             Kind::Evicted { .. } | Kind::QueueGrowing { .. } | Kind::PinGaveUp | Kind::RuleFailed { .. } => {
                 Tone::Warning
             }
@@ -290,16 +313,23 @@ mod tests {
     fn texts_and_tones() {
         let t = alert(Kind::Crashed { code: 1, error: "cudaMalloc failed".into() }).text();
         assert_eq!(t, "coding · coder si è fermato (codice 1) · cudaMalloc failed");
-        assert_eq!(alert(Kind::Evicted { by: "chat".into() }).text(), "coding · coder: scaricato dal router per fare spazio a chat");
+        assert_eq!(
+            alert(Kind::Evicted { by: "chat".into() }).text(),
+            "coding · coder: scaricato dal router per fare spazio a chat"
+        );
         assert_eq!(alert(Kind::LoadFailed { code: Some(1) }).text(), "coding · coder: caricamento fallito (1)");
-        let q = Alert { model: String::new(), host: "box".into(), ..alert(Kind::QueueGrowing { waiting: 3, secs: 31 }) };
+        let q =
+            Alert { model: String::new(), host: "box".into(), ..alert(Kind::QueueGrowing { waiting: 3, secs: 31 }) };
         assert_eq!(q.text(), "coding @box: 3 richieste in attesa di uno slot da 31 s");
         assert_eq!(q.tone(), Tone::Warning);
         assert_eq!(alert(Kind::GaveUp { restarts: 3, error: String::new() }).tone(), Tone::Bad);
         assert_eq!(alert(Kind::TtlUnloaded { idle_min: 5 }).tone(), Tone::Info);
-        for k in [Kind::OutOfMemory { line: "x".into() }, Kind::PinReloaded, Kind::PinGaveUp, Kind::RuleFailed {
-            error: "e".into(),
-        }] {
+        for k in [
+            Kind::OutOfMemory { line: "x".into() },
+            Kind::PinReloaded,
+            Kind::PinGaveUp,
+            Kind::RuleFailed { error: "e".into() },
+        ] {
             assert!(!alert(k).text().is_empty());
         }
     }

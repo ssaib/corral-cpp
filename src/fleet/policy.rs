@@ -165,7 +165,11 @@ mod tests {
         let pinned = Status { loaded_at: Some(t0), ..model("p", "loaded") };
         assert!(decide(at(9), &[a("loaded", None), pinned.clone()], &rules, &mut memo).is_empty());
         let d = decide(at(10), &[a("loaded", None), pinned.clone()], &rules, &mut memo);
-        assert_eq!(d, [Decision { id: "a".into(), action: Action::Unload, idle_min: Some(10) }], "never the pinned one");
+        assert_eq!(
+            d,
+            [Decision { id: "a".into(), action: Action::Unload, idle_min: Some(10) }],
+            "never the pinned one"
+        );
         // a request at minute 12 moves the deadline
         let mut memo = Memo::default();
         assert!(decide(at(15), &[a("sleeping", Some(12))], &rules, &mut memo).is_empty());

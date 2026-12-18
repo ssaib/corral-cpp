@@ -13,7 +13,6 @@
 //! comes through an ssh tunnel, its log and GPUs through the same ssh connection (see `remote`).
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +29,9 @@ use serde_json::Value;
 use crate::agent::Served;
 use crate::common::*;
 use crate::dashboard::{Dashboard, Info};
+use crate::fleet::alerts::{self, Kind};
+use crate::fleet::history::{self, Recorder};
+use crate::fleet::supervise::{self, Shared, Source, Supervisor};
 use crate::gpu::{self, Gpu};
 use crate::installs::{self, Install};
 use crate::remote::{self, Link, RpcLink, Running};
@@ -70,6 +72,10 @@ pub struct RunFile {
     /// the server process's own mark: its pid may name another program once it ended (0 = unknown)
     #[serde(default)]
     pub mark: u64,
+    /// its command line as started (an API key may be on it: the file is private), for another
+    /// Corral to tell which files it uses; empty in run files written before
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmd: Vec<String>,
 }
 
 // -- live metrics ------------------------------------------------------------------------------
@@ -93,8 +99,16 @@ pub struct Metrics {
     pub vram: Option<u64>, // MiB used by this server's process and its children (nvidia-smi)
     /// the same per process: a router's models are its child processes (None = not reported)
     pub vram_pids: BTreeMap<u32, Option<u64>>,
-    /// router mode: its models (GET /models) and the /metrics of the loaded ones
+    /// router mode: its models (GET /models and its events) and the /metrics of the loaded ones
     pub models: Vec<crate::router::Status>,
+    /// router mode: where the models' states come from
+    pub source: Source,
+    /// bytes of RAM the server's own process holds (None: not known, or not on this computer)
+    pub ram: Option<u64>,
+    /// bytes of RAM this computer has available now (the shared sampler's)
+    pub ram_free: Option<u64>,
+    /// router mode: what its supervisor noticed (model id, what)
+    pub alerts: Vec<(String, Kind)>,
 }
 
 fn get(base: &str, key: &str, path: &str) -> ureq::Request {
@@ -155,13 +169,14 @@ pub fn parse_slots(v: &Value) -> Vec<Slot> {
 /// GPUs a host lends over RPC: its name, and what its Corral last sent (see `remote::RpcLink`).
 type Lent = (String, Arc<Mutex<(Vec<Gpu>, Option<u64>)>>);
 
-/// The GPUs, the MiB a server holds in all and per process (see `Metrics`).
-type GpuView = (Vec<Gpu>, Option<u64>, BTreeMap<u32, Option<u64>>);
+/// The GPUs, the MiB a server holds in all and per process, the RAM available (see `Metrics`).
+type GpuView = (Vec<Gpu>, Option<u64>, BTreeMap<u32, Option<u64>>, Option<u64>);
 
 /// This computer's GPUs (the shared `gpu::sample`) and those the hosts in `lent` lend, named
 /// after their host; the MiB the server holds count its child processes' and the RPC servers'.
 fn all_gpus(pid: u32, lent: &[Lent]) -> GpuView {
     let sample = gpu::sample();
+    let ram_free = sample.ram_free;
     let mut all = sample.gpus.clone();
     let (mut mine, per) = sample.held(pid);
     for (host, shared) in lent {
@@ -173,7 +188,7 @@ fn all_gpus(pid: u32, lent: &[Lent]) -> GpuView {
             mine = Some(mine.unwrap_or(0) + h);
         }
     }
-    (all, mine, per)
+    (all, mine, per, ram_free)
 }
 
 /// What /health says: "ok", "caricamento" (the model is loading), "errore", "" (no answer).
@@ -186,24 +201,32 @@ pub fn health_of(base: &str, key: &str) -> &'static str {
     }
 }
 
-/// A router's model: how often its /metrics is read. Each request may count as activity and keep
-/// it from sleeping (llama.cpp issue #23096), and /models (every second) is enough for its state.
-const MODEL_METRICS_EVERY: Duration = Duration::from_secs(5);
+/// What a poller watches besides the API: the server's process (0 / not local: none to read)
+/// and, for a router, what its supervisor shares with the screens.
+struct Watch {
+    pid: u32,
+    local: bool,
+    fleet: Arc<Shared>,
+}
 
-/// Every second: /health, /slots, /metrics (a router: /models, and each loaded model's /metrics
-/// every `MODEL_METRICS_EVERY`); every 2 s the GPUs from `gpus_now` (this computer's, or the last
-/// a host sent). Stops when `on` turns false.
+/// Every second: /health, /slots, /metrics (a router: its supervisor, see `fleet::supervise`);
+/// every 2 s the GPUs from `gpus_now` (this computer's, or the last a host sent) and the RAM its
+/// process holds. Stops when `on` turns false.
 fn poller(
     base: String,
     key: String,
     router: bool,
+    watch: Watch,
     gpus_now: impl Fn() -> GpuView,
     on: Arc<AtomicBool>,
     tx: Sender<Metrics>,
 ) {
     let mut gpu: GpuView = Default::default();
+    let mut ram = None;
     let mut last_gpu: Option<Instant> = None;
-    let mut model_prom: HashMap<String, (BTreeMap<String, f64>, Instant)> = HashMap::new();
+    // created at the first answer: its events thread would only knock on a closed door before
+    let mut sup: Option<Supervisor> = None;
+    let api = supervise::Http::new(&base, &key, watch.local);
     // an endpoint this server doesn't offer (404/501: disabled or not in the build): stop asking
     let mut has_slots = true;
     let mut has_metrics = true;
@@ -211,23 +234,16 @@ fn poller(
         let t = Instant::now();
         let health = health_of(&base, &key);
         let mut m = Metrics { health: health.into(), ..Metrics::default() };
+        if last_gpu.is_none_or(|l| l.elapsed() >= Duration::from_secs(2)) {
+            gpu = gpus_now();
+            ram = if watch.local && watch.pid != 0 { process_ram(watch.pid) } else { None };
+            last_gpu = Some(Instant::now());
+        }
         if health == "ok" && router {
-            if let Ok(r) = get(&base, &key, "/models").call() {
-                m.models = r.into_json().map(|v| crate::router::parse_models(&v)).unwrap_or_default();
-            }
-            // a model no longer loaded starts afresh when it's back
-            model_prom.retain(|id, _| m.models.iter().any(|s| s.state == "loaded" && s.id == *id));
-            for s in m.models.iter_mut().filter(|s| s.state == "loaded") {
-                let due = model_prom.get(&s.id).is_none_or(|(_, at)| at.elapsed() >= MODEL_METRICS_EVERY);
-                // autoload=false: asking an unloaded model's metrics would load it
-                let path = format!("/metrics?model={}&autoload=false", s.id);
-                if due && let Ok(r) = get(&base, &key, &path).call() {
-                    model_prom.insert(s.id.clone(), (parse_prom(&r.into_string().unwrap_or_default()), Instant::now()));
-                }
-                if let Some((prom, at)) = model_prom.get(&s.id) {
-                    (s.prom, s.prom_at) = (prom.clone(), Some(*at));
-                }
-            }
+            let s = sup
+                .get_or_insert_with(|| Supervisor::new(&base, &key, watch.pid, watch.local, watch.fleet.clone(), true));
+            m.alerts = s.tick(Instant::now(), &api, &gpu.2);
+            (m.models, m.source) = (s.models.clone(), s.source);
         } else if health == "ok" {
             if has_slots {
                 match get(&base, &key, "/slots").call() {
@@ -244,16 +260,37 @@ fn poller(
                 }
             }
         }
-        if last_gpu.is_none_or(|l| l.elapsed() >= Duration::from_secs(2)) {
-            gpu = gpus_now();
-            last_gpu = Some(Instant::now());
-        }
-        (m.gpus, m.vram, m.vram_pids) = gpu.clone();
+        (m.gpus, m.vram, m.vram_pids, m.ram_free) = gpu.clone();
+        m.ram = ram;
         if tx.send(m).is_err() {
             return;
         }
         thread::sleep(Duration::from_secs(1).saturating_sub(t.elapsed()));
     }
+}
+
+/// One look at the server of run file `r`, as its poller would take it: for a one-shot command
+/// (`fleet::probe`). `sample`: the GPUs now.
+pub fn probe_metrics(r: &RunFile, sample: &gpu::Sample) -> Metrics {
+    let health = health_of(&r.base, &r.api_key);
+    let mut m = Metrics { health: health.into(), ..Metrics::default() };
+    let (vram, per) = sample.held(r.pid);
+    if health == "ok" && r.info.router {
+        let api = supervise::Http::new(&r.base, &r.api_key, true);
+        let mut sup = Supervisor::new(&r.base, &r.api_key, r.pid, true, Arc::default(), false);
+        sup.tick(Instant::now(), &api, &per);
+        (m.models, m.source) = (sup.models.clone(), Source::Polling);
+    } else if health == "ok" {
+        if let Ok(resp) = get(&r.base, &r.api_key, "/slots").call() {
+            m.slots = resp.into_json().map(|v| parse_slots(&v)).unwrap_or_default();
+        }
+        if let Ok(resp) = get(&r.base, &r.api_key, "/metrics").call() {
+            m.prom = parse_prom(&resp.into_string().unwrap_or_default());
+        }
+    }
+    (m.gpus, m.vram, m.vram_pids, m.ram_free) = (sample.gpus.clone(), vram, per, sample.ram_free);
+    m.ram = process_ram(r.pid);
+    m
 }
 
 /// A log longer than this is not replayed whole (a server adopted after days): its start, which
@@ -265,6 +302,11 @@ const LOG_TAIL: u64 = 256 << 10;
 /// A long file: its first `LOG_HEAD` bytes, a line that says how much was skipped, and only the
 /// last `LOG_TAIL` bytes from the first whole line.
 pub(crate) fn tail(path: PathBuf, on: Arc<AtomicBool>, tx: Sender<String>) {
+    follow_log(path, on, tx, None);
+}
+
+/// `tail`, and `caught_up` turns true once what the file held when it started was sent.
+fn follow_log(path: PathBuf, on: Arc<AtomicBool>, tx: Sender<String>, caught_up: Option<Arc<AtomicBool>>) {
     let Ok(mut f) = File::open(&path) else { return };
     let len = f.metadata().map_or(0, |m| m.len());
     let mut first = true;
@@ -303,7 +345,12 @@ pub(crate) fn tail(path: PathBuf, on: Arc<AtomicBool>, tx: Sender<String>) {
                 }
             }
             // end of the file, or half a line: wait for the server to write more
-            Ok(_) => thread::sleep(Duration::from_millis(100)),
+            Ok(_) => {
+                if let Some(c) = &caught_up {
+                    c.store(true, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(100))
+            }
             Err(_) => return,
         }
     }
@@ -672,6 +719,45 @@ pub struct Server {
     restarts: Vec<Instant>, // the automatic restarts so far
     remote: Option<Remote>, // None = it runs on this computer
     rpc: Vec<RpcLink>,      // the hosts whose GPUs it uses (their links close after it stops)
+    fleet: Arc<Shared>,     // what a router's supervisor shares with the screens
+    rules: BTreeMap<String, crate::router::Rule>, // a router's rules, applied while in charge
+    in_charge: Option<(bool, Instant)>, // `in_charge`, and when it was last checked
+    caught_up: Arc<AtomicBool>, // its log as it was when adopted has been read: alerts from now on
+    born: Instant,
+    recorder: Recorder,
+    recorded: Option<Instant>,
+}
+
+/// A router's models, loaded and unloaded on the user's behalf from any thread: an unload asked
+/// here is not taken for an eviction, and a pinned model stays unloaded until loaded again.
+#[allow(dead_code)] // API for the control room, not wired yet
+#[derive(Clone)]
+pub struct ModelControl {
+    base: String,
+    key: String,
+    fleet: Arc<Shared>,
+}
+
+#[allow(dead_code)] // API for the control room, not wired yet
+impl ModelControl {
+    pub fn load(&self, id: &str) -> Result<(), String> {
+        router::load(&self.base, &self.key, id)
+    }
+
+    pub fn unload(&self, id: &str) -> Result<(), String> {
+        lock(&self.fleet.asked).insert(id.into(), Instant::now());
+        router::unload(&self.base, &self.key, id)
+    }
+}
+
+/// Mark the launch with the name of the preset it runs (a line of the dashboard's settings,
+/// kept in the run file: `Info::preset`).
+#[allow(dead_code)] // API for the control room, not wired yet
+pub fn name_preset(launch: &mut Launch, name: &str) {
+    launch.info.settings.retain(|(k, _)| k != "preset");
+    if !name.is_empty() {
+        launch.info.settings.push(("preset".into(), name.into()));
+    }
 }
 
 impl Server {
@@ -720,6 +806,7 @@ impl Server {
             owner,
             owner_mark,
             mark: process_mark(pid).unwrap_or(0),
+            cmd: cmd.clone(),
         };
         let lent: Vec<Lent> = rpc.iter().map(|l| (l.host.clone(), l.gpus())).collect();
         let mut s = Self::new(run, Some(child), lent, true);
@@ -737,9 +824,15 @@ impl Server {
         let tailing = Arc::new(AtomicBool::new(true));
         let (tx, lines) = mpsc::channel();
         let (path, on) = (run.log.clone(), tailing.clone());
-        thread::spawn(move || tail(path, on, tx));
+        // started here: every line is new; adopted: what the log held already is history
+        let fresh = child.is_some();
+        let caught_up = Arc::new(AtomicBool::new(fresh));
+        let caught = caught_up.clone();
+        thread::spawn(move || follow_log(path, on, tx, Some(caught)));
         let pid = run.pid;
-        Self::assemble(run, child, None, lines, tailing, owned, move || all_gpus(pid, &lent))
+        let mut s = Self::assemble(run, child, None, lines, tailing, owned, move || all_gpus(pid, &lent));
+        (s.caught_up, s.dash.replaying) = (caught_up, !fresh);
+        s
     }
 
     /// A server from a run file another Corral (or this one, earlier) wrote: see `RunFile` for
@@ -785,10 +878,12 @@ impl Server {
         let gpus = link.gpus;
         // the log comes through the link: no file here to tail
         let tailing = Arc::new(AtomicBool::new(true));
-        Self::assemble(run, None, Some(remote), link.lines, tailing, false, move || {
+        let mut s = Self::assemble(run, None, Some(remote), link.lines, tailing, false, move || {
             let (all, mine) = lock(&gpus).clone();
-            (all, mine, BTreeMap::new())
-        })
+            (all, mine, BTreeMap::new(), None)
+        });
+        s.dash.replaying = true; // the host sends the log's last lines first
+        s
     }
 
     /// The parts every server has: the poller of its HTTP API, its dashboard, its quit guard.
@@ -805,7 +900,9 @@ impl Server {
         let polling = Arc::new(AtomicBool::new(true));
         let (tx, polls) = mpsc::channel();
         let (base, key, router, on) = (run.base.clone(), run.api_key.clone(), run.info.router, polling.clone());
-        thread::spawn(move || poller(base, key, router, gpus_now, on, tx));
+        let fleet = Arc::new(Shared::default());
+        let watch = Watch { pid: run.pid, local: remote.is_none(), fleet: fleet.clone() };
+        thread::spawn(move || poller(base, key, router, watch, gpus_now, on, tx));
         let mut dash = Dashboard::new(run.info.clone(), run.log.clone());
         // an adopted server started before now; checked: the wall clock may be ahead of the
         // monotonic one (clock set after boot), and Instant can't go back past the boot
@@ -834,9 +931,125 @@ impl Server {
             restarts: vec![],
             remote,
             rpc: vec![],
+            fleet,
+            rules: BTreeMap::new(),
+            in_charge: None,
+            caught_up: Arc::new(AtomicBool::new(true)),
+            born: Instant::now(),
+            recorder: Recorder::default(),
+            recorded: None,
         };
         s._quit = s.quit_guard();
         s
+    }
+
+    /// The command line it was started with (None: adopted from a run file written before
+    /// Corral recorded it, or a server on another computer).
+    #[allow(dead_code)] // API for the control room, not wired yet
+    pub fn command(&self) -> Option<&[String]> {
+        match &self.launch {
+            Some(l) => Some(&l.cmd),
+            None => (!self.run.cmd.is_empty()).then_some(self.run.cmd.as_slice()),
+        }
+    }
+
+    /// The preset it was started with ("" = not known: see `name_preset`).
+    pub fn preset(&self) -> &str {
+        self.run.info.preset()
+    }
+
+    /// A router: read the slots of model `id` (None: of none), for a screen that shows them.
+    pub fn watch_model(&self, id: Option<String>) {
+        *lock(&self.fleet.watched) = id;
+    }
+
+    /// A router: load and unload its models (see `ModelControl`).
+    #[allow(dead_code)] // API for the control room, not wired yet
+    pub fn control(&self) -> ModelControl {
+        ModelControl { base: self.base.clone(), key: self.api_key.clone(), fleet: self.fleet.clone() }
+    }
+
+    /// A router: Corral's rules for its models (its profile's `rules`), applied while this
+    /// Corral is in charge of it.
+    pub fn set_rules(&mut self, rules: BTreeMap<String, crate::router::Rule>) {
+        self.rules = rules;
+        self.share_rules();
+    }
+
+    fn share_rules(&mut self) {
+        let on = self.dash.info.router && self.in_charge() && !self.rules.is_empty();
+        *lock(&self.fleet.rules) = on.then(|| self.rules.clone());
+    }
+
+    /// This Corral looks after the server: applies a router's rules, records its alerts and its
+    /// history. Its owner; or anyone, once the owner is gone (a kept server outliving its Corral:
+    /// several Corrals may then do it at once). Never a server on another computer (its host's
+    /// Corral does). Checked again every 30 s.
+    pub fn in_charge(&mut self) -> bool {
+        if let Some((yes, at)) = self.in_charge
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return yes;
+        }
+        let orphan = self.run.owner != 0 && !same_process(self.run.owner, self.run.owner_mark);
+        let yes = self.remote.is_none() && (self.owned || orphan);
+        self.in_charge = Some((yes, Instant::now()));
+        yes
+    }
+
+    /// What `fleet::items` reads of it.
+    pub fn observed<'a>(&'a self, state: &'a State, now: Instant) -> crate::fleet::Observed<'a> {
+        crate::fleet::Observed {
+            id: self.id,
+            pid: self.pid,
+            host: self.host().unwrap_or(""),
+            dash: &self.dash,
+            stopping: self.stops > 0 && self.running(),
+            preset: self.preset(),
+            state,
+            now,
+        }
+    }
+
+    /// Tell the screens; written to events.jsonl by the Corral in charge.
+    fn alert(&mut self, model: &str, kind: Kind) {
+        let record = self.in_charge();
+        alerts::push(self.host().unwrap_or(""), &self.dash.info.alias.clone(), model, kind, record);
+    }
+
+    /// Every few seconds, the history's running totals (see `fleet::history`); a minute that
+    /// ended is written. Only by the Corral in charge.
+    fn record(&mut self, flush: bool) {
+        let due = self.recorded.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if !(due || flush) || !self.in_charge() {
+            return;
+        }
+        self.recorded = Some(Instant::now());
+        let now = unix_now();
+        let alias = self.dash.info.alias.clone();
+        let mut done = vec![];
+        if self.dash.info.router {
+            for s in &self.dash.m.models {
+                let Some(log) = self.dash.model_log(&s.id) else { continue };
+                let measured = s.memory.as_ref().and_then(|m| m.effective.as_ref()).map(|u| u.bytes() >> 20);
+                let mib = measured.or_else(|| match (s.vram, s.ram) {
+                    (None, None) => None,
+                    (v, r) => Some(v.unwrap_or(0) + (r.unwrap_or(0) >> 20)),
+                });
+                done.extend(self.recorder.observe(now, &alias, &s.id, &log.totals, mib));
+            }
+        } else {
+            let m = &self.dash.m;
+            let mib = match (m.vram, m.ram) {
+                (None, None) => None,
+                (v, r) => Some(v.unwrap_or(0) + (r.unwrap_or(0) >> 20)),
+            };
+            done.extend(self.recorder.observe(now, &alias, "", &self.dash.own_log().totals.clone(), mib));
+        }
+        if flush {
+            done.extend(self.recorder.roll(now + 60));
+        }
+        let _ = history::append(&history::dir(), &done);
     }
 
     /// Quitting this Corral (q, a quit signal, a panic) stops it: it runs here, this Corral is its
@@ -945,19 +1158,48 @@ impl Server {
         self.remote.is_none() && self.pid == r.pid && self.run.started == r.started && mark(self.run.mark, r.mark)
     }
 
-    /// Feed new log lines and metrics to the dashboard; notice the end. Call every frame.
+    /// Feed new log lines and metrics to the dashboard; notice the end; tell the alerts, keep
+    /// the history, hand the rules on. Call every frame.
     pub fn pump(&mut self) {
+        // read before the lines: once it's true, every line of the old log is in the channel
+        let caught_up = match &self.remote {
+            Some(_) => self.born.elapsed() > Duration::from_secs(3),
+            None => self.caught_up.load(Ordering::Relaxed),
+        };
         while let Ok(l) = self.lines.try_recv() {
             self.dash.feed(&l);
         }
-        while let Ok(m) = self.polls.try_recv() {
+        if caught_up {
+            self.dash.replaying = false;
+        }
+        while let Ok(mut m) = self.polls.try_recv() {
             self.lost = if m.health.is_empty() { self.lost + 1 } else { 0 };
             self.was_up |= m.health == "ok";
+            for (id, kind) in std::mem::take(&mut m.alerts) {
+                self.alert(&id, kind);
+            }
             self.dash.metrics(m);
+        }
+        for (id, kind) in self.dash.take_alerts() {
+            self.alert(&id, kind);
+        }
+        if self.dash.info.router {
+            // the log knows each model's last request better than its counters
+            let mut seen = lock(&self.fleet.log_activity);
+            for (id, log) in &self.dash.per_model {
+                if let Some(t) = log.last_active {
+                    seen.insert(id.clone(), t);
+                }
+            }
+            drop(seen);
+            if self.in_charge.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(30)) {
+                self.share_rules();
+            }
         }
         if !self.running() {
             return;
         }
+        self.record(false);
         let code = match self.child.as_ref().map(|c| lock(c).try_wait()) {
             Some(Ok(Some(s))) => Some(exit_code(&s)),
             Some(Err(_)) => Some(-1),
@@ -981,8 +1223,13 @@ impl Server {
                 self.stop_asked |= stop_asked(self.pid, self.run.mark);
                 self.dash.finished(code);
                 forget_run(self.pid, self.run.mark);
+                if crashed(self.dash.exit_code, self.was_up, self.stops, self.stop_asked) {
+                    let error = last_error(&self.run.log);
+                    self.alert("", Kind::Crashed { code: self.dash.exit_code.unwrap_or(-1), error });
+                }
             }
         }
+        self.record(true);
     }
 
     /// First call: graceful (SIGINT, what Ctrl+C does); then kill. Windows: always a kill,
@@ -1036,6 +1283,8 @@ impl Server {
         let launch = self.launch.take()?; // adopted servers have none; taken: one answer per crash
         let recent: Vec<Instant> = self.restarts.iter().copied().filter(|t| t.elapsed() < RESTART_WINDOW).collect();
         if recent.len() >= RESTARTS {
+            let error = last_error(&self.run.log);
+            self.alert("", Kind::GaveUp { restarts: recent.len(), error });
             return Some(Restart::GaveUp);
         }
         if let Some(l) = self.rpc.iter().find(|l| l.closed()) {
@@ -1051,6 +1300,8 @@ impl Server {
                 fresh.id = self.id;
                 fresh.restarts = recent;
                 fresh.restarts.push(Instant::now());
+                fresh.set_rules(self.rules.clone());
+                fresh.watch_model(lock(&self.fleet.watched).clone());
                 if self.keep {
                     fresh.set_keep(true);
                 }
@@ -1077,6 +1328,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.tailing.store(false, Ordering::Relaxed);
         self.polling.store(false, Ordering::Relaxed);
+        if self.running() {
+            self.record(true); // the minute so far
+        }
         if let Some(r) = &self.remote {
             // the server stays on its host: only the tunnel closes
             let mut ssh = lock(&r.ssh);

@@ -554,7 +554,8 @@ pub fn parse_vm_rss(status: &str) -> Option<u64> {
 pub fn listeners(pids: &[u32]) -> BTreeMap<u16, u32> {
     let mut by_inode = BTreeMap::new();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        by_inode.extend(parse_proc_tcp(&fs::read_to_string(table).unwrap_or_default()).into_iter().map(|(p, i)| (i, p)));
+        by_inode
+            .extend(parse_proc_tcp(&fs::read_to_string(table).unwrap_or_default()).into_iter().map(|(p, i)| (i, p)));
     }
     let mut out = BTreeMap::new();
     for &pid in pids {

@@ -11,10 +11,10 @@
 //! fields are not pinned down by a real sample yet.
 
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,11 +80,25 @@ impl Parser {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// its state now (loading, loaded, unloaded, sleeping, downloading…), with what came along
-    Status { model: String, status: String, progress: Option<f64>, exit: Option<i64>, memory: Option<MemoryUse> },
+    Status {
+        model: String,
+        status: String,
+        progress: Option<f64>,
+        exit: Option<i64>,
+        memory: Option<MemoryUse>,
+    },
     /// what it was measured to need
-    Memory { model: String, memory: Memory },
-    Download { model: String, progress: Option<f64> },
-    Removed { model: String },
+    Memory {
+        model: String,
+        memory: Memory,
+    },
+    Download {
+        model: String,
+        progress: Option<f64>,
+    },
+    Removed {
+        model: String,
+    },
     /// the list of models changed: read it again
     Reload,
 }
@@ -116,7 +130,11 @@ pub fn event(b: &Block) -> Option<Event> {
             let m = if d.get("memory").is_some() { &d["memory"] } else { d };
             // the whole /models "memory" object, or one measurement (what a loaded model takes)
             let memory = router::parse_memory(m).filter(|x| !x.status.is_empty() || x.min.is_some()).or_else(|| {
-                router::parse_usage(m).map(|u| Memory { status: "measured".into(), effective: Some(u), ..Memory::default() })
+                router::parse_usage(m).map(|u| Memory {
+                    status: "measured".into(),
+                    effective: Some(u),
+                    ..Memory::default()
+                })
             })?;
             Some(Event::Memory { model, memory })
         }
@@ -240,10 +258,18 @@ mod tests {
     fn router_events_as_llama_cpp_sends_them() {
         let ev = |data: &str| event(&Block { event: String::new(), data: data.into() });
         // b13435, captured from a real router
-        let loading = ev(r#"{"model":"b","event":"status_change","data":{"status":"loading","progress":{"stages":["text_model"],"current":"text_model","value":0.5}}}"#);
+        let loading = ev(
+            r#"{"model":"b","event":"status_change","data":{"status":"loading","progress":{"stages":["text_model"],"current":"text_model","value":0.5}}}"#,
+        );
         assert_eq!(
             loading,
-            Some(Event::Status { model: "b".into(), status: "loading".into(), progress: Some(0.5), exit: None, memory: None })
+            Some(Event::Status {
+                model: "b".into(),
+                status: "loading".into(),
+                progress: Some(0.5),
+                exit: None,
+                memory: None
+            })
         );
         let loaded = ev(r#"{"model":"b","event":"status_change","data":{"status":"loaded","info":{"id":"b"},
             "memory":{"n_ctx":2048,"devices":[{"kind":"host","name":"Host","model":143025408,"context":47185920,"compute":17483808}]}}}"#);
@@ -251,11 +277,17 @@ mod tests {
         assert_eq!((m.n_ctx, m.bytes()), (2048, 143025408 + 47185920 + 17483808));
         let failed = ev(r#"{"model":"c","event":"status_change","data":{"status":"unloaded","exit_code":1}}"#);
         assert!(matches!(failed, Some(Event::Status { exit: Some(1), .. })));
-        assert!(matches!(ev(r#"{"model":"c","event":"model_status","data":{"status":"loading"}}"#), Some(Event::Status { .. })));
+        assert!(matches!(
+            ev(r#"{"model":"c","event":"model_status","data":{"status":"loading"}}"#),
+            Some(Event::Status { .. })
+        ));
         // the other kinds, read leniently
-        let mem = ev(r#"{"model":"a","event":"model_memory","data":{"status":"measured","min":{"n_ctx":512,"devices":[]}}}"#);
+        let mem =
+            ev(r#"{"model":"a","event":"model_memory","data":{"status":"measured","min":{"n_ctx":512,"devices":[]}}}"#);
         assert!(matches!(mem, Some(Event::Memory { memory: Memory { ref status, .. }, .. }) if status == "measured"));
-        let mem = ev(r#"{"model":"a","event":"model_memory","data":{"memory":{"n_ctx":512,"devices":[{"kind":"device","name":"CUDA0","model":1}]}}}"#);
+        let mem = ev(
+            r#"{"model":"a","event":"model_memory","data":{"memory":{"n_ctx":512,"devices":[{"kind":"device","name":"CUDA0","model":1}]}}}"#,
+        );
         assert!(matches!(mem, Some(Event::Memory { memory: Memory { effective: Some(_), .. }, .. })));
         let dl = ev(r#"{"model":"a","event":"download_progress","data":{"downloaded":50,"total":200}}"#);
         assert_eq!(dl, Some(Event::Download { model: "a".into(), progress: Some(0.25) }));
@@ -324,7 +356,9 @@ mod tests {
         off.store(false, Ordering::Relaxed);
         t.join().unwrap();
         assert_eq!(first[0], Feed::Up);
-        assert!(matches!(&first[1], Feed::Event(Event::Status { model, status, .. }) if model == "a" && status == "loading"));
+        assert!(
+            matches!(&first[1], Feed::Event(Event::Status { model, status, .. }) if model == "a" && status == "loading")
+        );
         assert!(matches!(first[2], Feed::Down(_)), "{first:?}");
     }
 }

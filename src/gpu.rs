@@ -145,6 +145,8 @@ pub struct Sample {
     pub procs: BTreeMap<u32, Option<u64>>,
     /// (pid, parent pid) of every process; read only when some process holds GPU memory
     pub table: Vec<(u32, u32)>,
+    /// bytes of RAM available (None: not known), read with the GPUs
+    pub ram_free: Option<u64>,
 }
 
 impl Sample {
@@ -182,7 +184,7 @@ pub fn parse_apps(csv: &str) -> BTreeMap<u32, Option<u64>> {
 /// (macOS); the MiB per process (NVIDIA only).
 fn take_sample() -> Sample {
     static NVIDIA_SMI: LazyLock<Option<PathBuf>> = LazyLock::new(|| which("nvidia-smi")); // a PATH walk
-    let mut s = Sample::default();
+    let mut s = Sample { ram_free: Some(ram_available()).filter(|&b| b > 0), ..Sample::default() };
     if let Some(smi) = NVIDIA_SMI.as_ref() {
         let q = |a: &str| {
             capture(Command::new(smi).args([a, "--format=csv,noheader,nounits"]), Duration::from_secs(5))
@@ -277,7 +279,8 @@ mod tests {
         assert_eq!(procs.get(&4244), Some(&Some(500)), "one process on two GPUs");
         assert_eq!(procs.len(), 3);
         // a router (100) with two models (4242 and its child 4243), another server (4244)
-        let s = Sample { gpus: vec![], procs, table: vec![(100, 1), (4242, 100), (4243, 4242), (4244, 1)] };
+        let table = vec![(100, 1), (4242, 100), (4243, 4242), (4244, 1)];
+        let s = Sample { gpus: vec![], procs, table, ram_free: None };
         let (total, per) = s.held(100);
         assert_eq!(total, Some(5120));
         assert_eq!(per, BTreeMap::from([(4242, Some(5120)), (4243, None)]));
