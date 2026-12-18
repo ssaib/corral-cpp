@@ -6,20 +6,40 @@ news, servizi, host remoti via ssh, RPC su più computer. Documentazione utente:
 
 ## Struttura
 - `src/*.rs`: logica pura, niente disegno su terminale (installs, hub, models, preset, server, dashboard,
-  router, agent, remote, bench, tune, news, gpu, help, cli).
-- `src/tui/`: le schermate; chiamano la logica e la disegnano (`tui/mod.rs` spiega come aggiungere una schermata).
+  router, agent, arena, remote, bench, tune, news, gpu, help, cli).
+- `src/fleet.rs` + `src/fleet/`: tutto ciò che gira in un `Fleet` (`snapshot` per frame senza I/O, `probe` per
+  la CLI); `supervise`/`sse`/`policy` tengono i router (eventi `/models/sse`, regole pin/ttl), `planner` (ci
+  sta? cosa scaricare), `alerts` (`events.jsonl`), `history` (`history/`). L'API è nel doc in cima a fleet.rs.
+- `src/models.rs` + `src/models/`: `disk` (spazio, copie, hard link, non usati), `draft` (draft compatibili,
+  `--spec-type`).
+- `src/tui/`: le schermate; chiamano la logica e la disegnano (`tui/mod.rs` spiega come aggiungere una
+  schermata e in cima ha la **mappa dei tasti**: rispettarla). `control.rs` sala controllo (ex «server
+  attivi», `dashboard::Servers` è un alias), `view.rs` vista server condivisa (dashboard singola e router,
+  `[ ]`), `disk.rs`, `arena.rs`; `config.rs` ha anche `ApiKeys`.
 - `src/common/`: condiviso (paths, state, http, process, host, style, text) — `use crate::common::*`.
 - Test: `src/tests.rs` (logica), `src/tui/tests.rs` (schermate su `TestBackend`), `src/fake.rs` (finto web,
-  finto llama.cpp e ssh — questi ultimi solo Unix), più moduli `tests` in `cli.rs` e `server.rs`.
+  finto llama.cpp, ssh, host e router), più moduli `tests` in molti file. I finti girano su ogni OS: su Windows
+  `examples/fake_tool.rs` fa le veci degli script `#!/bin/sh` (lo compila `cargo test`, non
+  `cargo test --bin corral`); i finti host vogliono lo `sh` di Git for Windows.
 
 ## Convenzioni
 - Ogni testo è bilingue nel punto d'uso: `tr!("Start", "Avvia")`, `trf!("{n} models", "{n} modelli")`,
   tabelle come `[en, it]` lette con `lang::pick`. I test girano in italiano.
 - Ogni modifica visibile va in **entrambi** i changelog (`CHANGELOG.md` e `CHANGELOG.it.md`, stesse versioni e
   date): sono compilati nel binario e mostrati nelle news.
-- Il JSON di `status --json` / `models --json` è un'interfaccia verso gli altri computer: non cambiarlo alla leggera.
+- Il JSON di `status --json` / `models --json` è un'interfaccia verso gli altri computer: non cambiarlo alla
+  leggera (solo campi aggiunti). Anche `ps --json` (`Fleet::json`) e i nomi delle metriche di `status --prom`
+  sono documentati nel README.
+- Numeri non noti: `None` → «n/d», mai 0; la memoria dice la sua fonte (`MemSource`).
+- Server: un Corral ferma all'uscita solo quelli suoi (`RunFile.owner`) non tenuti (`keep`); pid verificati con
+  il mark di avvio del processo; gli stop voluti scrivono `run/<pid>.stop` (non sono crash). `state.json` si
+  salva con fusione a 3 vie sotto lock: chi salva uno `State` costruito senza caricarlo sovrascrive.
 - MSRV: Rust 1.88 (`rust-version` in Cargo.toml), edition 2024. `rustfmt.toml`: max_width 120.
-- Copertura righe ≥ 85% in CI (`cargo llvm-cov --ignore-filename-regex 'fake\.rs'`).
+- Copertura righe ≥ 85% in CI (`cargo llvm-cov --ignore-filename-regex 'fake(_tool)?\.rs'`).
+- Test in parallelo su risorse finte condivise: chi avvia server tiene `fake::shared_servers()` **prima** di
+  avviarli (un test che adotta «tutti i server rimasti» prende `fake::all_servers()` esclusivo); chi installa
+  la build finta b9999 prende `tui::tests::release_turn()`, chi importa la cartella del finto llama.cpp
+  `import_turn()`. In test la cronologia delle installazioni è per thread. Corse viste: tenerne conto.
 
 ## Comandi (gli stessi controlli della CI)
 ```sh
@@ -39,4 +59,6 @@ Dati runtime (`models/`, `installs/`, `state.json`, …) finiscono nella cartell
   con l'errore «link: extra operand»: la causa è l'SDK, non il PATH.
 - Il locale di sistema è italiano (`LANG=it_IT.UTF-8`): l'output è in italiano. Per riprodurre lo smoke test
   della CI (`.github/workflows/ci.yml`), che si aspetta l'inglese, usare `CORRAL_LANG=en`.
-- Su Windows girano meno test che su Linux/macOS (quelli con il finto llama.cpp/ssh sono `cfg(unix)`).
+- Su Windows girano quasi tutti i test: restano `cfg(unix)` solo segnali (SIGINT/TERM), permessi 0600/0700 e
+  reaping degli zombie. `bash /c/Users/Riccardo/corral-qa/check-all.sh <worktree>` aggiunge clippy Linux/macOS
+  (zig) e la build dei test Linux.
