@@ -1317,6 +1317,7 @@ mod remote_hosts {
             started: 1_700_000_000,
             keep: true,
             info: info("qwen3", false),
+            ..Default::default()
         }
     }
 

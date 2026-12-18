@@ -229,7 +229,7 @@ pub fn without_interrupt<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// `interrupt`, then kill if it's still running after `grace` (Windows: kill right away, see
-/// `interrupt`); always reaped.
+/// `interrupt`); always reaped. The kill takes the processes it started too (see `kill_group`).
 pub fn stop(child: &Mutex<Child>, grace: Duration) {
     #[cfg(unix)]
     {
@@ -242,8 +242,31 @@ pub fn stop(child: &Mutex<Child>, grace: Duration) {
     #[cfg(not(unix))]
     let _ = grace;
     let mut c = lock(child);
+    if matches!(c.try_wait(), Ok(None)) {
+        kill_group(c.id());
+    }
     let _ = c.kill(); // no-op once it has exited
     let _ = c.wait();
+}
+
+/// Kill `pid` and the processes it started: a router's models are child llama-servers, and
+/// killing the router alone would leave them running with their memory. Unix: a server runs in
+/// its own process group (`server::detach`, inherited by its children unless they make their
+/// own), so the group goes in one signal; a process that leads no group gets the signal alone.
+/// The group of a dead leader can't be reused while any member lives, so this never reaches
+/// strangers. Windows: no groups to signal, the tree goes (see `kill_tree`); not a job object,
+/// which would also end a server meant to outlive this Corral. The graceful SIGINT before it
+/// goes to the leader alone: a router stops its own models.
+pub fn kill_group(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(p) = libc::pid_t::try_from(pid) else { return false };
+        p != 0 && (unsafe { libc::kill(-p, libc::SIGKILL) } == 0 || unsafe { libc::kill(p, libc::SIGKILL) } == 0)
+    }
+    #[cfg(windows)]
+    {
+        kill_tree(pid)
+    }
 }
 
 /// A poisoned lock still holds usable data here (a child handle, a list).
@@ -300,9 +323,319 @@ fn quit_handlers(on: bool) {
     unsafe { SetConsoleCtrlHandler(Some(on_ctrl), i32::from(on)) };
 }
 
+// -- processes by pid ---------------------------------------------------------------------------
+//
+// A pid alone names a process only while it runs: once it ends the system hands the number to
+// the next program. So a pid kept in a file comes with the process's "mark", which a later
+// process with the same pid can't share: Linux, its start in clock ticks since boot (unlike the
+// wall clock, nobody can set it back); macOS, its start in µs; Windows, its creation time.
+
+/// There is a process `pid` (not necessarily the one you think: see `same_process`). A zombie
+/// (ended, its parent hasn't read its exit yet) is not: it runs nothing and holds no memory.
+#[cfg(unix)]
+pub fn pid_alive(pid: u32) -> bool {
+    // 0 and the negative numbers would name process groups, not a process
+    let Ok(p) = libc::pid_t::try_from(pid) else { return false };
+    // EPERM: it is there, it's another user's
+    let there =
+        p != 0 && (unsafe { libc::kill(p, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+    there && !zombie(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn zombie(pid: u32) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    parse_stat(&stat).is_some_and(|(state, ..)| state == 'Z')
+}
+
+#[cfg(target_os = "macos")]
+fn zombie(pid: u32) -> bool {
+    mac::bsd_info(pid).is_some_and(|i| i.pbi_status == libc::SZOMB)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn zombie(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    match win::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+        // a handle stays valid after the process ends: only a wait tells
+        Some(h) => unsafe { WaitForSingleObject(h.0, 0) == WAIT_TIMEOUT },
+        // another user's (or an elevated) process: it is there
+        None => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
+    }
+}
+
+/// The mark of process `pid` (see above); None: gone, or not known on this system.
+#[cfg(target_os = "linux")]
+pub fn process_mark(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&stat).map(|(.., ticks)| ticks)
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_mark(pid: u32) -> Option<u64> {
+    let info = mac::bsd_info(pid)?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(windows)]
+pub fn process_mark(pid: u32) -> Option<u64> {
+    win::created(pid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn process_mark(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// When process `pid` started, in unix time (for run files written before marks existed).
+#[cfg(target_os = "linux")]
+pub fn process_started(pid: u32) -> Option<u64> {
+    let ticks = process_mark(pid)?;
+    let system = fs::read_to_string("/proc/stat").ok()?;
+    let boot: u64 = system.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&n| n > 0)?;
+    Some(boot + ticks / per_second)
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_started(pid: u32) -> Option<u64> {
+    mac::bsd_info(pid).map(|i| i.pbi_start_tvsec)
+}
+
+#[cfg(windows)]
+pub fn process_started(pid: u32) -> Option<u64> {
+    // FILETIME: 100 ns steps since 1601
+    win::created(pid).map(|t| (t / 10_000_000).saturating_sub(11_644_473_600))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn process_started(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// `pid` still runs and is the process whose mark was taken (0 = no mark was taken: the pid
+/// alone decides).
+pub fn same_process(pid: u32, mark: u64) -> bool {
+    pid_alive(pid) && (mark == 0 || process_mark(pid).is_none_or(|m| m == mark))
+}
+
+/// This process's mark (taken once).
+pub fn my_mark() -> u64 {
+    static MARK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARK.get_or_init(|| process_mark(std::process::id()).unwrap_or(0))
+}
+
+/// The state, the parent and the start (clock ticks since boot) in a Linux /proc/<pid>/stat
+/// line: the fields after the name, which may hold spaces and brackets; state is the 3rd field,
+/// ppid the 4th, starttime the 22nd.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_stat(stat: &str) -> Option<(char, u32, u64)> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    Some((state, fields.get(4 - 3)?.parse().ok()?, fields.get(22 - 3)?.parse().ok()?))
+}
+
+/// Every process now, as (pid, parent pid).
+#[cfg(target_os = "linux")]
+pub fn process_table() -> Vec<(u32, u32)> {
+    let mut out = vec![];
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if let Some((_, ppid, _)) = fs::read_to_string(e.path().join("stat")).ok().as_deref().and_then(parse_stat) {
+            out.push((pid, ppid));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_table() -> Vec<(u32, u32)> {
+    let mut pids = vec![0 as libc::c_int; 8192];
+    let size = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    let n = usize::try_from(n).unwrap_or(0).min(pids.len());
+    let pids = pids[..n].iter().filter_map(|&p| u32::try_from(p).ok()).filter(|&p| p != 0);
+    pids.filter_map(|p| mac::bsd_info(p).map(|i| (p, i.pbi_ppid))).collect()
+}
+
+#[cfg(windows)]
+pub fn process_table() -> Vec<(u32, u32)> {
+    win::table()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn process_table() -> Vec<(u32, u32)> {
+    vec![]
+}
+
+/// The processes under `root` in `table` (its children, theirs, …), parents before children.
+pub fn descendants(table: &[(u32, u32)], root: u32) -> Vec<u32> {
+    let mut out = vec![];
+    let mut next = vec![root];
+    while let Some(parent) = next.pop() {
+        for &(pid, ppid) in table {
+            // a pid whose parent is itself (0 on some systems), or a loop: don't walk forever
+            if ppid == parent && pid != parent && pid != root && !out.contains(&pid) {
+                out.push(pid);
+                next.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// End process `pid` and every process under it at once (Windows has no process groups to
+/// signal, and killing a router alone would leave its models running with their memory). A
+/// child counts only if it was created after `pid`: Windows keeps a dead parent's pid in its
+/// children's records, and that number may since name another program. False: `pid` was there
+/// and could not be ended.
+#[cfg(windows)]
+pub fn kill_tree(pid: u32) -> bool {
+    let Some(root) = win::created(pid) else { return !pid_alive(pid) };
+    let under: Vec<u32> =
+        descendants(&win::table(), pid).into_iter().filter(|&p| win::created(p).is_some_and(|c| c >= root)).collect();
+    let ok = win::terminate(pid);
+    for p in under {
+        win::terminate(p);
+    }
+    ok
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    pub fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let buffer = (&raw mut info).cast::<libc::c_void>();
+        let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, buffer, size) };
+        (read == size).then_some(info)
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        TerminateProcess,
+    };
+
+    /// A handle, closed when dropped.
+    pub struct Handle(pub HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        (!h.is_null()).then_some(Handle(h))
+    }
+
+    /// Creation time (FILETIME as one number); None if it can't be opened.
+    pub fn created(pid: u32) -> Option<u64> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    pub fn terminate(pid: u32) -> bool {
+        open(pid, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) } != 0)
+    }
+
+    pub fn table() -> Vec<(u32, u32)> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return vec![];
+        }
+        let snap = Handle(snap);
+        let mut out = vec![];
+        let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
+        while more {
+            out.push((e.th32ProcessID, e.th32ParentProcessID));
+            more = unsafe { Process32NextW(snap.0, &mut e) } != 0;
+        }
+        out
+    }
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     let exts =
         if cfg!(windows) { env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into()) } else { String::new() };
     env::split_paths(&env::var_os("PATH")?)
         .find_map(|dir| exts.split(';').map(|e| dir.join(format!("{name}{e}"))).find(|p| p.is_file()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_trees_from_proc_stat_lines() {
+        // the name may hold spaces and brackets: the fields count from the last ')'
+        let stat = "4242 (llama-server (a) b) S 100 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 3 0 987654 \
+                    1000 10 18446744073709551615";
+        assert_eq!(parse_stat(stat), Some(('S', 100, 987654)));
+        assert_eq!(parse_stat("garbage"), None);
+        assert_eq!(parse_stat("1 (x) S"), None);
+        let table = [(100, 1), (200, 100), (300, 200), (400, 100), (500, 1), (100, 100)];
+        let mut under = descendants(&table, 100);
+        under.sort_unstable();
+        assert_eq!(under, [200, 300, 400]);
+        assert!(descendants(&table, 300).is_empty());
+        // a loop in a (corrupt) table ends
+        assert_eq!(descendants(&[(1, 2), (2, 1)], 1), [2]);
+    }
+
+    #[test]
+    fn this_process_and_its_children() {
+        let me = std::process::id();
+        assert!(pid_alive(me) && !pid_alive(0));
+        assert!(same_process(me, my_mark()));
+        assert!(same_process(me, 0));
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(my_mark() != 0);
+            assert!(!same_process(me, my_mark() + 1));
+            assert!(process_started(me).is_some_and(|t| t <= unix_now()));
+        }
+        // Windows: cmd runs ping as its own child, and the kill takes both
+        let mut c = Command::new(if cfg!(windows) { "cmd" } else { "sleep" });
+        if cfg!(windows) {
+            c.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+        } else {
+            c.arg("30");
+        }
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let mut tree = vec![child.id()];
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(descendants(&process_table(), me).contains(&child.id()));
+            tree.extend(descendants(&process_table(), child.id()));
+        }
+        assert!(kill_group(child.id()));
+        let _ = child.wait();
+        thread::sleep(Duration::from_millis(300));
+        assert!(tree.iter().all(|&p| !same_process(p, 0)), "{tree:?}");
+    }
 }
