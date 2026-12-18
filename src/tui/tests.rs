@@ -1109,9 +1109,11 @@ mod with_fake_llama_cpp {
         open_row(&mut h, "mmproj (vision)");
         h.typed("1");
         open_row(&mut h, "modello draft");
+        h.tick_until(|h| h.modal_open()); // the chooser reads the local models' tokenizers first
         h.key(KeyCode::End).key(KeyCode::Enter).ctrl('u').typed("/nonexistent/draft.gguf").key(KeyCode::Enter);
         assert!(h.toasts().iter().any(|t| t.contains("non esiste")));
         open_row(&mut h, "modello draft");
+        h.tick_until(|h| h.modal_open()); // the chooser reads the local models' tokenizers first
         h.key(KeyCode::End).key(KeyCode::Enter).ctrl('u').typed(&ps(&draft)).key(KeyCode::Enter);
         assert_eq!(val(&h, "draft"), ps(&draft));
         // other hosts' GPUs, by hand (the last rows: other tests may add hosts to the ssh config)
