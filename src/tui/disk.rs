@@ -591,7 +591,7 @@ impl Screen for Disk {
         }
         if let Some(r) = answer(&mut self.job) {
             match r {
-                Ok(freed) => ctx.toast(trf!("✓ linked: {} freed", "✓ legate: liberati {}", size(freed)), OK),
+                Ok(freed) => ctx.toast(disk::linked_message(freed), OK),
                 Err(e) => ctx.error(e),
             }
             self.reload(ctx);
@@ -644,6 +644,8 @@ mod tests {
         assert!(k.modal_open() && s.contains("unisci le copie") && s.contains("test__W8DiskA"), "{s}");
         k.key(KeyCode::Char('s'));
         k.tick_until(|k| k.toasted("legate"));
+        // the model layer's words (on Unix: freed once the programs using the old copy close it)
+        assert!(k.toasted(&disk::linked_message(64 * 1024)), "{:?}", k.toasts());
         assert_eq!(file_id(&keep), file_id(&dup), "{:?}", k.toasts());
         assert_eq!(fs::read(&dup).unwrap().len(), 64 * 1024);
         // the kept copy itself can't be linked to itself

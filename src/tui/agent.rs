@@ -249,6 +249,9 @@ pub struct Export {
     lacking: Vec<bool>,                   // per format: the server wants a key and its client has none
     /// the keys the texts were made with: never shown, even once the router has stopped or gone
     secrets: Vec<String>,
+    /// a router of another computer whose host sent only the key Corral uses there (an older
+    /// Corral): every format got that one
+    one_key: bool,
     ids: Vec<String>,
     view: ScrollView, // the config shown: a document, opened at its top
     tabs: Zones<usize>,
@@ -277,6 +280,7 @@ impl Export {
             texts: vec![],
             lacking: vec![],
             secrets: vec![],
+            one_key: false,
             ids: vec![],
             view: Self::document(),
             tabs: Zones::default(),
@@ -314,10 +318,10 @@ impl Export {
     fn target(&self, ctx: &Ctx) -> agent::Target {
         if let Some(s) = self.server.and_then(|id| ctx.servers.iter().find(|s| s.id == id)) {
             let models = s.served().to_vec();
-            // only the key Corral uses on that host is known here (watch's hello): every client gets
-            // it. Once the hello carries the remote profile's whole key list (an additive field kept
-            // by Server::remote), put that list in `key` and each format gets its client's own key.
-            return agent::Target { name: self.name.clone(), base: s.base.clone(), key: s.api_key.clone(), models };
+            // the host's whole key list (general and per client): each format gets its client's own
+            // key. An older Corral there sends only the one it uses: every client gets that.
+            let key = s.remote_keys().map_or_else(|| s.api_key.clone(), String::from);
+            return agent::Target { name: self.name.clone(), base: s.base.clone(), key, models };
         }
         let prof = ctx.state.routers.get(&self.name).cloned().unwrap_or_default();
         let base = running(ctx, &self.name).map(|s| s.base.clone());
@@ -326,6 +330,8 @@ impl Export {
 
     fn rebuild(&mut self, ctx: &Ctx) {
         let t = self.target(ctx);
+        let remote = self.server.and_then(|id| ctx.servers.iter().find(|s| s.id == id));
+        self.one_key = remote.is_some_and(|s| s.remote_keys().is_none() && !s.api_key.trim().is_empty());
         self.ids = t.models.iter().map(|m| m.id.clone()).collect();
         self.texts = (0..FORMATS.len()).map(|i| agent::render(i, &t)).collect();
         self.lacking = (0..FORMATS.len()).map(|i| t.lacks_key(i)).collect();
@@ -442,8 +448,8 @@ impl Screen for Export {
                 ),
                 st(WARN),
             )
-        } else if self.server.is_some() && !self.secrets.is_empty() {
-            // its host tells this computer only the key Corral uses there, not the clients' own ones
+        } else if self.one_key {
+            // its host (an older Corral) told this computer only the key Corral uses there
             sp(
                 tr!(
                     "⚠ a router of another computer: every format gets the key Corral uses there; its clients' own keys are exported on its host",
@@ -592,6 +598,69 @@ mod tests {
         assert!(!k.draw().contains("SECRETSECRET"), "{}", k.draw());
         k.ctx().servers.clear(); // gone from the list too
         assert!(!k.draw().contains("SECRETSECRET"), "{}", k.draw());
+    }
+
+    /// A router on another computer whose host sends its whole key list in watch's hello (R2-1):
+    /// each format gets its own client's key, the general one goes to the clients with none, no
+    /// key shows, and there is no "one key for all" warning.
+    #[test]
+    fn a_remote_routers_exports_give_each_client_its_key() {
+        let _servers = crate::fake::shared_servers();
+        let mut keys = preset::Keys::default();
+        keys.general.push(preset::new_key().unwrap());
+        let aider = keys.add("aider").unwrap();
+        let webui = keys.add("open-webui").unwrap();
+        let general = keys.general[0].clone();
+        // what `corral watch` on the host writes, replayed from a file instead of ssh
+        let dir = crate::common::home().join("r2-remote-keys");
+        fs::create_dir_all(&dir).unwrap();
+        let wire = dir.join("wire.txt");
+        let hello = serde_json::json!({"key": general, "keys": keys.value()});
+        fs::write(&wire, format!("\u{1e}hello {hello}\n\u{1e}end\n")).unwrap();
+        #[cfg(windows)]
+        let cat = {
+            let mut c = std::process::Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(c.args(["/C", "type"]), format!("\"{}\"", wire.display()));
+            c
+        };
+        #[cfg(not(windows))]
+        let cat = {
+            let mut c = std::process::Command::new("cat");
+            c.arg(&wire);
+            c
+        };
+        let link = crate::remote::connect(cat, 18396).unwrap();
+        let host_run = crate::remote::Running {
+            pid: 1,
+            url: "http://localhost:18301".into(),
+            health: "ok".into(),
+            started: 1,
+            keep: true,
+            log: "/home/ada/.corral/logs/llama.log".into(),
+            info: crate::dashboard::Info { alias: "r2-remote".into(), router: true, ..Default::default() },
+            served: vec![],
+        };
+        let s = Server::remote("ws", &host_run, link);
+        assert_eq!(s.remote_keys(), Some(keys.value().as_str()));
+        let id = s.id;
+        let mut c = ctx();
+        c.servers.push(s);
+        let e = Export::remote(&c, id);
+        let text = |i: usize| e.texts[i].2.clone();
+        assert!(text(4).contains(&webui) && !text(4).contains(&aider), "Open WebUI: {}", text(4));
+        assert!(text(7).contains(&aider) && !text(7).contains(&webui), "aider: {}", text(7));
+        assert!(text(1).contains(&general) && !text(1).contains(&aider), "Qwen Code: {}", text(1));
+        assert!(!e.lacking.iter().any(|&l| l), "every client has a key");
+        let mut h = Harness::new(Box::new(e), c);
+        for _ in FORMATS {
+            let screen = h.draw();
+            for k in [&aider, &webui, &general] {
+                assert!(!screen.contains(&k[..12]), "{screen}");
+            }
+            assert!(!screen.contains("ogni formato riceve la chiave"), "{screen}");
+            h.key(KeyCode::Tab);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// R4-12: a recipe finds the local models in the background (no folder walk in on()), then
