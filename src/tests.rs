@@ -764,6 +764,25 @@ mod system {
         }
     }
 
+    /// Windows has no interrupt for one process (see `common::stop`): the kill comes at once, grace
+    /// or not, and takes what the child started (cmd runs ping as its own child).
+    #[cfg(windows)]
+    #[test]
+    fn stop_kills_at_once() {
+        let (child, rx) = common::spawn_merged(shell("echo ready&& ping -n 30 127.0.0.1 > NUL")).unwrap();
+        assert_eq!(rx.recv().unwrap(), "ready");
+        std::thread::sleep(Duration::from_millis(300));
+        let tree = common::descendants(&common::process_table(), child.id());
+        assert!(!tree.is_empty(), "ping under cmd");
+        let child = std::sync::Mutex::new(child);
+        let t0 = Instant::now();
+        common::stop(&child, Duration::from_secs(20));
+        assert!(t0.elapsed() < Duration::from_secs(10), "no grace on Windows");
+        assert_eq!(common::exit_code(&child.lock().unwrap().wait().unwrap()), 1); // TerminateProcess's
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(tree.iter().all(|&p| !common::same_process(p, 0)), "{tree:?}");
+    }
+
     /// Child half of `quit_signal_runs_stops`: does nothing unless that test starts it.
     #[test]
     fn quit_child() {
@@ -1359,6 +1378,33 @@ mod remote_hosts {
         }
     }
 
+    /// `cat path`, Windows' too: what a link reads from ssh, replayed from a file.
+    pub(super) fn cat(path: &Path) -> Command {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(c.args(["/C", "type"]), format!("\"{}\"", path.display()));
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("cat");
+            c.arg(path);
+            c
+        }
+    }
+
+    /// A child that has already ended.
+    pub(super) fn ended_child() -> std::process::Child {
+        let mut quick = Command::new(if cfg!(windows) { "cmd" } else { "true" });
+        if cfg!(windows) {
+            quick.args(["/C", "exit"]);
+        }
+        let mut child = quick.spawn().unwrap();
+        child.wait().unwrap();
+        child
+    }
+
     /// A run file for a process that has already ended (nothing answers on its port either).
     fn gone_run(log: &Path) -> RunFile {
         let mut quick = Command::new(if cfg!(windows) { "cmd" } else { "true" });
@@ -1382,7 +1428,6 @@ mod remote_hosts {
 
     /// A run file left by a reboot whose pid now belongs to another program: not a server, so
     /// `corral stop` leaves that program alone.
-    #[cfg(unix)]
     #[test]
     fn a_reused_pid_is_not_a_server() {
         let mut run = gone_run(Path::new("/nonexistent"));
@@ -1426,25 +1471,23 @@ mod remote_hosts {
         assert!(Problem::Missing.hint("ws").starts_with("u: "));
     }
 
-    /// The command line that finds Corral on the host, run by a real sh: ~/.local/bin first.
-    #[cfg(unix)]
+    /// The command line that finds Corral on the host, run by a real sh (on Windows Git's, the
+    /// fake hosts' one): ~/.local/bin first.
     #[test]
     fn corral_on_the_host() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("remote-home");
         let bin = dir.join(".local").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("corral"), "#!/bin/sh\necho \"args: $*\"\n").unwrap();
-        std::fs::set_permissions(bin.join("corral"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("corral"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let line = remote::corral_command(&["start", "/m/my model.gguf", "--preset", "it's"]);
         let run = |home: &Path| {
-            let out = Command::new("sh")
-                .arg("-c")
-                .arg(&line)
-                .env("HOME", home)
-                .env("PATH", "/usr/bin:/bin")
-                .output()
-                .unwrap();
+            let out =
+                crate::fake::sh().arg("-c").arg(&line).env("HOME", home).env("PATH", "/usr/bin:/bin").output().unwrap();
             (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
         };
         assert_eq!(run(&dir), (Some(0), "args: start /m/my model.gguf --preset it's".to_string()));
@@ -1486,7 +1529,6 @@ mod remote_hosts {
 
     /// `corral watch` on one side, the link on the other: the hello with the key, the log
     /// (a greeting of the host's shell before the hello is not log), the GPUs, the end.
-    #[cfg(unix)]
     #[test]
     fn watch_and_link() {
         use crate::server::Server;
@@ -1513,9 +1555,7 @@ mod remote_hosts {
         assert!(text.contains("\n end\n") && text.contains("\n hello {\"key\": \"rubata\"}\n"));
         let wire = dir.join("wire.txt");
         std::fs::write(&wire, &sent).unwrap();
-        let mut cat = Command::new("cat");
-        cat.arg(&wire);
-        let link = remote::connect(cat, 18399).unwrap();
+        let link = remote::connect(cat(&wire), 18399).unwrap();
         assert_eq!(link.hello["key"], "sk-segreto");
         let host_run = remote::Running {
             pid: run.pid,
@@ -1544,9 +1584,7 @@ mod remote_hosts {
         // the same stream cut before the end: the link dropped, the server may still run there
         let cut = text.split("\u{1e}end").next().unwrap();
         std::fs::write(&wire, cut).unwrap();
-        let mut cat = Command::new("cat");
-        cat.arg(&wire);
-        let mut s = Server::remote("ws", &host_run, remote::connect(cat, 18399).unwrap());
+        let mut s = Server::remote("ws", &host_run, remote::connect(cat(&wire), 18399).unwrap());
         let t0 = Instant::now();
         while s.running() && t0.elapsed() < Duration::from_secs(10) {
             s.pump();
@@ -1554,8 +1592,19 @@ mod remote_hosts {
         }
         assert_eq!(s.dash.state().0, "scollegato");
         // no hello: ssh's last words are the error
-        let mut fail = Command::new("sh");
-        fail.args(["-c", "echo 'ssh: connect to host ws port 22: Connection refused' >&2; exit 255"]);
+        let refused = "ssh: connect to host ws port 22: Connection refused";
+        #[cfg(windows)]
+        let fail = {
+            let mut c = Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(c.arg("/C"), format!("(echo {refused})1>&2& exit 255"));
+            c
+        };
+        #[cfg(not(windows))]
+        let fail = {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("echo '{refused}' >&2; exit 255")]);
+            c
+        };
         let e = remote::connect(fail, 18399).err().unwrap();
         assert_eq!(e, "ssh: connect to host ws port 22: Connection refused");
         let _ = std::fs::remove_dir_all(dir);
@@ -1586,7 +1635,6 @@ mod rpc {
     }
 
     /// `corral rpc`'s stream on one side, the link on the other, and the command it changes.
-    #[cfg(unix)]
     #[test]
     fn lend_and_add_rpc() {
         use crate::remote::{self, RpcLink};
@@ -1595,8 +1643,7 @@ mod rpc {
         let dir = std::env::temp_dir().join(format!("corral-rpc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // the RPC server has ended already: hello, then the end
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
+        let mut child = super::remote_hosts::ended_child();
         let (_tx, output) = std::sync::mpsc::channel::<String>();
         let mut log = std::fs::File::create(dir.join("rpc.log")).unwrap();
         let devices = ["Vulkan0: NVIDIA GeForce RTX 4090 (24210 MiB, 23700 MiB free)"];
@@ -1605,9 +1652,7 @@ mod rpc {
         crate::cli::lend(&mut sent, &mut child, &output, &mut log, &hello).unwrap();
         let wire = dir.join("wire.txt");
         std::fs::write(&wire, &sent).unwrap();
-        let mut cat = std::process::Command::new("cat");
-        cat.arg(&wire);
-        let link = RpcLink::new("ws", remote::connect(cat, 50060).unwrap());
+        let link = RpcLink::new("ws", remote::connect(super::remote_hosts::cat(&wire), 50060).unwrap());
         assert_eq!((link.host.as_str(), link.port, link.version.as_str()), ("ws", 50060, "b12300 · abc"));
         assert_eq!(link.devices, devices);
         // --rpc with the tunnel here; an explicit device list gets the lent ones (RPC0, …)
@@ -1794,9 +1839,8 @@ mod tuning {
     }
 }
 
-/// Against the fakes of `crate::fake`: the web and, on Unix, llama.cpp.
+/// Against the fakes of `crate::fake`: the web and llama.cpp.
 mod fakes {
-    #[cfg(unix)]
     use crate::preset;
     use crate::{fake, hub, installs, news};
 
@@ -1835,7 +1879,6 @@ mod fakes {
         let _ = fake::local("http://127.0.0.1:1/x");
     }
 
-    #[cfg(unix)]
     #[test]
     fn llama_cpp_tools() {
         let inst = fake::install();
@@ -2017,7 +2060,6 @@ mod installs_w3 {
             src_dir: None,
         };
         assert!(installs::verify(&none).is_err(), "no llama-server: not a working install");
-        #[cfg(unix)]
         assert_eq!(installs::verify(&crate::fake::install()).unwrap(), "b9999 · abc1234");
     }
 
@@ -2377,12 +2419,9 @@ fn bench_with_layers_on_auto_is_sized_first() {
     // layers set: no sizing needed
     p.insert("ngl".into(), "20".into());
     assert_eq!(crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap(), ["-ngl", "20"]);
-    #[cfg(unix)]
-    {
-        // the fake tools answer --help with llama-server's flags, -fitt among them: llama-bench fits
-        let m = Path::new("/x/m.gguf");
-        assert_eq!(crate::bench::fitted_params(&crate::fake::install(), m, &defaults(m)).unwrap(), ["-fitt", "1024"]);
-    }
+    // the fake tools answer --help with llama-server's flags, -fitt among them: llama-bench fits
+    let m = Path::new("/x/m.gguf");
+    assert_eq!(crate::bench::fitted_params(&crate::fake::install(), m, &defaults(m)).unwrap(), ["-fitt", "1024"]);
 }
 
 #[test]

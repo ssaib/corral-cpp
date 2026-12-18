@@ -191,16 +191,16 @@ const BACKGROUND: [&str; 5] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
 
 /// The user's ssh (in the tests a fake one that plays the hosts on this computer, see `fake`).
 fn ssh() -> Command {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     return Command::new(crate::fake::llama_cpp().join("ssh"));
-    #[cfg(not(all(test, unix)))]
+    #[cfg(not(test))]
     Command::new("ssh")
 }
 
 fn scp() -> Command {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     return Command::new(crate::fake::llama_cpp().join("scp"));
-    #[cfg(not(all(test, unix)))]
+    #[cfg(not(test))]
     Command::new("scp")
 }
 

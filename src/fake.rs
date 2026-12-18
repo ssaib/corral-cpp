@@ -8,10 +8,10 @@
 //!   `route` adds or replaces a page.
 //! - llama.cpp: `llama_cpp()` is a folder of scripts named like its tools (llama-server,
 //!   llama-fit-params, llama-bench, rpc-server) that run this very test binary again as
-//!   `fake_tool` (see the end of the file), which plays the tool. Unix only.
-
-// the tests that use the llama.cpp and ssh fakes, and some of the web's, run on Unix only
-#![cfg_attr(windows, allow(dead_code))]
+//!   `fake_tool` (see the end of the file), which plays the tool. On Windows the scripts are
+//!   copies of a small program, examples/fake_tool.rs, that does what they do.
+//! - Other computers: ssh, scp and corral in the same folder play hosts that live in folders of
+//!   this test run (`host`); the commands Corral sends them go to a POSIX sh (on Windows Git's).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -286,6 +286,9 @@ fn canned(path: &str) -> Reply {
 
 // -- llama.cpp ---------------------------------------------------------------------------------
 
+/// The tools of `llama_cpp()`.
+const TOOLS: [&str; 7] = ["llama-server", "llama-fit-params", "llama-bench", "rpc-server", "ssh", "scp", "corral"];
+
 /// A folder of scripts named like llama.cpp's tools, each running this test binary again as
 /// `fake_tool`, which plays that tool. Made once per test run, next to the test data.
 #[cfg(unix)]
@@ -296,7 +299,7 @@ pub fn llama_cpp() -> std::path::PathBuf {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let tests = dir.parent().expect("test folder").to_path_buf();
-        for tool in ["llama-server", "llama-fit-params", "llama-bench", "rpc-server", "ssh", "scp", "corral"] {
+        for tool in TOOLS {
             let script = format!(
                 // libtest's own "running 1 test" goes nowhere: the tool's stdout is fd 3 (see fake_tool)
                 "#!/bin/sh\nCORRAL_FAKE_TOOL={tool} CORRAL_FAKE_DIR='{}' exec '{}' --exact fake::fake_tool --ignored \
@@ -313,8 +316,29 @@ pub fn llama_cpp() -> std::path::PathBuf {
     DIR.clone()
 }
 
+/// The same folder on Windows, which runs no scripts: copies of examples/fake_tool.exe named like
+/// the tools, and the file that tells them this test binary and this test run's folder.
+#[cfg(windows)]
+pub fn llama_cpp() -> std::path::PathBuf {
+    static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        let dir = crate::common::BASE.parent().expect("test folder").join("fake-llama.cpp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tests = dir.parent().expect("test folder").to_path_buf();
+        // target/<profile>/examples/fake_tool.exe, this binary in target/<profile>/deps or deeper
+        let launcher = exe.ancestors().map(|d| d.join("examples").join("fake_tool.exe")).find(|p| p.is_file());
+        let launcher =
+            launcher.expect("examples/fake_tool.exe: `cargo test` builds it, or `cargo build --example fake_tool`");
+        for tool in TOOLS {
+            std::fs::copy(&launcher, dir.join(format!("{tool}.exe"))).unwrap();
+        }
+        std::fs::write(dir.join("fake_tool.cfg"), format!("{}\n{}\n", exe.display(), tests.display())).unwrap();
+        dir
+    });
+    DIR.clone()
+}
+
 /// An install made of the fake tools.
-#[cfg(unix)]
 pub fn install() -> crate::installs::Install {
     crate::installs::Install {
         name: "fake-b9999".into(),
@@ -373,6 +397,8 @@ fn fake_tool() {
         libc::dup2(3, 1);
         libc::close(3);
     }
+    #[cfg(windows)]
+    win::real_stdout();
     let args: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
     let code = play(&tool, &args);
     let _ = std::io::stdout().flush();
@@ -661,8 +687,8 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
 }
 
 /// The fake builds' archives at their GitHub download addresses: one folder with the fake tools,
-/// as the real releases have it.
-#[cfg(unix)]
+/// as the real releases have it. A .tar.gz, or on Windows the .zip of the Windows assets (made by
+/// System32's bsdtar, as Corral reads it: Git's GNU tar first in PATH can't).
 pub fn serve_release() {
     static ARCHIVE: LazyLock<Vec<u8>> = LazyLock::new(|| {
         let dir = crate::common::BASE.parent().expect("test folder").join("fake-release");
@@ -671,9 +697,14 @@ pub fn serve_release() {
         for e in std::fs::read_dir(llama_cpp()).unwrap().flatten() {
             std::fs::copy(e.path(), top.join(e.file_name())).unwrap();
         }
-        let archive = dir.join("release.tar.gz");
-        let ok = std::process::Command::new("tar")
-            .arg("-czf")
+        let (tar, archive, create) = match std::env::var_os("SystemRoot") {
+            Some(root) if cfg!(windows) => {
+                (std::path::PathBuf::from(root).join("System32").join("tar.exe"), dir.join("release.zip"), "-acf")
+            }
+            _ => ("tar".into(), dir.join("release.tar.gz"), "-czf"),
+        };
+        let ok = std::process::Command::new(tar)
+            .arg(create)
             .arg(&archive)
             .arg("-C")
             .arg(&dir)
@@ -706,16 +737,19 @@ fn host_dir(tests: &std::path::Path, name: &str) -> std::path::PathBuf {
     tests.join("hosts").join(name)
 }
 
+/// The fake Corral's file name (the folder's tools are .exe on Windows).
+const CORRAL: &str = if cfg!(windows) { "corral.exe" } else { "corral" };
+
 /// A host the fake ssh reaches: its Corral (with the fake llama.cpp, one model, a profile) in its
 /// own data folder, `corral` in its ~/.local/bin unless the name says "nocorral". Its data folder.
-#[cfg(unix)]
 pub fn host(name: &str) -> std::path::PathBuf {
     let dir = host_dir(crate::common::BASE.parent().expect("test folder"), name);
     let data = dir.join("data");
     let bin = dir.join("home").join(".local").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    if !name.contains("nocorral") {
-        std::fs::copy(llama_cpp().join("corral"), bin.join("corral")).unwrap();
+    // once: Windows refuses to overwrite a program that runs (that host's Corral of another test)
+    if !name.contains("nocorral") && !bin.join(CORRAL).exists() {
+        std::fs::copy(llama_cpp().join(CORRAL), bin.join(CORRAL)).unwrap();
     }
     let inst = install();
     let inst_dir = data.join("installs").join(&inst.name);
@@ -786,13 +820,32 @@ fn ssh(args: &[String]) -> i32 {
     }
     let tests = std::path::PathBuf::from(std::env::var_os("CORRAL_FAKE_DIR").unwrap_or_default());
     let dir = host_dir(&tests, host);
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .env("HOME", dir.join("home"))
-        .env("CORRAL_FAKE_BASE", dir.join("data"))
-        .status();
+    // the host is this computer, but Git's sh would name it MINGW64_NT-…: what a Windows host is
+    #[cfg(windows)]
+    if command == "uname -sm" {
+        println!("Windows {}", std::env::consts::ARCH);
+        return 0;
+    }
+    let status =
+        sh().arg("-c").arg(&command).env("HOME", dir.join("home")).env("CORRAL_FAKE_BASE", dir.join("data")).status();
     status.ok().and_then(|s| s.code()).unwrap_or(255)
+}
+
+/// The host's shell: sh, on Windows Git's (where `uname` says Windows, see `ssh`), told to pass
+/// the arguments that look like paths to the programs it runs as they are.
+pub fn sh() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let found = crate::common::which("sh").or_else(|| {
+            let git = |var: &str| std::env::var_os(var).map(|d| std::path::PathBuf::from(d).join("Git/bin/sh.exe"));
+            ["ProgramFiles", "ProgramW6432"].into_iter().filter_map(git).find(|p| p.is_file())
+        });
+        let mut c = std::process::Command::new(found.expect("the fake hosts need a POSIX sh: Git for Windows has one"));
+        c.env("MSYS_NO_PATHCONV", "1").env("MSYS2_ARG_CONV_EXCL", "*");
+        c
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("sh")
 }
 
 /// scp of this Corral to a host: the host gets the fake Corral instead (this one is a test binary).
@@ -804,11 +857,50 @@ fn scp(args: &[String]) -> i32 {
         return 1;
     }
     let tests = std::path::PathBuf::from(std::env::var_os("CORRAL_FAKE_DIR").unwrap_or_default());
-    match std::fs::copy(tests.join("fake-llama.cpp").join("corral"), path) {
+    // the host's shell named the folder: on Windows a path of Git's sh (/tmp/…, /c/…)
+    #[cfg(windows)]
+    let path = &match sh().args(["-c", "cygpath -w \"$1\"", "sh", path]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => path.to_string(),
+    };
+    match std::fs::copy(tests.join("fake-llama.cpp").join(CORRAL), path) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("scp: {path}: {e}");
             1
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, h: *mut c_void) -> i32;
+        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    /// examples/fake_tool's stdout, kept in the handle CORRAL_FAKE_STDOUT names while libtest
+    /// printed its header to NUL (fd 3 on Unix). Rust's stdout looks the handle up at every write.
+    /// No std handle stays inheritable: the processes a tool starts get theirs from Rust, which
+    /// copies them, and one handed down unasked would keep a pipe of the caller open.
+    pub fn real_stdout() {
+        let out = std::env::var("CORRAL_FAKE_STDOUT").ok().and_then(|h| h.parse::<usize>().ok());
+        unsafe {
+            if let Some(h) = out {
+                SetStdHandle(STD_OUTPUT_HANDLE, h as *mut c_void);
+            }
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }
