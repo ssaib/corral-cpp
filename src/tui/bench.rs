@@ -27,13 +27,16 @@ enum Msg {
 pub struct Bench {
     model: PathBuf,
     inst: Option<Install>,
-    args: Vec<String>,
+    args: Vec<String>, // what the command line shows
+    name: String,      // the preset measured
+    preset: Preset,
     task: Option<Task<Msg>>,
     cancel: Arc<AtomicBool>,
     last: String,
     error: String,
     rows: Vec<Record>,
     list: List,
+    warned: bool, // the first tick: a word on the other servers
 }
 
 impl Bench {
@@ -42,12 +45,15 @@ impl Bench {
             model: model.into(),
             inst: ctx.hw.inst.clone(),
             args: params(p),
+            name: crate::preset::preset_name(&ctx.state, model),
+            preset: p.clone(),
             task: None,
             cancel: Arc::new(AtomicBool::new(false)),
             last: String::new(),
             error: String::new(),
             rows: vec![],
             list: List::new(0),
+            warned: false,
         };
         b.reload();
         b.run();
@@ -68,12 +74,13 @@ impl Bench {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let model = self.model.clone();
-        let args = self.args.clone();
+        let (name, p) = (self.name.clone(), self.preset.clone());
         self.task = Some(Task::spawn(move |tx| {
             let mut progress = |l: String| {
                 let _ = tx.send(Msg::Line(l));
             };
-            let rec = measure(&inst, &model, &args, &cancel, &mut progress);
+            // layers on auto are fitted first; the record keeps the preset and the build
+            let rec = measure_preset(&inst, &model, &name, &p, &cancel, &mut progress);
             let _ = tx.send(Msg::Done(rec));
         }));
     }
@@ -164,6 +171,9 @@ impl Screen for Bench {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.warned, true) {
+            super::tune::warn_others(ctx);
+        }
         let Some(t) = self.task.as_mut() else { return Act::None };
         let (msgs, done) = (t.poll(), t.done);
         for m in msgs {

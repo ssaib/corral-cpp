@@ -18,7 +18,7 @@ use crate::common::*;
 use crate::lang::pick;
 use crate::preset::{self, Choices, FIELDS, Fit, Flags, Gguf, OT_PRESETS};
 use crate::remote::{self, RpcLink};
-use crate::server::{self, Launch};
+use crate::server::{self, Launch, Server};
 use crate::{help, installs};
 
 fn sec_color(sec: &str) -> u32 {
@@ -40,8 +40,7 @@ pub struct Config {
     preset: Preset,
     defaults: Preset,
     size: u64,
-    list: List,
-    editing: Option<TextInput>,
+    table: OptionTable,
     near: Vec<PathBuf>, // mmproj files next to the model
     est: Option<Task<Result<Fit, String>>>,
     fitted: String,
@@ -49,6 +48,17 @@ pub struct Config {
     adv: bool,           // advanced rows shown
     picks: Vec<PathBuf>, // files offered by the open file chooser
     hosts: Vec<String>,  // hosts offered by the open RPC chooser
+    shown: Option<Shown>,
+    changed: bool,   // edited while the model runs: a restart applies it
+    refreshed: bool, // the free VRAM read again for this visit
+}
+
+/// What the screen shows that is worked out from the preset (and asks the disk): made again
+/// after a change, not at every frame.
+struct Shown {
+    install: String, // the install the command is for
+    cmd: String,
+    missing: Vec<&'static str>, // path fields whose file doesn't exist
 }
 
 fn is_lora(p: &Path) -> bool {
@@ -71,7 +81,7 @@ impl Config {
             preset,
             defaults: preset::defaults(model),
             size: preset::model_size(model),
-            editing: None,
+            table: OptionTable::default(),
             near: preset::mmprojs_near(model),
             est: None,
             fitted: String::new(),
@@ -79,9 +89,11 @@ impl Config {
             adv: false,
             picks: vec![],
             hosts: vec![],
-            list: List::new(0),
+            shown: None,
+            changed: false,
+            refreshed: false,
         };
-        c.list.set_len(c.rows().len());
+        c.table.list.set_len(c.rows().len());
         c
     }
 
@@ -99,15 +111,15 @@ impl Config {
     }
 
     fn field(&self) -> Option<usize> {
-        self.rows().get(self.list.sel).copied().flatten()
+        self.rows().get(self.table.list.sel).copied().flatten()
     }
 
     fn toggle(&mut self) {
-        let cur = self.rows().get(self.list.sel).copied().flatten();
+        let cur = self.rows().get(self.table.list.sel).copied().flatten();
         self.adv = !self.adv;
         let rows = self.rows();
-        self.list.set_len(rows.len());
-        self.list.sel =
+        self.table.list.set_len(rows.len());
+        self.table.list.sel =
             rows.iter().position(|r| r.is_some() && *r == cur).or(rows.iter().position(Option::is_none)).unwrap_or(0);
     }
 
@@ -147,6 +159,25 @@ impl Config {
         if let Err(e) = preset::put_preset(&mut ctx.state, &self.model, &self.preset) {
             ctx.error(e);
         }
+        self.shown = None;
+        self.changed |= running_copy(ctx, &self.model).is_some();
+    }
+
+    fn show(&self, ctx: &Ctx) -> Shown {
+        let mut cmd = match &ctx.hw.inst {
+            Some(i) => shell_join(&preset::build_cmd(&installs::server(i), &self.model, &self.preset, None)),
+            None => "—".into(),
+        };
+        let hosts = preset::rpc_hosts(&self.preset);
+        if !hosts.is_empty() {
+            cmd += &trf!(" --rpc <tunnels to {}>", " --rpc <tunnel verso {}>", hosts.join(", ")); // added at launch
+        }
+        let missing = ["mmproj", "draft", "lora"]
+            .into_iter()
+            .filter(|k| !self.preset[*k].is_empty() && !Path::new(&self.preset[*k]).exists())
+            .collect();
+        let install = ctx.hw.inst.as_ref().map_or(String::new(), |i| i.name.clone());
+        Shown { install, cmd: masked(&cmd, &[self.preset["api_key"].as_str()]), missing }
     }
 
     fn edit(&mut self, row: usize, ctx: &mut Ctx) {
@@ -163,18 +194,15 @@ impl Config {
         }
         let cur = self.preset[f.key].clone();
         match f.choices {
-            Choices::Free => self.editing = Some(TextInput::new(&cur)),
-            Choices::List(choices) => {
-                let rows = choices
-                    .iter()
-                    .map(|c| vec![cell(if c.is_empty() { tr!("(server default)", "(default server)") } else { c })])
-                    .collect();
-                let sel = choices.iter().position(|c| *c == cur).unwrap_or(0);
-                ctx.ask("list", Modal::choose(pick(f.label), &[tr!("value", "valore")], rows, sel));
-            }
+            Choices::Free => self.table.edit_text(&cur),
+            Choices::List(choices) => ctx
+                .ask("list", choices_modal(pick(f.label), choices, &cur, tr!("(server default)", "(default server)"))),
             Choices::Mmproj => self.choose_file(ctx, pick(f.label), self.near.clone(), &cur),
             Choices::Model => {
-                let models = preset::local_models().into_iter().filter(|p| *p != self.model && !is_lora(p)).collect();
+                let models = crate::models::all_paths(&ctx.state)
+                    .into_iter()
+                    .filter(|p| *p != self.model && !is_lora(p))
+                    .collect();
                 let title = tr!(
                     "draft model (same family/vocabulary, much smaller)",
                     "modello draft (stessa famiglia/vocabolario, molto più piccolo)"
@@ -182,7 +210,7 @@ impl Config {
                 self.choose_file(ctx, title, models, &cur)
             }
             Choices::Lora => {
-                let loras = preset::local_models().into_iter().filter(|p| is_lora(p)).collect();
+                let loras = crate::models::all_paths(&ctx.state).into_iter().filter(|p| is_lora(p)).collect();
                 self.choose_file(ctx, pick(f.label), loras, &cur)
             }
             Choices::Ot => {
@@ -324,6 +352,14 @@ impl Config {
                 self.store(ctx);
                 ctx.toast(tr!("preset back to the defaults", "preset riportato ai default"), OK);
             }
+            ("restart", Answer::Yes) => {
+                if let Some(id) = running_copy(ctx, &self.model).map(|s| s.id) {
+                    match ctx.restart(id) {
+                        Ok(()) => self.changed = false,
+                        Err(e) => ctx.error(e),
+                    }
+                }
+            }
             ("fit", Answer::Yes) => {
                 let fitted = self.fitted.clone();
                 preset::apply_fit(&mut self.preset, &fitted);
@@ -337,10 +373,10 @@ impl Config {
     fn submit(&mut self, v: String, ctx: &mut Ctx) {
         let Some(i) = self.field() else { return };
         let f = &FIELDS[i];
-        let v = if v == "-" { f.default.to_string() } else { v.trim().to_string() }; // "-" = back to the default
+        let v = typed_value(&v, f.default);
         match preset::check(f.key, &v) {
             Ok(()) => {
-                self.editing = None;
+                self.table.done();
                 self.set(ctx, f.key, v);
             }
             Err(e) => ctx.error(e),
@@ -409,14 +445,8 @@ impl Config {
         let short = help::of(fl.key).map_or("", |h| h.0);
         let def = if fl.default.is_empty() { tr!("server default", "default del server") } else { fl.default };
         let dense = self.gguf.as_ref().is_some_and(|g| g.experts == 0);
-        let status = if self.editing.is_some() {
-            sp(
-                trf!(
-                    "✎ enter confirms · esc cancels · ctrl+u clears · - = {def}",
-                    "✎ invio conferma · esc annulla · ctrl+u svuota · - = {def}"
-                ),
-                st(CYAN),
-            )
+        let status = if self.table.editing.is_some() {
+            OptionTable::hint(fl.default)
         } else if self.est.is_some() {
             sp(
                 format!(
@@ -453,17 +483,21 @@ impl Screen for Config {
         trf!("set up · {} · {}", "configura · {} · {}", fname(&ps(&self.model)), self.pname)
     }
 
-    fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
-        if self.editing.is_some() {
+    fn keys(&self, ctx: &Ctx) -> Vec<Key> {
+        if self.table.editing.is_some() {
             return vec![
                 (KeyCode::Enter, tr!("enter", "invio"), tr!("confirm", "conferma")),
                 (KeyCode::Esc, "esc", tr!("cancel", "annulla")),
             ];
         }
-        vec![
-            (KeyCode::Enter, tr!("enter", "invio"), tr!("edit", "modifica")),
+        let restart = self.changed && running_copy(ctx, &self.model).is_some();
+        let mut k = vec![(KeyCode::Enter, tr!("enter", "invio"), tr!("edit", "modifica"))];
+        if restart {
+            k.push((KeyCode::Char('r'), "r", tr!("restart to apply", "riavvia per applicare")));
+        }
+        k.extend([
             (KeyCode::Char('a'), "a", tr!("start server", "avvia server")),
-            (KeyCode::Char('v'), "v", tr!("VRAM estimate", "stima VRAM")),
+            (KeyCode::Char('m'), "m", tr!("memory estimate", "stima memoria")),
             (KeyCode::Char('b'), "b", "benchmark"),
             (KeyCode::Char('o'), "o", tr!("optimize", "ottimizza")),
             (KeyCode::Char('?'), "?", tr!("help", "aiuto")),
@@ -474,26 +508,36 @@ impl Screen for Config {
             ),
             (KeyCode::Char('d'), "d", tr!("reset to defaults", "ripristina default")),
             (KeyCode::Esc, "esc", tr!("back", "indietro")),
+        ]);
+        k
+    }
+
+    fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
+        vec![
+            (KeyCode::Char('r'), "r", tr!("restart the running server", "riavvia il server attivo")),
+            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
         ]
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
-        let mut shown = match &ctx.hw.inst {
-            Some(i) => shell_join(&preset::build_cmd(&installs::server(i), &self.model, &self.preset, None)),
-            None => "—".into(),
-        };
-        let hosts = preset::rpc_hosts(&self.preset);
-        if !hosts.is_empty() {
-            shown += &trf!(" --rpc <tunnels to {}>", " --rpc <tunnel verso {}>", hosts.join(", ")); // added at launch
+        let install = ctx.hw.inst.as_ref().map_or("", |i| i.name.as_str());
+        if self.shown.as_ref().is_none_or(|s| s.install != install) {
+            self.shown = Some(self.show(ctx)); // after a change only: it asks the disk
         }
-        if !self.preset["api_key"].is_empty() {
-            shown = shown.replace(&self.preset["api_key"], "•••");
+        let Some(cached) = self.shown.take() else { return };
+        let cmd_h = command_height(&cached.cmd, area.width, 6);
+        let (help_title, mut help_lines) = self.help_panel();
+        if self.changed
+            && let Some(s) = running_copy(ctx, &self.model)
+        {
+            let msg = trf!(
+                "● {} is running with the old values: r restarts it to apply",
+                "● {} è in esecuzione coi valori di prima: r lo riavvia per applicarli",
+                s.dash.alias()
+            );
+            help_lines.push(Line::from(sp(msg, bold(WARN))));
         }
-        let shown = short(&shown);
-        let n = wrapped(&[Line::from(shown.as_str())], area.width.saturating_sub(4));
-        let cmd_h = n.min(6) + 2 + u16::from(n > 1); // word wrap can take one line more than the estimate
-        let (help_title, help_lines) = self.help_panel();
-        let help_h = wrapped(&help_lines, area.width.saturating_sub(4)).clamp(2, 3) + 2;
+        let help_h = wrapped(&help_lines, area.width.saturating_sub(4)).clamp(2, 4) + 2;
         let [info, table, help_area, cmd] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Fill(1),
@@ -565,8 +609,7 @@ impl Screen for Config {
                     _ => v.clone(),
                 };
                 let ok = preset::supported(fl, flags.as_deref());
-                let style = if matches!(fl.key, "mmproj" | "draft" | "lora") && !v.is_empty() && !Path::new(v).exists()
-                {
+                let style = if cached.missing.contains(&fl.key) {
                     st(ERR)
                 } else if ok && changed(i) {
                     bold(FG)
@@ -581,59 +624,47 @@ impl Screen for Config {
             })
             .collect();
         let head = [tr!("section", "sezione"), tr!("parameter", "parametro"), tr!("value", "valore")];
-        self.list.draw(f, table, &head, rows, ctx);
-        if let Some(input) = self.editing.as_mut()
-            && let Some(r) = self.list.cell_rect(self.list.sel, 2)
-        {
-            input.draw(f, r, true);
-        }
+        self.table.draw(f, table, &head, rows, ctx);
         let help_block = block(help_title, bold(CYAN), DIM);
         f.render_widget(Paragraph::new(help_lines).wrap(Wrap { trim: true }).block(help_block), help_area);
-        f.render_widget(
-            Paragraph::new(sp(shown, st(LOAD))).wrap(Wrap { trim: false }).block(panel(tr!("command", "comando"), DIM)),
-            cmd,
-        );
+        command_panel(f, cmd, tr!("command", "comando"), &cached.cmd);
+        self.shown = Some(cached);
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if let Ev::Answer(ALREADY, Answer::Pick(i)) = ev {
+            return on_already(ctx, *i, &self.model, &self.preset);
+        }
         if let Ev::Answer(tag, a) = ev {
             self.answer(tag, a, ctx);
             return Act::None;
         }
-        if let Some(input) = self.editing.as_mut() {
-            return match input.on(ev) {
-                Some(Edit::Submit) => {
-                    let v = input.value.clone();
-                    self.submit(v, ctx);
-                    Act::None
-                }
-                Some(Edit::Cancel) => {
-                    self.editing = None;
-                    Act::None
-                }
-                Some(Edit::Changed) => Act::None,
-                // a click elsewhere ends the edit; other keys (Ctrl+C) go to the defaults
-                None if click(ev).is_some() => {
-                    self.editing = None;
-                    self.on(ev, ctx)
-                }
-                None if matches!(ev, Ev::Key(_)) => Act::Pass,
-                None => Act::None,
-            };
-        }
-        if let Some(Hit::Open(i)) = self.list.on(ev) {
-            self.edit(i, ctx);
-            return Act::None;
+        match self.table.on(ev) {
+            Some(Opt::Submit(v)) => {
+                self.submit(v, ctx);
+                return Act::None;
+            }
+            Some(Opt::Open(i)) => {
+                self.edit(i, ctx);
+                return Act::None;
+            }
+            Some(Opt::Done) => return Act::None,
+            Some(Opt::Pass) => return Act::Pass,
+            None => {}
         }
         match key(ev) {
-            Some(KeyCode::Char('a')) => match launch(ctx, &self.model, &self.preset) {
-                Ok(s) => Act::Push(s),
-                Err(e) => {
-                    ctx.error(e);
-                    Act::None
-                }
-            },
-            Some(KeyCode::Char('v')) if self.est.is_none() => {
+            Some(KeyCode::Char('a')) => start(ctx, &self.model, &self.preset),
+            Some(KeyCode::Char('r')) if running_copy(ctx, &self.model).is_some() => {
+                let q = trf!(
+                    "restart {} with this preset? (requests in progress stop)",
+                    "riavvio {} con questo preset? (le richieste in corso si interrompono)",
+                    fname(&ps(&self.model))
+                );
+                ctx.ask("restart", Modal::ask(&q, false));
+                Act::None
+            }
+            Some(KeyCode::Char('v')) => Act::Push(Box::new(dashboard::Servers::new())),
+            Some(KeyCode::Char('m')) if self.est.is_none() => {
                 self.estimate(ctx);
                 Act::None
             }
@@ -665,9 +696,13 @@ impl Screen for Config {
         self.pname = preset::preset_name(&ctx.state, &self.model);
         self.preset = preset::get_preset(&ctx.state, &self.model);
         self.preset.insert("mmproj".into(), mmproj);
+        self.shown = None;
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.refreshed, true) {
+            ctx.refresh_devices(); // the free VRAM it shows, with the servers running now (B19)
+        }
         if let Some(t) = self.est.as_mut()
             && let Some(r) = t.poll().pop()
         {
@@ -678,6 +713,50 @@ impl Screen for Config {
             }
         }
         Act::None
+    }
+}
+
+/// This computer's running server of `model` (a single-model one).
+pub fn running_copy<'a>(ctx: &'a Ctx, model: &Path) -> Option<&'a Server> {
+    let m = ps(model);
+    ctx.servers.iter().find(|s| !s.dash.is_router() && s.host().is_none() && s.running() && s.dash.info.model == m)
+}
+
+/// The tag of the "it already runs" question; its answer goes to `on_already`.
+pub const ALREADY: &str = "already";
+
+/// Start `model`, or, when it already runs here, ask: its dashboard, another copy, or nothing (U4).
+pub fn start(ctx: &mut Ctx, model: &Path, p: &Preset) -> Act {
+    let Some(s) = running_copy(ctx, model) else { return started(ctx, model, p) };
+    let title = trf!("{} already runs at {}", "{} è già in esecuzione su {}", s.dash.alias(), s.dash.info.endpoint);
+    let rows = vec![
+        vec![cell(tr!("open its dashboard", "apri la sua dashboard")), sp("", st(DIM))],
+        vec![
+            cell(tr!("start another copy", "avvia un'altra copia")),
+            sp(tr!("on the next free port", "sulla prima porta libera"), st(DIM)),
+        ],
+        vec![cell(tr!("cancel", "annulla")), sp("", st(DIM))],
+    ];
+    ctx.ask(ALREADY, Modal::choose(&title, &["", ""], rows, 0));
+    Act::None
+}
+
+/// The answer to `start`'s question.
+pub fn on_already(ctx: &mut Ctx, pick: usize, model: &Path, p: &Preset) -> Act {
+    match pick {
+        0 => running_copy(ctx, model).map_or(Act::None, |s| Act::Push(dashboard::screen_of(s))),
+        1 => started(ctx, model, p),
+        _ => Act::None,
+    }
+}
+
+fn started(ctx: &mut Ctx, model: &Path, p: &Preset) -> Act {
+    match launch(ctx, model, p) {
+        Ok(s) => Act::Push(s),
+        Err(e) => {
+            ctx.error(e);
+            Act::None
+        }
     }
 }
 
@@ -779,6 +858,9 @@ pub fn launch_last(ctx: &mut Ctx) -> Result<Box<dyn Screen>, String> {
     let last = ctx.state.last_model.clone().map(PathBuf::from).filter(|p| p.exists());
     let last =
         last.ok_or(tr!("nothing to start: no last used model", "niente da avviare: nessun ultimo modello usato"))?;
+    if let Some(s) = running_copy(ctx, &last) {
+        return Ok(dashboard::screen_of(s)); // the one a previous Corral left running
+    }
     let p = preset::get_preset(&ctx.state, &last);
     launch(ctx, &last, &p)
 }

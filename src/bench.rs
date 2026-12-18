@@ -212,23 +212,6 @@ fn run(
     Ok(rec)
 }
 
-/// Run llama-bench (see `command`) with its output in logs/, and add the result to the history.
-/// Blocking: run it in a thread. `on_line` gets its progress lines; `cancel` stops it.
-pub fn measure(
-    inst: &Install,
-    model: &Path,
-    args: &[String],
-    cancel: &AtomicBool,
-    on_line: &mut dyn FnMut(String),
-) -> Result<Record, String> {
-    let mut rec = run(inst, model, args, cancel, on_line)?;
-    if rec.build.is_empty() {
-        rec.build = installs::version(inst);
-    }
-    append(&rec)?;
-    Ok(rec)
-}
-
 /// `measure` with preset `name`'s values `p`: the layers on auto are sized first (see
 /// `fitted_params`), and the record keeps the preset's name and the build, for `compare`.
 #[allow(dead_code)] // API for the screens, not wired yet

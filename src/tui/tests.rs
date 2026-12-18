@@ -48,14 +48,14 @@ pub struct Harness {
 impl Harness {
     pub fn new(screen: Box<dyn Screen>, ctx: Ctx) -> Self {
         let servers = Some(crate::fake::shared_servers());
-        let app = App { stack: vec![screen], ctx, footer: Zones::default() };
+        let app = App::new(vec![screen], ctx);
         Self { app, width: 120, height: 36, _servers: servers }
     }
 
     /// For the test that holds run/ alone (`fake::all_servers`).
     #[cfg(unix)]
     pub fn alone(screen: Box<dyn Screen>, ctx: Ctx) -> Self {
-        let app = App { stack: vec![screen], ctx, footer: Zones::default() };
+        let app = App::new(vec![screen], ctx);
         Self { app, width: 120, height: 36, _servers: None }
     }
 
@@ -210,8 +210,16 @@ mod menu {
 
     fn menu() -> Harness {
         let mut h = Harness::new(Box::new(Menu::new()), ctx());
-        h.tick(); // reads the counts
+        counted(&mut h);
         h
+    }
+
+    /// The cards' counts, read in the background, are there.
+    fn counted(h: &mut Harness) {
+        h.tick_until(|h| {
+            let s = h.draw();
+            s.contains("host ssh") || s.contains("ssh host")
+        });
     }
 
     /// A text from outside with escape sequences (write the clipboard, clear the screen) shows up,
@@ -331,8 +339,7 @@ mod menu {
         assert_eq!(h.title(), "installazioni");
         assert!(h.toasts().iter().any(|t| t.contains("nessuna installazione di llama.cpp")));
         h.key(KeyCode::Esc);
-        h.tick();
-        assert!(h.draw().contains("serve llama.cpp (i)"));
+        h.tick_until(|h| h.draw().contains("serve llama.cpp (i)"));
         h.key(KeyCode::Char('a'));
         assert_eq!(h.title(), "installazioni");
         assert!(h.toasts().iter().any(|t| t.contains("serve prima un'installazione")));
@@ -343,7 +350,7 @@ mod menu {
         model("Menu-Tune-Q4_K_M.gguf");
         let mut h = menu();
         h.key(KeyCode::Char('o'));
-        assert!(h.modal_open());
+        h.tick_until(|h| h.modal_open()); // the models, found in the background
         assert!(h.draw().contains("quale modello?"));
         h.typed("1").key(KeyCode::Enter);
         assert!(h.title().starts_with("ottimizza · "), "{}", h.title());
@@ -593,6 +600,7 @@ mod local_models {
         let m = model("Listed-Q4_K_M.gguf");
         let ctx = ctx();
         let mut h = Harness::new(Box::new(Models::new(&ctx)), ctx);
+        h.tick_until(|h| h.draw().contains("Listed-Q4_K_M.gguf")); // the folders, read in the background
         h.click_on("Listed-Q4_K_M.gguf").click_on("Listed-Q4_K_M.gguf");
         assert!(h.title().starts_with("configura · Listed-Q4_K_M.gguf"), "{}", h.title());
         h.key(KeyCode::Esc);
@@ -618,7 +626,7 @@ mod local_models {
         assert_eq!(h.app.ctx.state.model_dirs.len(), 1, "{:?}", h.toasts());
         h.key(KeyCode::Char('f')).key(KeyCode::Home).key(KeyCode::Enter).key(KeyCode::Char('s'));
         assert!(h.app.ctx.state.model_dirs.is_empty());
-        h.key(KeyCode::Char('o')).key(KeyCode::Char('s')); // orphaned presets
+        h.key(KeyCode::Char('X')).key(KeyCode::Char('s')); // orphaned presets
         h.key(KeyCode::Char('u')); // updates: asks Hugging Face
         h.tick_until(|h| h.toasts().iter().any(|t| t.contains("aggiorn") || t.contains("Hugging") || t.contains('✓')));
         let _ = std::fs::remove_file(out);
@@ -632,6 +640,7 @@ mod local_models {
         std::fs::write(&m, crate::fake::gguf(36, 0, 40960, 100)).unwrap();
         let ctx = ctx();
         let mut h = Harness::new(Box::new(Models::new(&ctx)), ctx);
+        h.tick_until(|h| h.draw().contains("Gone-Q4_K_M.gguf"));
         h.select("Gone-Q4_K_M.gguf");
         h.key(KeyCode::Char('x'));
         assert!(h.modal_open());
@@ -704,8 +713,8 @@ mod servers {
         h.typed("ciao").key(KeyCode::Enter);
         h.tick_until(|h| h.draw().contains("modello finto"));
         h.key(KeyCode::Esc);
-        for k in ['f', 'f', 'p', 'p'] {
-            h.key(KeyCode::Char(k));
+        for k in ['f', 'f', ' ', ' '] {
+            h.key(KeyCode::Char(k)); // warnings only and back, pause and on
         }
         h.key(KeyCode::Char('/')).typed("listening").key(KeyCode::Enter);
         assert_eq!(h.app.ctx.servers[0].dash.search, "listening");
@@ -720,7 +729,7 @@ mod servers {
         assert!(h.toasts().iter().any(|t| t.contains("browser")));
         let s = h.draw();
         assert!(s.contains("Served"), "{s}");
-        assert!(s.contains(" esc ") && s.contains(" esci"), "the way out is always in the footer:\n{s}");
+        assert!(s.contains(" esc ") && s.contains("indietro"), "the way out is always in the footer:\n{s}");
         h.key(KeyCode::Char('b')); // background: back, the server keeps running
         assert_eq!(h.depth(), 1);
         assert!(h.app.ctx.servers[0].running());
@@ -731,11 +740,17 @@ mod servers {
         assert!(!h.app.ctx.servers[0].keep);
         h.key(KeyCode::Enter); // its dashboard again
         assert_eq!(h.depth(), 3);
+        h.ctrl('c');
+        assert!(h.modal_open(), "ctrl+c in a dashboard asks before stopping");
+        h.key(KeyCode::Enter); // the default: no
+        assert!(h.app.ctx.servers[0].running() && h.depth() == 3);
         h.key(KeyCode::Esc);
-        assert!(h.modal_open(), "leaving a running server asks first");
+        assert_eq!(h.depth(), 2, "esc goes back to the list");
+        assert!(h.app.ctx.servers[0].running(), "and never stops the server");
         h.key(KeyCode::Char('s'));
-        h.tick_until(|h| h.depth() == 2);
-        assert!(h.app.ctx.servers.iter().all(|s| !s.running()));
+        assert!(h.modal_open(), "stopping from the list asks first");
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
         h.key(KeyCode::Char('x')); // drop the ended ones
         assert!(h.app.ctx.servers.is_empty());
         stop_all(&mut h);
@@ -765,7 +780,8 @@ mod servers {
         h.app.ctx.servers.push(s);
         h.tick_until(|h| h.app.ctx.servers[0].dash.m.health == "ok");
         assert!(h.draw().contains("Killed"));
-        h.key(KeyCode::Char('s')).key(KeyCode::Char('s'));
+        // each stop asks first: s, yes (it stops), then s, yes again (it's killed) if it's still there
+        h.key(KeyCode::Char('s')).key(KeyCode::Char('s')).key(KeyCode::Char('s')).key(KeyCode::Char('s'));
         h.tick_until(|h| !h.app.ctx.servers[0].running());
         stop_all(&mut h);
     }
@@ -801,7 +817,7 @@ mod multi_model {
         h.key(KeyCode::Enter);
         h.key(KeyCode::Down).key(KeyCode::Down).key(KeyCode::Down).key(KeyCode::Enter); // models_max
         h.ctrl('u').typed("2").key(KeyCode::Enter);
-        h.key(KeyCode::Char('v'));
+        h.key(KeyCode::Char('i'));
         assert!(h.draw().contains("[Routed"), "{}", h.draw());
         h.key(KeyCode::Enter);
         // exports for the clients
@@ -821,10 +837,10 @@ mod multi_model {
         h.key(KeyCode::Char('t')).typed("ciao").key(KeyCode::Enter);
         h.tick_until(|h| h.draw().contains("modello finto"));
         h.key(KeyCode::Esc);
-        h.key(KeyCode::Char('f')).key(KeyCode::Char('p')).key(KeyCode::Char('p'));
+        h.key(KeyCode::Char('f')).key(KeyCode::Char(' ')).key(KeyCode::Char(' '));
         h.key(KeyCode::Char('/')).typed("x").key(KeyCode::Enter);
         h.key(KeyCode::Char('c')).key(KeyCode::Char('o')).key(KeyCode::Char('e'));
-        h.key(KeyCode::Esc);
+        h.key(KeyCode::Esc); // export: back to the dashboard
         h.key(KeyCode::Char('s'));
         h.tick_until(|h| !h.app.ctx.servers[0].running());
         h.key(KeyCode::Char('m'));
@@ -883,7 +899,7 @@ mod small_screens {
             h.click_on("llama-test-viewer.log");
         }
         assert_eq!(h.depth(), 2, "{}", h.draw());
-        assert!(h.draw().contains("line 199"));
+        h.tick_until(|h| h.draw().contains("line 199")); // the end of the file, read in the background
         for k in [KeyCode::PageUp, KeyCode::Up, KeyCode::Home, KeyCode::Down, KeyCode::PageDown, KeyCode::End] {
             h.key(k);
         }
@@ -1104,7 +1120,7 @@ mod with_fake_llama_cpp {
         h.key(KeyCode::Home).key(KeyCode::Char('?'));
         assert!(h.modal_open());
         h.key(KeyCode::Enter);
-        h.key(KeyCode::Char('v'));
+        h.key(KeyCode::Char('m')); // the memory estimate
         h.tick_until(|h| h.modal_open());
         assert!(h.draw().contains("applico questi valori"), "{}", h.draw());
         h.key(KeyCode::Char('s'));
@@ -1602,7 +1618,12 @@ mod last_flows {
         }
         s.set_keep(true);
         drop(s); // Corral quits: the server stays
-        let next = Ctx::new(crate::common::State::default());
+        let mut next = Ctx::new(crate::common::State::default());
+        let started = Instant::now();
+        while next.adopting() && started.elapsed().as_secs() < 10 {
+            next.pump(); // the adoption runs in the background
+            thread::sleep(Duration::from_millis(20));
+        }
         let kept = next.servers.iter().find(|s| s.dash.alias() == "Kept").expect("adopted");
         assert!(kept.keep, "kept again by the next Corral");
         assert!(next.toasts.iter().any(|t| t.msg.contains("ripresi")));
@@ -1683,11 +1704,362 @@ mod last_flows {
         h.key(KeyCode::Char('r')); // running: can't be renamed
         assert!(h.toasts().iter().any(|t| t.contains("in esecuzione")));
         h.key(KeyCode::Enter).key(KeyCode::Char('a')); // its editor: start = its dashboard again
+        assert_eq!(h.depth(), 3);
         h.key(KeyCode::Esc);
-        if h.modal_open() {
-            h.key(KeyCode::Char('s'));
-        }
+        assert!(!h.modal_open() && h.depth() == 2, "esc goes back");
+        assert!(h.app.ctx.servers[0].running(), "and leaves it running");
+        h.key(KeyCode::Char('a')).key(KeyCode::Char('s')); // its dashboard again: s stops it
         h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
         stop_all(&mut h);
+    }
+}
+
+/// The interface's own rules, with a stand-in server (a process that only waits): they run on
+/// every system, the fake llama.cpp isn't needed.
+mod interface {
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::router::Status;
+    use crate::tui::dashboard::{Live, Servers, gen_rate};
+    use crate::tui::menu::Menu;
+    use crate::tui::router::{Editor, RouterLive};
+
+    /// A process in place of llama-server: it waits a minute. Anything appended to its command
+    /// (--metrics, --port) is ignored.
+    fn sleeper(alias: &str, model: &str, router: bool) -> Server {
+        #[cfg(windows)]
+        let cmd = ["powershell.exe", "-NoProfile", "-Command", "Start-Sleep 60; #"];
+        #[cfg(unix)]
+        let cmd = ["sh", "-c", "sleep 60"];
+        let info = Info { alias: alias.into(), model: model.into(), router, ..Info::default() };
+        let launch = crate::server::Launch {
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+            env: vec![],
+            info,
+            notes: vec![],
+        };
+        Server::start(&launch, vec![]).unwrap()
+    }
+
+    /// Stop what the test started and wait for it.
+    fn stop(h: &mut Harness) {
+        for s in &mut h.app.ctx.servers {
+            s.set_keep(false);
+            s.stop();
+        }
+        h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
+    }
+
+    fn with_server(screen: Box<dyn Screen>, s: Server) -> Harness {
+        let mut ctx = ctx();
+        ctx.servers.push(s);
+        Harness::new(screen, ctx)
+    }
+
+    #[test]
+    fn quitting_asks_about_the_servers_it_would_stop() {
+        let mut h = with_server(Box::new(Menu::new()), sleeper("Quitter", "", false));
+        h.ctrl('c');
+        assert!(h.modal_open(), "a running server: quitting asks first");
+        let s = h.draw();
+        assert!(s.contains("1 server è attivo qui") && s.contains("Quitter"), "{s}");
+        assert!(s.contains("fermali ed esci") && s.contains("lasciali attivi ed esci") && s.contains("annulla"));
+        h.key(KeyCode::Esc);
+        assert_eq!(h.depth(), 1, "esc: stay");
+        h.key(KeyCode::Char('q')); // the menu's own quit asks the same
+        assert!(h.modal_open());
+        h.key(KeyCode::Enter); // the default: keep them running and quit
+        assert_eq!(h.depth(), 0);
+        assert!(h.app.ctx.servers[0].keep && h.app.ctx.servers[0].running());
+        stop(&mut h);
+        // nothing that would stop: it just quits
+        let mut h = Harness::new(Box::new(Menu::new()), ctx());
+        h.ctrl('c');
+        assert_eq!(h.depth(), 0);
+    }
+
+    #[test]
+    fn stop_them_and_quit() {
+        let mut h = with_server(Box::new(Menu::new()), sleeper("Stopper", "", false));
+        h.ctrl('c').key(KeyCode::Up).key(KeyCode::Enter); // the first row: stop them
+        assert_eq!(h.depth(), 0);
+        assert!(!h.app.ctx.servers[0].keep, "not kept: dropped with the app, it stops");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_dashboard_never_stops_on_esc() {
+        let s = sleeper("Sleepy", "/nonexistent/Sleepy-Q4_K_M.gguf", false);
+        let live = Live::of(&s);
+        let mut h = with_server(Box::new(Menu::new()), s);
+        h.app.apply(Act::Push(Box::new(live)));
+        assert_eq!(h.title(), "Sleepy", "the breadcrumb names the server");
+        // compact: a summary over the log, the details on d
+        for (w, hgt) in [(80, 24), (120, 36)] {
+            let mut h2 = std::mem::replace(&mut h, Harness::new(Box::new(Menu::new()), ctx())).sized(w, hgt);
+            let s = h2.draw();
+            assert!(s.contains("Sleepy-Q4_K_M.gguf") && s.contains("log del server"), "{w}x{hgt}:\n{s}");
+            assert!(s.contains("dettagli"), "{w}x{hgt}: the key to the details:\n{s}");
+            h = h2;
+        }
+        h.key(KeyCode::Char('d'));
+        assert!(h.draw().contains("sessione"), "{}", h.draw());
+        h.key(KeyCode::Char('d'));
+        // ctrl+c asks, and no is the default
+        h.ctrl('c');
+        assert!(h.modal_open() && h.draw().contains("fermo Sleepy?"), "{}", h.draw());
+        h.key(KeyCode::Enter);
+        assert!(h.app.ctx.servers[0].running() && h.depth() == 2);
+        // esc: back, running
+        h.key(KeyCode::Esc);
+        assert_eq!(h.depth(), 1);
+        assert!(h.app.ctx.servers[0].running());
+        assert!(h.toasts().iter().any(|t| t.contains("resta attivo")), "{:?}", h.toasts());
+        // the menu card counts it, the header's counter opens the list
+        h.tick_until(|h| h.draw().contains("● 1 attivi")); // the cards' counts, read in the background
+        let s = h.draw();
+        let row = s.lines().next().unwrap();
+        let col = row.find("1 server attivo").map(|b| row[..b].chars().count()).expect("the header's counter");
+        h.click(col as u16, 0);
+        assert_eq!(h.title(), "server attivi");
+        // the list: s asks first, esc keeps it
+        h.key(KeyCode::Char('s'));
+        assert!(h.modal_open() && h.draw().contains("fermo Sleepy?"), "{}", h.draw());
+        h.key(KeyCode::Esc);
+        assert!(h.app.ctx.servers[0].running());
+        // its dashboard from the list, then s stops it there (no question)
+        h.key(KeyCode::Enter);
+        assert_eq!(h.title(), "Sleepy");
+        h.key(KeyCode::Char('v'));
+        assert_eq!(h.title(), "server attivi", "v: from a dashboard to the list");
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| !h.app.ctx.servers[0].running());
+        h.key(KeyCode::Char('m'));
+        assert_eq!(h.depth(), 1, "ended: m goes back to the menu");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn the_running_list_footer_and_an_empty_list() {
+        let mut h = Harness::new(Box::new(Servers::new()), ctx());
+        let s = h.draw();
+        let footer = s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
+        assert!(!footer.contains("dashboard") && footer.contains("indietro"), "nothing to open or stop:\n{s}");
+        let mut h = with_server(Box::new(Servers::new()), sleeper("Listed", "", false));
+        let s = h.draw();
+        assert!(s.contains("dashboard") && s.contains("ferma") && s.contains("Listed"), "{s}");
+        stop(&mut h);
+    }
+
+    #[test]
+    fn starting_a_model_that_already_runs_asks() {
+        let m = model("Twice-Q4_K_M.gguf");
+        let ctx0 = ctx();
+        let config = crate::tui::config::Config::new(&ctx0, &m, None);
+        let mut h = with_server(Box::new(config), sleeper("Twice", &ps(&m), false));
+        h.key(KeyCode::Char('a'));
+        assert!(h.modal_open(), "{}", h.draw());
+        let s = h.draw();
+        assert!(s.contains("Twice è già in esecuzione") && s.contains("avvia un'altra copia"), "{s}");
+        h.key(KeyCode::Enter); // open its dashboard
+        assert_eq!(h.title(), "Twice");
+        assert_eq!(h.app.ctx.servers.len(), 1, "no second copy");
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Char('a')).key(KeyCode::End).key(KeyCode::Enter); // cancel
+        assert_eq!(h.depth(), 1);
+        // the local models mark it
+        let ctx1 = ctx();
+        let models = crate::tui::models::Models::new(&ctx1);
+        h.app.apply(Act::Push(Box::new(models)));
+        h.tick_until(|h| h.find("Twice-Q4_K_M.gguf").is_some());
+        assert!(h.draw().contains("● :"), "{}", h.draw());
+        stop(&mut h);
+    }
+
+    #[test]
+    fn a_change_to_a_running_preset_offers_a_restart() {
+        let m = model("Change-Q4_K_M.gguf");
+        let ctx0 = ctx();
+        let config = crate::tui::config::Config::new(&ctx0, &m, None);
+        let mut h = with_server(Box::new(config), sleeper("Change", &ps(&m), false));
+        assert!(!h.draw().contains("riavvia per applicare"));
+        h.key(KeyCode::Home).key(KeyCode::Enter).ctrl('u').typed("nuovo").key(KeyCode::Enter); // the alias
+        let s = h.draw();
+        assert!(s.contains("riavvia per applicare") && s.contains("r lo riavvia"), "{s}");
+        h.key(KeyCode::Char('r'));
+        assert!(h.modal_open() && h.draw().contains("riavvio Change-Q4_K_M.gguf"), "{}", h.draw());
+        h.key(KeyCode::Enter); // no
+        assert!(h.app.ctx.servers[0].running());
+        stop(&mut h);
+    }
+
+    #[test]
+    fn the_router_dashboard_selects_and_asks_before_unloading_a_busy_model() {
+        let mut s = sleeper("squad", "", true);
+        let busy = Status {
+            id: "busy".into(),
+            state: "loaded".into(),
+            prom: [("requests_processing".to_string(), 2.0)].into(),
+            ..Status::default()
+        };
+        let idle = Status { id: "idle".into(), state: "unloaded".into(), ..Status::default() };
+        s.dash.m.models = vec![busy, idle];
+        s.dash.model_tps = [("busy".to_string(), 12.5), ("idle".to_string(), 0.5)].into();
+        assert_eq!(gen_rate(&s), 13.0, "a router's rate: its models' together");
+        let live = RouterLive::of(&s);
+        let mut h = with_server(Box::new(Menu::new()), s);
+        h.app.apply(Act::Push(Box::new(live)));
+        assert_eq!(h.title(), "squad · router");
+        let s = h.draw();
+        assert!(s.contains("busy") && s.contains("gen 13.0 tok/s"), "{s}");
+        // a digit, a second click: they only select
+        h.key(KeyCode::Char('2')).key(KeyCode::Char('1'));
+        h.click_on("busy").click_on("busy");
+        assert!(!h.modal_open(), "{}", h.draw());
+        // enter on the busy one asks, no is the default
+        h.key(KeyCode::Enter);
+        assert!(h.modal_open() && h.draw().contains("sta servendo 2 richieste"), "{}", h.draw());
+        h.key(KeyCode::Enter);
+        assert!(!h.modal_open() && h.depth() == 2);
+        stop(&mut h);
+    }
+
+    #[test]
+    fn removing_a_model_from_a_profile_asks() {
+        let m = model("Member-Q4_K_M.gguf");
+        let mut ctx = ctx();
+        let entry = crate::router::Entry { id: "member".into(), model: ps(&m), preset: String::new(), startup: true };
+        ctx.state.routers.insert("gang".into(), crate::router::Profile { models: vec![entry], ..Default::default() });
+        let mut h = Harness::new(Box::new(Editor::new("gang")), ctx);
+        h.key(KeyCode::Home).key(KeyCode::Char('x'));
+        assert!(h.modal_open() && h.draw().contains("tolgo member dal profilo?"), "{}", h.draw());
+        h.key(KeyCode::Enter); // no
+        assert_eq!(h.app.ctx.state.routers["gang"].models.len(), 1);
+        h.key(KeyCode::Char('x')).key(KeyCode::Char('s'));
+        assert!(h.app.ctx.state.routers["gang"].models.is_empty());
+        // the INI is on i, the command panel masks nothing it needn't
+        h.key(KeyCode::Char('i'));
+        assert!(h.modal_open() && h.draw().contains("INI per llama-server"), "{}", h.draw());
+    }
+
+    #[test]
+    fn the_help_window() {
+        let mut h = Harness::new(Box::new(Menu::new()), ctx());
+        let s = h.draw();
+        assert!(s.contains("?  tasti"), "the footer says where the help is:\n{s}");
+        h.key(KeyCode::Char('?'));
+        assert!(h.modal_open());
+        let s = h.draw();
+        assert!(s.contains("tasti · ") && s.contains("ctrl+c"), "{s}");
+        h.key(KeyCode::Esc);
+        assert!(!h.modal_open() && h.depth() == 1);
+        // where ? explains a parameter, the help is on F1
+        let m = model("Helped-Q4_K_M.gguf");
+        let ctx0 = ctx();
+        let mut h = Harness::new(Box::new(crate::tui::config::Config::new(&ctx0, &m, None)), ctx0);
+        assert!(h.draw().contains("F1  tasti"), "{}", h.draw());
+        h.key(KeyCode::F(1));
+        assert!(h.draw().contains("stima memoria"), "{}", h.draw());
+    }
+
+    #[test]
+    fn frames_are_fast_only_while_something_moves() {
+        assert_eq!(frame_wait(true, false), Duration::from_millis(80));
+        assert_eq!(frame_wait(false, true), Duration::from_millis(80));
+        assert_eq!(frame_wait(false, false), Duration::from_millis(300));
+        spinner();
+        assert!(animated(), "a spinner drawn asks for the fast rate");
+        assert!(!animated(), "once");
+        assert_eq!(hms(3725), "01:02:05");
+    }
+
+    #[test]
+    fn scroll_view_keys() {
+        let mut ctx = ctx();
+        let mut v = ScrollView::default();
+        let area = Rect::new(0, 0, 40, 12);
+        let inner = Rect::new(1, 1, 38, 10);
+        assert_eq!(v.range(area, inner, 100), 90..100, "at the end");
+        let key = |c: KeyCode| Ev::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        assert!(v.on(&key(KeyCode::Up), 100, &mut ctx));
+        assert_eq!(v.range(area, inner, 100), 89..99);
+        v.on(&key(KeyCode::PageUp), 100, &mut ctx);
+        assert_eq!(v.range(area, inner, 100), 79..89);
+        v.on(&key(KeyCode::Home), 100, &mut ctx);
+        assert_eq!(v.range(area, inner, 100), 0..10);
+        assert!(v.held() && v.tags(100).contains("↑ 90 righe"));
+        v.on(&key(KeyCode::End), 100, &mut ctx);
+        assert!(!v.held());
+        v.on(&key(KeyCode::Char(' ')), 100, &mut ctx);
+        assert!(v.paused && v.tags(100).contains("pausa"));
+        v.on(&key(KeyCode::Char('/')), 100, &mut ctx);
+        assert!(ctx.modal.is_some(), "/ asks for the filter");
+        v.on(&Ev::Answer("filter", Answer::Text("Errore".into())), 100, &mut ctx);
+        assert!(v.shows("un errore qui") && !v.shows("tutto bene"));
+        assert!(!v.on(&key(KeyCode::Char('z')), 100, &mut ctx), "not a scrolling key");
+        let mut doc = ScrollView::default().at_top();
+        assert_eq!(doc.range(area, inner, 30), 0..10, "a document opens at its top");
+        // few lines: nothing to scroll
+        assert_eq!(doc.range(area, inner, 4), 0..4);
+    }
+
+    #[test]
+    fn option_table_and_list_selection() {
+        let key = |c: KeyCode| Ev::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        let mut t = OptionTable::default();
+        t.list.set_len(3);
+        assert!(matches!(t.on(&key(KeyCode::Down)), Some(Opt::Done)));
+        assert!(matches!(t.on(&key(KeyCode::Enter)), Some(Opt::Open(1))));
+        t.edit_text("abc");
+        assert!(matches!(t.on(&key(KeyCode::Char('d'))), Some(Opt::Done)));
+        assert!(matches!(t.on(&key(KeyCode::Enter)), Some(Opt::Submit(v)) if v == "abcd"));
+        t.done();
+        t.edit_text("x");
+        assert!(matches!(t.on(&key(KeyCode::Esc)), Some(Opt::Done)) && t.editing.is_none(), "esc cancels");
+        assert_eq!(typed_value("-", "8080"), "8080");
+        assert_eq!(typed_value(" 4096 ", "0"), "4096");
+        // enter_only: a digit selects, only enter opens
+        let mut l = List::new(0);
+        l.set_len(5);
+        l.enter_only = true;
+        assert!(matches!(l.on(&key(KeyCode::Char('3'))), Some(Hit::Moved)));
+        assert_eq!(l.sel, 2);
+        assert!(matches!(l.on(&key(KeyCode::Enter)), Some(Hit::Open(2))));
+        assert_eq!(masked("llama-server --api-key s3cr3t", &["s3cr3t", ""]), "llama-server --api-key •••");
+        assert!(is_ctrl_c(&Ev::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))));
+    }
+
+    #[test]
+    fn the_log_viewer_filters_and_reads_again() {
+        let dir = crate::common::logs();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("llama-test-filter.log");
+        let lines: String =
+            (0..50).map(|i| format!("riga {i} {}\n", if i % 10 == 0 { "warn" } else { "ok" })).collect();
+        std::fs::write(&path, lines).unwrap();
+        let mut h = Harness::new(Box::new(crate::tui::logs::Viewer::new(path.clone())), ctx());
+        h.tick_until(|h| h.draw().contains("riga 49"));
+        h.key(KeyCode::Char('/')).typed("warn").key(KeyCode::Enter);
+        let s = h.draw();
+        assert!(s.contains("riga 40 warn") && !s.contains("riga 49 ok"), "{s}");
+        std::fs::write(&path, "nuova riga warn\n").unwrap();
+        h.key(KeyCode::Char('r'));
+        h.tick_until(|h| h.draw().contains("nuova riga"));
+    }
+
+    #[test]
+    fn every_export_format_fits_at_80_columns() {
+        let mut ctx = ctx();
+        ctx.state.routers.insert("tabs".into(), crate::router::Profile::default());
+        let export = crate::tui::agent::Export::new(&ctx, "tabs");
+        let mut h = Harness::new(Box::new(export), ctx).sized(80, 24);
+        let s = h.draw();
+        for f in crate::agent::FORMATS {
+            assert!(s.contains(crate::lang::pick(f)), "{} missing at 80x24:\n{s}", crate::lang::pick(f));
+        }
+        h.click_on("aider");
+        assert!(h.draw().contains("aider"), "{}", h.draw());
+        h.key(KeyCode::PageDown).key(KeyCode::Home).key(KeyCode::Tab);
     }
 }

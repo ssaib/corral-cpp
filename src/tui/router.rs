@@ -4,15 +4,16 @@
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::config::Config;
-use super::dashboard::{Test, background, copy, log_filter_prompt, open, tone_color};
+use super::dashboard::{Test, quit_note, tone_color};
+use super::view::ServerView;
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, agent};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, agent, answer};
 use crate::common::*;
 use crate::lang::pick;
 use crate::preset::{self, Choices};
@@ -63,11 +64,13 @@ fn launched(ctx: &mut Ctx, name: &str) -> Act {
 pub struct Profiles {
     list: List,
     target: String, // profile the open rename/delete question is about
+    /// each profile's models on disk: read again after a change, not at every frame
+    sizes: Option<Vec<(String, u64)>>,
 }
 
 impl Profiles {
     pub fn new() -> Self {
-        Self { list: List::new(0), target: String::new() }
+        Self { list: List::new(0), target: String::new(), sizes: None }
     }
 }
 
@@ -114,6 +117,9 @@ impl Screen for Profiles {
              g: profili pronti per agent, multi-agent e RAG."
         );
         f.render_widget(Paragraph::new(sp(text, st(DIM))).wrap(Wrap { trim: true }), intro);
+        let sizes = self
+            .sizes
+            .get_or_insert_with(|| ctx.state.routers.iter().map(|(n, p)| (n.clone(), router::total_size(p))).collect());
         let mut rows: Vec<_> = ctx
             .state
             .routers
@@ -124,12 +130,13 @@ impl Screen for Profiles {
                     Some(s) => sp(trf!("● running · pid {}", "● attivo · pid {}", s.pid), bold(OK)),
                     None => sp("—", st(DIM)),
                 };
+                let on_disk = sizes.iter().find(|(n, _)| n == name).map_or(0, |x| x.1);
                 vec![
                     sp(name.clone(), bold(FG)),
                     cell(p.models.len().to_string()),
                     cell(format!("{}:{}", o["host"], o["port"])),
                     state,
-                    sp(size(router::total_size(p)), st(DIM)),
+                    sp(size(on_disk), st(DIM)),
                 ]
             })
             .collect();
@@ -148,6 +155,7 @@ impl Screen for Profiles {
         let names: Vec<String> = ctx.state.routers.keys().cloned().collect();
         if let Ev::Answer(tag, a) = ev {
             let t = self.target.clone();
+            self.sizes = None;
             match (*tag, a) {
                 ("new", Answer::Text(n)) if !n.is_empty() => {
                     if ctx.state.routers.contains_key(n) {
@@ -214,6 +222,10 @@ impl Screen for Profiles {
         }
         Act::None
     }
+
+    fn resume(&mut self, _ctx: &mut Ctx) {
+        self.sizes = None; // the editor may have added or removed models
+    }
 }
 
 // -- one profile ---------------------------------------------------------------------------------
@@ -226,17 +238,28 @@ fn opt_color(sec: &str) -> u32 {
     }
 }
 
+/// What the editor shows from the disk (sizes, presets, the command): made again after a change.
+struct Shown {
+    install: String, // the install the command is for
+    rows: Vec<Vec<Span<'static>>>,
+    total: u64,
+    cmd: String,
+}
+
 pub struct Editor {
     name: String,
     models: List,
-    opts: List,
-    on_opts: bool, // keyboard focus: the router options (else the models)
-    editing: Option<TextInput>,
+    opts: OptionTable,
+    on_opts: bool,       // keyboard focus: the router options (else the models)
     picks: Vec<PathBuf>, // models offered by the open chooser
     names: Vec<String>,  // presets offered by the open chooser
-    act: usize,          // entry the open action menu is about
+    act: usize,          // entry the open action menu (or the remove question) is about
     /// the editor edits the model's selected preset: the selection to put back afterwards
     restore: Option<(PathBuf, Option<String>)>,
+    configuring: bool, // the preset editor is open on one of the models
+    shown: Option<Shown>,
+    changed: bool,   // edited while its router runs: a restart applies it
+    refreshed: bool, // the free VRAM read again for this visit
 }
 
 impl Editor {
@@ -244,15 +267,18 @@ impl Editor {
         let mut s = Self {
             name: name.into(),
             models: List::new(0),
-            opts: List::new(0),
+            opts: OptionTable::default(),
             on_opts: false,
-            editing: None,
             picks: vec![],
             names: vec![],
             act: 0,
             restore: None,
+            configuring: false,
+            shown: None,
+            changed: false,
+            refreshed: false,
         };
-        s.opts.set_len(OPTS.len());
+        s.opts.list.set_len(OPTS.len());
         s
     }
 
@@ -260,36 +286,87 @@ impl Editor {
         ctx.state.routers.get(&self.name).cloned().unwrap_or_default()
     }
 
-    fn put(&self, ctx: &mut Ctx, p: Profile) {
+    fn put(&mut self, ctx: &mut Ctx, p: Profile) {
         ctx.state.routers.insert(self.name.clone(), p);
         ctx.save();
+        self.shown = None;
+        self.changed |= running(ctx, &self.name).is_some();
+    }
+
+    fn show(&self, ctx: &Ctx) -> Shown {
+        let prof = self.prof(ctx);
+        let rows = prof
+            .models
+            .iter()
+            .map(|e| {
+                let m = Path::new(&e.model);
+                let p = router::entry_preset(&ctx.state, e);
+                let pname = if e.preset.is_empty() { preset::preset_name(&ctx.state, m) } else { e.preset.clone() };
+                let file = sp(fname(&e.model).to_string(), if m.is_file() { st(FG) } else { st(ERR) });
+                vec![
+                    sp(e.id.clone(), bold(FG)),
+                    file,
+                    cell(pname),
+                    if e.startup {
+                        sp(tr!("at startup", "all'avvio"), st(OK))
+                    } else {
+                        sp(tr!("on request", "a richiesta"), st(DIM))
+                    },
+                    cell(p["usage"].clone()),
+                    sp(
+                        format!(
+                            "ctx {}",
+                            if p["ctx"] == "0" { tr!("model", "modello").into() } else { p["ctx"].clone() }
+                        ),
+                        st(DIM),
+                    ),
+                    sp(size(preset::model_size(m)), st(DIM)),
+                ]
+            })
+            .collect();
+        let o = router::opts(&prof);
+        let (install, cmd) = match &ctx.hw.inst {
+            Some(i) => {
+                let srv = installs::server(i);
+                let c =
+                    router::command(&srv, &router::ini_path(&self.name), &prof, preset::cached_flags(&srv).as_deref());
+                (i.name.clone(), masked(&shell_join(&c), &[o["api_key"].as_str()]))
+            }
+            None => (String::new(), "—".into()),
+        };
+        Shown { install, rows, total: router::total_size(&prof), cmd }
     }
 
     fn add(&mut self, ctx: &mut Ctx) {
-        let models = preset::local_models();
+        let models = crate::models::all_paths(&ctx.state);
         if models.is_empty() {
             return ctx.error(tr!(
                 "no local models: download one (menu › search HF)",
                 "nessun modello locale: scaricane uno (menu › cerca su Hugging Face)"
             ));
         }
-        let rows = models
+        let items: Vec<Choice> = models
             .iter()
             .map(|p| {
                 let dir = p.parent().map_or(String::new(), |d| short(&ps(d)));
-                vec![cell(fname(&ps(p)).to_string()), sp(size(preset::model_size(p)), st(DIM)), sp(dir, st(DIM))]
+                (p.clone(), preset::model_size(p), sp(dir, st(DIM)))
             })
             .collect();
         self.picks = models;
-        ctx.ask(
-            "add",
-            Modal::choose(
-                tr!("add a model to the profile", "aggiungi un modello al profilo"),
-                &[tr!("model", "modello"), tr!("size", "dimensione"), tr!("folder", "cartella")],
-                rows,
-                0,
-            ),
+        let title = tr!("add a model to the profile", "aggiungi un modello al profilo");
+        ctx.ask("add", model_picker(title, tr!("folder", "cartella"), &items, 0));
+    }
+
+    /// Remove entry `i`, after a question (B35: one key took a model out of the profile).
+    fn ask_remove(&mut self, i: usize, ctx: &mut Ctx) {
+        let Some(e) = self.prof(ctx).models.get(i).cloned() else { return };
+        self.act = i;
+        let q = trf!(
+            "remove {} from the profile? (the file and its presets stay)",
+            "tolgo {} dal profilo? (il file e i suoi preset restano)",
+            e.id
         );
+        ctx.ask("remove", Modal::ask(&q, false));
     }
 
     fn actions(&mut self, i: usize, ctx: &mut Ctx) {
@@ -328,7 +405,7 @@ impl Editor {
                 ),
             ],
             vec![
-                cell(tr!("remove from the profile", "togli dal profilo")),
+                cell(tr!("remove from the profile…", "togli dal profilo…")),
                 sp(tr!("the file and its presets stay", "il file e i suoi preset restano"), st(DIM)),
             ],
         ];
@@ -350,6 +427,7 @@ impl Editor {
             ctx.state.presets.entry(e.model.clone()).or_default().entry(e.preset.clone()).or_default();
             preset::select_preset(&mut ctx.state, &model, &e.preset);
         }
+        self.configuring = true;
         Act::Push(Box::new(Config::new(ctx, &model, None)))
     }
 
@@ -400,15 +478,25 @@ impl Editor {
                 prof.models[i].startup = !prof.models[i].startup;
                 self.put(ctx, prof);
             }
-            ("act", Answer::Pick(4)) if i < prof.models.len() => {
-                prof.models.remove(i);
+            ("act", Answer::Pick(4)) => self.ask_remove(i, ctx),
+            ("remove", Answer::Yes) if i < prof.models.len() => {
+                let gone = prof.models.remove(i);
                 self.put(ctx, prof);
+                ctx.toast(trf!("removed {} from the profile", "tolto {} dal profilo", gone.id), OK);
             }
             ("opt", Answer::Pick(k)) => {
-                if let Choices::List(c) = OPTS[self.opts.sel].choices
+                if let Choices::List(c) = OPTS[self.opts.list.sel].choices
                     && let Some(v) = c.get(*k)
                 {
-                    self.set_opt(ctx, v.to_string());
+                    self.set_opt(ctx, v);
+                }
+            }
+            ("restart", Answer::Yes) => {
+                if let Some(id) = running(ctx, &self.name).map(|s| s.id) {
+                    match ctx.restart(id) {
+                        Ok(()) => self.changed = false,
+                        Err(e) => ctx.error(e),
+                    }
                 }
             }
             _ => {}
@@ -416,13 +504,13 @@ impl Editor {
         Act::None
     }
 
-    fn set_opt(&mut self, ctx: &mut Ctx, v: String) {
-        let f = &OPTS[self.opts.sel];
-        let v = if v == "-" { f.default.to_string() } else { v.trim().to_string() };
+    fn set_opt(&mut self, ctx: &mut Ctx, v: &str) {
+        let f = &OPTS[self.opts.list.sel];
+        let v = typed_value(v, f.default);
         if let Err(e) = preset::check(f.key, &v) {
             return ctx.error(e);
         }
-        self.editing = None;
+        self.opts.done();
         let mut prof = self.prof(ctx);
         let mut o = router::opts(&prof);
         o.insert(f.key.into(), v);
@@ -431,16 +519,11 @@ impl Editor {
     }
 
     fn edit_opt(&mut self, ctx: &mut Ctx) {
-        let f = &OPTS[self.opts.sel];
+        let f = &OPTS[self.opts.list.sel];
         let cur = router::opts(&self.prof(ctx))[f.key].clone();
         match f.choices {
-            Choices::List(c) => {
-                let rows =
-                    c.iter().map(|v| vec![cell(if v.is_empty() { tr!("(none)", "(nessuno)") } else { v })]).collect();
-                let sel = c.iter().position(|v| *v == cur).unwrap_or(0);
-                ctx.ask("opt", Modal::choose(pick(f.label), &[tr!("value", "valore")], rows, sel));
-            }
-            _ => self.editing = Some(TextInput::new(&cur)),
+            Choices::List(c) => ctx.ask("opt", choices_modal(pick(f.label), c, &cur, tr!("(none)", "(nessuno)"))),
+            _ => self.opts.edit_text(&cur),
         }
     }
 
@@ -472,10 +555,13 @@ impl Screen for Editor {
             }
             ctx.save();
         }
+        self.shown = None; // a preset may have changed
+        // a model's preset edited while the router runs: it has the old one
+        self.changed |= std::mem::take(&mut self.configuring) && running(ctx, &self.name).is_some();
     }
 
-    fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
-        if self.editing.is_some() {
+    fn keys(&self, ctx: &Ctx) -> Vec<Key> {
+        if self.opts.editing.is_some() {
             return vec![
                 (KeyCode::Enter, tr!("enter", "invio"), tr!("confirm", "conferma")),
                 (KeyCode::Esc, "esc", tr!("cancel", "annulla")),
@@ -493,9 +579,16 @@ impl Screen for Editor {
                 (KeyCode::Char('x'), "x", tr!("remove", "togli")),
             ]);
         }
+        let up = running(ctx, &self.name).is_some();
+        k.push(if up && self.changed {
+            (KeyCode::Char('r'), "r", tr!("restart to apply", "riavvia per applicare"))
+        } else if up {
+            (KeyCode::Char('a'), "a", "dashboard")
+        } else {
+            (KeyCode::Char('a'), "a", tr!("start", "avvia"))
+        });
         k.extend([
-            (KeyCode::Char('a'), "a", tr!("start", "avvia")),
-            (KeyCode::Char('v'), "v", "INI"),
+            (KeyCode::Char('i'), "i", "INI"),
             (KeyCode::Char('e'), "e", tr!("export", "esporta")),
             (KeyCode::Tab, "tab", if self.on_opts { tr!("models", "modelli") } else { tr!("options", "opzioni") }),
             (KeyCode::Char('?'), "?", tr!("help", "aiuto")),
@@ -504,28 +597,29 @@ impl Screen for Editor {
         k
     }
 
+    fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
+        vec![
+            (KeyCode::Char('a'), "a", tr!("start (or its dashboard)", "avvia (o la sua dashboard)")),
+            (KeyCode::Char('r'), "r", tr!("restart the running router", "riavvia il router attivo")),
+            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+        ]
+    }
+
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         let prof = self.prof(ctx);
         let o = router::opts(&prof);
-        let cmd = match &ctx.hw.inst {
-            Some(i) => {
-                let srv = installs::server(i);
-                let c =
-                    router::command(&srv, &router::ini_path(&self.name), &prof, preset::cached_flags(&srv).as_deref());
-                let s = shell_join(&c);
-                if o["api_key"].is_empty() { s } else { s.replace(&o["api_key"], "•••") }
-            }
-            None => "—".into(),
-        };
-        let cmd = short(&cmd);
-        let n = wrapped(&[Line::from(cmd.as_str())], area.width.saturating_sub(4));
+        let install = ctx.hw.inst.as_ref().map_or("", |i| i.name.as_str());
+        if self.shown.as_ref().is_none_or(|s| s.install != install) {
+            self.shown = Some(self.show(ctx)); // after a change only: it reads the disk
+        }
+        let Some(shown) = self.shown.as_ref() else { return };
         let models_h = (prof.models.len() as u16 + 5).clamp(6, 14);
         let [info, models, opts, hint, cmd_area] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Length(models_h),
             Constraint::Fill(1),
             Constraint::Length(1),
-            Constraint::Length(n.min(4) + 2 + u16::from(n > 1)),
+            Constraint::Length(command_height(&shown.cmd, area.width, 4)),
         ])
         .areas(area);
         let free: u64 = ctx.hw.devs.iter().map(|d| d.free).sum::<u64>() << 20;
@@ -536,7 +630,7 @@ impl Screen for Editor {
                     "  ·  {} · {} on disk",
                     "  ·  {} · {} su disco",
                     router::count(prof.models.len()),
-                    size(router::total_size(&prof))
+                    size(shown.total)
                 ),
                 st(DIM),
             ),
@@ -545,7 +639,11 @@ impl Screen for Editor {
             l1.push(sp(trf!(" · {} of VRAM free", " · VRAM libera {}", size(free)), st(DIM)));
         }
         if let Some(s) = running(ctx, &self.name) {
-            l1.push(sp(trf!("  ● running (pid {})", "  ● in esecuzione (pid {})", s.pid), bold(OK)));
+            l1.push(if self.changed {
+                sp(tr!("  ● running: r restarts it to apply", "  ● in esecuzione: r riavvia per applicare"), bold(WARN))
+            } else {
+                sp(trf!("  ● running (pid {})", "  ● in esecuzione (pid {})", s.pid), bold(OK))
+            });
         }
         let l2 = sp(
             trf!(
@@ -562,35 +660,7 @@ impl Screen for Editor {
         let blk = if self.on_opts { panel(title, DIM) } else { lit(title, SIDE) };
         let inner = blk.inner(models);
         f.render_widget(blk, models);
-        let mut rows: Vec<_> = prof
-            .models
-            .iter()
-            .map(|e| {
-                let m = Path::new(&e.model);
-                let p = router::entry_preset(&ctx.state, e);
-                let pname = if e.preset.is_empty() { preset::preset_name(&ctx.state, m) } else { e.preset.clone() };
-                let file = sp(fname(&e.model).to_string(), if m.is_file() { st(FG) } else { st(ERR) });
-                vec![
-                    sp(e.id.clone(), bold(FG)),
-                    file,
-                    cell(pname),
-                    if e.startup {
-                        sp(tr!("at startup", "all'avvio"), st(OK))
-                    } else {
-                        sp(tr!("on request", "a richiesta"), st(DIM))
-                    },
-                    cell(p["usage"].clone()),
-                    sp(
-                        format!(
-                            "ctx {}",
-                            if p["ctx"] == "0" { tr!("model", "modello").into() } else { p["ctx"].clone() }
-                        ),
-                        st(DIM),
-                    ),
-                    sp(size(preset::model_size(m)), st(DIM)),
-                ]
-            })
-            .collect();
+        let mut rows = shown.rows.clone();
         rows.push(vec![sp(tr!("+ add a model…", "+ aggiungi modello…"), st(CYAN))]);
         let head = [
             "id",
@@ -622,20 +692,10 @@ impl Screen for Editor {
             .collect();
         let head = [tr!("section", "sezione"), tr!("option", "opzione"), tr!("value", "valore")];
         self.opts.draw(f, inner, &head, rows, ctx);
-        let note = if let Some(input) = self.editing.as_mut() {
-            if let Some(r) = self.opts.cell_rect(self.opts.sel, 2) {
-                input.draw(f, r, true);
-            }
-            let fl = &OPTS[self.opts.sel];
-            let def = if fl.default.is_empty() { tr!("none", "nessuno") } else { fl.default };
-            sp(
-                trf!(
-                    "✎ enter confirms · esc cancels · ctrl+u clears · - = {def}",
-                    "✎ invio conferma · esc annulla · ctrl+u svuota · - = {def}"
-                ),
-                st(CYAN),
-            )
-        } else if self.on_opts && OPTS[self.opts.sel].sec == "agent" {
+        let sel = &OPTS[self.opts.list.sel];
+        let note = if self.opts.editing.is_some() {
+            OptionTable::hint(sel.default)
+        } else if self.on_opts && sel.sec == "agent" {
             sp(
                 tr!(
                     "tools and MCP are for the router's Web UI: they act on your computer, keep it on 127.0.0.1",
@@ -644,47 +704,34 @@ impl Screen for Editor {
                 st(WARN),
             )
         } else if self.on_opts {
-            let short = crate::help::of(OPTS[self.opts.sel].key).map_or("", |h| h.0);
+            let short = crate::help::of(sel.key).map_or("", |h| h.0);
             sp(trf!("{short} · ? explanation", "{short} · ? spiegazione"), st(FG))
         } else {
             sp(
                 tr!(
-                    "p: the model's parameters in the preset editor · v: the INI file llama-server gets",
-                    "p: i parametri del modello nell'editor dei preset · v: il file INI che riceve llama-server"
+                    "p: the model's parameters in the preset editor · i: the INI file llama-server gets",
+                    "p: i parametri del modello nell'editor dei preset · i: il file INI che riceve llama-server"
                 ),
                 st(DIM),
             )
         };
         f.render_widget(Paragraph::new(note), hint);
-        f.render_widget(
-            Paragraph::new(sp(cmd, st(LOAD))).wrap(Wrap { trim: false }).block(panel(tr!("command", "comando"), DIM)),
-            cmd_area,
-        );
+        command_panel(f, cmd_area, tr!("command", "comando"), &shown.cmd);
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
         if let Ev::Answer(tag, a) = ev {
             return self.answer(tag, a, ctx);
         }
-        if let Some(input) = self.editing.as_mut() {
-            return match input.on(ev) {
-                Some(Edit::Submit) => {
-                    let v = input.value.clone();
-                    self.set_opt(ctx, v);
-                    Act::None
-                }
-                Some(Edit::Cancel) => {
-                    self.editing = None;
-                    Act::None
-                }
-                Some(Edit::Changed) => Act::None,
-                None if click(ev).is_some() => {
-                    self.editing = None;
-                    self.on(ev, ctx)
-                }
-                None if matches!(ev, Ev::Key(_)) => Act::Pass,
-                None => Act::None,
-            };
+        if self.opts.editing.is_some() {
+            match self.opts.on(ev) {
+                Some(Opt::Submit(v)) => self.set_opt(ctx, &v),
+                Some(Opt::Open(_)) => self.edit_opt(ctx),
+                Some(Opt::Pass) => return Act::Pass,
+                Some(Opt::Done) => {}
+                None => return self.on(ev, ctx), // a click elsewhere ended the edit: what did it click?
+            }
+            return Act::None;
         }
         // the mouse picks the list under it; keys go to the focused one
         let mouse = matches!(ev, Ev::Mouse(_));
@@ -704,36 +751,39 @@ impl Screen for Editor {
         }
         if mouse || self.on_opts {
             match self.opts.on(ev) {
-                Some(Hit::Open(_)) => {
+                Some(Opt::Open(_)) => {
                     self.on_opts = true;
                     self.edit_opt(ctx);
                     return Act::None;
                 }
-                Some(Hit::Moved) => {
+                Some(Opt::Done) => {
                     self.on_opts = true;
                     return Act::None;
                 }
-                None => {}
+                _ => {}
             }
         }
         let n = self.prof(ctx).models.len();
         let sel = self.models.sel;
         match key(ev) {
             Some(KeyCode::Char('?')) if self.on_opts => {
-                let f = &OPTS[self.opts.sel];
+                let f = &OPTS[self.opts.list.sel];
                 ctx.ask("info", Modal::info(pick(f.label), CYAN, super::config::explain(f)));
             }
             Some(KeyCode::Tab | KeyCode::BackTab) => self.on_opts = !self.on_opts,
             Some(KeyCode::Char('n')) => self.add(ctx),
             Some(KeyCode::Char('p')) if sel < n => return self.configure(sel, ctx),
-            Some(KeyCode::Char('x')) if !self.on_opts && sel < n => {
-                let mut prof = self.prof(ctx);
-                let gone = prof.models.remove(sel);
-                self.put(ctx, prof);
-                ctx.toast(trf!("removed {} from the profile", "tolto {} dal profilo", gone.id), OK);
-            }
+            Some(KeyCode::Char('x')) if !self.on_opts && sel < n => self.ask_remove(sel, ctx),
             Some(KeyCode::Char('a')) => return launched(ctx, &self.name),
-            Some(KeyCode::Char('v')) => {
+            Some(KeyCode::Char('r')) if running(ctx, &self.name).is_some() => {
+                let q = trf!(
+                    "restart the router «{}» to apply the changes? (its models reload, requests in progress stop)",
+                    "riavvio il router «{}» per applicare le modifiche? (i modelli si ricaricano, le richieste in corso si interrompono)",
+                    self.name
+                );
+                ctx.ask("restart", Modal::ask(&q, false));
+            }
+            Some(KeyCode::Char('i')) => {
                 let title = trf!(
                     "INI for llama-server · {}",
                     "INI per llama-server · {}",
@@ -741,8 +791,16 @@ impl Screen for Editor {
                 );
                 ctx.ask("info", Modal::info(&title, SLOT, self.preview(ctx)));
             }
+            Some(KeyCode::Char('v')) => return Act::Push(Box::new(super::dashboard::Servers::new())),
             Some(KeyCode::Char('e')) => return Act::Push(Box::new(agent::Export::new(ctx, &self.name))),
             _ => return Act::Pass,
+        }
+        Act::None
+    }
+
+    fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.refreshed, true) {
+            ctx.refresh_devices(); // the free VRAM it shows, with the servers running now (B19)
         }
         Act::None
     }
@@ -750,35 +808,42 @@ impl Screen for Editor {
 
 // -- the running router ------------------------------------------------------------------------
 
-/// A running router: its models (load / unload, a test prompt to one), its log.
+/// A running router: its models (enter loads or unloads one, a test prompt to one), its log. The
+/// keys it shares with a single server's dashboard are `ServerView`'s; ↑↓ move the model list.
 pub struct RouterLive {
-    id: u64, // the router's Server::id
+    view: ServerView,
     list: List,
-    log_area: Rect,
-    test: Option<Test>,
-    leave: bool, // back as soon as it's down
     job: Option<Task<Result<String, String>>>,
+    target: String, // the model the open unload question is about
+    /// (id, usage) of this computer's profile: read once (the presets come from the disk)
+    profile: Option<Vec<(String, String)>>,
 }
 
 impl RouterLive {
     pub fn attach(id: u64) -> Self {
-        Self { id, list: List::new(0), log_area: Rect::default(), test: None, leave: false, job: None }
+        Self::named(id, "")
     }
 
-    fn idx(&self, ctx: &Ctx) -> Option<usize> {
-        ctx.servers.iter().position(|s| s.id == self.id)
+    pub fn of(s: &Server) -> Self {
+        Self::named(s.id, s.dash.alias())
+    }
+
+    fn named(id: u64, name: &str) -> Self {
+        let mut view = ServerView::new(id, name);
+        view.log.arrows = false; // they move the list of models
+        // only enter loads or unloads: a digit or a second click on a row just selects it
+        let mut list = List::new(0);
+        list.enter_only = true;
+        Self { view, list, job: None, target: String::new(), profile: None }
     }
 
     /// (id, state, usage) of each model: the profile's order, then any other the router lists.
     fn rows(&self, ctx: &Ctx, s: &Server) -> Vec<(String, String, String)> {
         // (id, usage) in the profile's order: this computer's profile, or what the router's host said
-        let profile: Vec<(String, String)> = match s.host() {
-            Some(_) => s.served().iter().map(|m| (m.id.clone(), m.usage.clone())).collect(),
-            None => {
-                let prof = ctx.state.routers.get(s.dash.alias()).cloned().unwrap_or_default();
-                let usage = |e: &Entry| router::entry_preset(&ctx.state, e)["usage"].clone();
-                prof.models.iter().map(|e| (e.id.clone(), usage(e))).collect()
-            }
+        let profile: Vec<(String, String)> = match (s.host(), &self.profile) {
+            (Some(_), _) => s.served().iter().map(|m| (m.id.clone(), m.usage.clone())).collect(),
+            (None, Some(p)) => p.clone(),
+            (None, None) => Self::profile(ctx, s),
         };
         let up = s.running(); // down: the last poll's states no longer hold
         let st_of = |id: &str| s.dash.m.models.iter().find(|m| m.id == id).filter(|_| up);
@@ -799,52 +864,58 @@ impl RouterLive {
         out
     }
 
-    fn forget(&self, ctx: &mut Ctx) {
-        ctx.servers.retain(|s| s.id != self.id);
+    fn profile(ctx: &Ctx, s: &Server) -> Vec<(String, String)> {
+        let prof = ctx.state.routers.get(s.dash.alias()).cloned().unwrap_or_default();
+        let usage = |e: &Entry| router::entry_preset(&ctx.state, e)["usage"].clone();
+        prof.models.iter().map(|e| (e.id.clone(), usage(e))).collect()
+    }
+
+    /// Requests model `id` is serving now.
+    fn serving(s: &Server, id: &str) -> f64 {
+        let m = s.dash.m.models.iter().find(|m| m.id == id);
+        m.and_then(|m| m.prom.get("requests_processing").copied()).unwrap_or(0.0)
+    }
+
+    fn toggle(&mut self, id: String, unload: bool, ctx: &Ctx) {
+        let Some(s) = self.view.server(ctx) else { return };
+        let (base, api_key) = (s.base.clone(), s.api_key.clone());
+        self.job = Some(Task::once(move || {
+            let r = if unload { router::unload(&base, &api_key, &id) } else { router::load(&base, &api_key, &id) };
+            r.map(|()| {
+                let done =
+                    if unload { tr!("unloaded", "scaricato") } else { tr!("loading started", "caricamento avviato") };
+                format!("{id}: {done}")
+            })
+        }));
     }
 }
 
 impl Screen for RouterLive {
     fn title(&self) -> String {
-        "router".into()
+        if self.view.name.is_empty() { "router".into() } else { trf!("{} · router", "{} · router", self.view.name) }
     }
 
     fn keys(&self, ctx: &Ctx) -> Vec<Key> {
-        let Some(s) = self.idx(ctx).map(|i| &ctx.servers[i]) else { return vec![] };
-        let mut k = if s.running() {
-            vec![
-                (KeyCode::Enter, tr!("enter", "invio"), tr!("load/unload", "carica/scarica")),
-                (KeyCode::Char('t'), "t", tr!("try", "prova")),
-                (KeyCode::Char('e'), "e", tr!("export", "esporta")),
-                (KeyCode::Char('c'), "c", tr!("copy URL", "copia URL")),
-                (KeyCode::Char('o'), "o", "browser"),
-                (KeyCode::Char('s'), "s", if s.stops == 0 { tr!("stop", "ferma") } else { "kill" }),
-                (KeyCode::Char('b'), "b", "background"),
-            ]
-        } else {
-            vec![(KeyCode::Esc, "esc", tr!("back", "indietro")), (KeyCode::Char('m'), "m", "menu")]
-        };
-        k.extend([
-            (KeyCode::Char('f'), "f", if s.dash.only_warn { tr!("all", "tutto") } else { "warning" }),
-            (KeyCode::Char('/'), "/", tr!("search", "cerca")),
-            (KeyCode::Char('p'), "p", if s.dash.paused { tr!("resume", "riprendi") } else { tr!("pause", "pausa") }),
-        ]);
-        if s.running() {
-            let esc = if self.test.is_some() {
-                tr!("close the try", "chiudi prova")
-            } else if s.host().is_some() {
-                tr!("back", "indietro") // it stays on its host
-            } else {
-                tr!("quit", "esci")
-            };
-            k.push((KeyCode::Esc, "esc", esc));
+        let running = self.view.server(ctx).is_some_and(|s| s.running());
+        let mut own = vec![];
+        if running {
+            own.push((KeyCode::Enter, tr!("enter", "invio"), tr!("load/unload", "carica/scarica")));
         }
+        own.push((KeyCode::Char('e'), "e", tr!("export", "esporta")));
+        self.view.keys(ctx, own)
+    }
+
+    fn more_keys(&self, ctx: &Ctx) -> Vec<Key> {
+        let mut k = vec![(KeyCode::Up, "↑↓", tr!("pick a model", "scegli un modello"))];
+        k.extend(self.view.more_keys(ctx));
         k
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
-        let Some(i) = self.idx(ctx) else { return };
-        let s = &ctx.servers[i];
+        let Some(s) = self.view.server(ctx) else { return };
+        if self.profile.is_none() && s.host().is_none() {
+            self.profile = Some(Self::profile(ctx, s)); // once: it reads the presets from the disk
+        }
         let d = &s.dash;
         let rows = self.rows(ctx, s);
         let list_h = (rows.len() as u16 + 4).clamp(5, 12);
@@ -852,7 +923,6 @@ impl Screen for RouterLive {
             Layout::vertical([Constraint::Length(3), Constraint::Length(list_h), Constraint::Min(5)]).areas(area);
         let (state, tone) = d.state();
         let color = tone_color(tone);
-        let up = d.uptime();
         let loaded = rows.iter().filter(|r| r.1 == "loaded").count();
         let gpu = |g: &crate::gpu::Gpu| {
             let load = g.load();
@@ -860,15 +930,19 @@ impl Screen for RouterLive {
             if load.is_empty() { memory } else { format!("{memory} {load}") }
         };
         let gpus: Vec<String> = d.m.gpus.iter().map(gpu).collect();
+        let total: f64 = d.model_tps.values().sum();
+        let mut top = vec![
+            sp(format!("● {state}"), bold(color)),
+            sp(format!("   {}", d.alias()), bold(WOOL)),
+            sp(format!("   http://{}/v1", d.endpoint()), st(DIM)),
+            sp("   uptime ", st(DIM)),
+            sp(hms(d.uptime()), st(FG)),
+            sp(format!("   gen {total:.1} tok/s"), st(SLOT)),
+        ];
+        top.extend(quit_note(s));
         let lines = vec![
             // like the single server's: the state first, the name, where it answers
-            Line::from(vec![
-                sp(format!("● {state}"), bold(color)),
-                sp(format!("   {}", d.alias()), bold(WOOL)),
-                sp(format!("   http://{}/v1", d.endpoint()), st(DIM)),
-                sp("   uptime ", st(DIM)),
-                sp(format!("{:02}:{:02}:{:02}", up / 3600, up % 3600 / 60, up % 60), st(FG)),
-            ]),
+            Line::from(top),
             Line::from(sp(
                 trf!(
                     "{loaded}/{} models loaded · pid {} · {}",
@@ -908,8 +982,11 @@ impl Screen for RouterLive {
                     }
                     s => (s.to_string(), st(DIM)),
                 };
-                let prom = d.m.models.iter().find(|m| m.id == *id).map(|m| m.prom.clone()).unwrap_or_default();
+                let status = d.m.models.iter().find(|m| m.id == *id);
+                let prom = status.map(|m| m.prom.clone()).unwrap_or_default();
                 let p = |k: &str| prom.get(k).copied();
+                // what it took once loaded, as the router measured it (with --models-memory-margin)
+                let mem = status.and_then(|m| m.memory.as_ref()).and_then(|m| m.effective.as_ref());
                 vec![
                     sp(id.clone(), bold(FG)),
                     sp(label, style),
@@ -917,6 +994,7 @@ impl Screen for RouterLive {
                     cell(p("requests_processing").map_or("—".into(), |v| format!("{v:.0}"))),
                     cell(d.model_tps.get(id).map_or("—".into(), |v| format!("{v:.1}"))),
                     cell(p("tokens_predicted_total").map_or("—".into(), |v| format!("{v:.0}"))),
+                    sp(mem.map_or("—".into(), |m| size(m.bytes())), st(DIM)),
                 ]
             })
             .collect();
@@ -927,21 +1005,19 @@ impl Screen for RouterLive {
             tr!("running", "in corso"),
             "gen tok/s",
             tr!("tokens generated", "token generati"),
+            tr!("memory", "memoria"),
         ];
         self.list.draw(f, inner, &head, table, ctx);
-        let [log, extra] = if self.test.is_some() {
+        let [log, extra] = if self.view.test.is_some() {
             Layout::horizontal([Constraint::Fill(1); 2]).areas(log)
         } else {
             [log, Rect::default()]
         };
-        self.log_area = log;
-        f.render_widget(d.log_panel(log), log);
-        if let Some(t) = &self.test {
+        self.view.draw_log(f, log, ctx);
+        if let Some(t) = &self.view.test {
             t.draw(f, extra);
         }
-        if let Some(j) = &self.job
-            && !j.done
-        {
+        if self.job.is_some() {
             let r = Rect {
                 y: models.bottom().saturating_sub(1),
                 height: 1,
@@ -954,74 +1030,51 @@ impl Screen for RouterLive {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
-        let Some(i) = self.idx(ctx) else { return Act::Pop };
-        let running = ctx.servers[i].running();
+        let Some(i) = self.view.idx(ctx) else { return Act::Pop };
         let rows = self.rows(ctx, &ctx.servers[i]);
-        if ctx.servers[i].dash.log_event(ev, self.log_area) {
-            return Act::None;
-        }
-        let ctrl_c =
-            matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
-        let (base, api_key) = (ctx.servers[i].base.clone(), ctx.servers[i].api_key.clone());
         let cur = rows.get(self.list.sel).cloned();
         match ev {
-            Ev::Answer("leave", Answer::Yes) => {
-                self.leave = true;
-                if ctx.servers[i].stops == 0 {
-                    ctx.servers[i].stop();
-                }
-                return Act::None;
-            }
             Ev::Answer("prompt", Answer::Text(t)) if !t.is_empty() => {
                 if let Some((id, ..)) = &cur {
-                    self.test = Some(Test::start(&ctx.servers[i], id, t.clone()));
+                    self.view.test = Some(Test::start(&ctx.servers[i], id, t.clone()));
                 }
                 return Act::None;
             }
-            Ev::Answer(..) => return Act::None,
-            _ if ctrl_c && running => {
-                ctx.servers[i].stop();
+            Ev::Answer("unload", Answer::Yes) => {
+                let id = std::mem::take(&mut self.target);
+                self.toggle(id, true, ctx);
                 return Act::None;
             }
             _ => {}
         }
+        if let Some(a) = self.view.on(ev, ctx) {
+            return a;
+        }
+        let running = ctx.servers[i].running();
         if let Some(hit) = self.list.on(ev) {
-            let busy = self.job.as_ref().is_some_and(|j| !j.done);
             if let Hit::Open(k) = hit
                 && running
-                && !busy
+                && self.job.is_none()
                 && let Some((id, state, _)) = rows.get(k).cloned()
             {
                 let unload = matches!(state.as_str(), "loaded" | "loading" | "sleeping");
-                self.job = Some(Task::once(move || {
-                    let r =
-                        if unload { router::unload(&base, &api_key, &id) } else { router::load(&base, &api_key, &id) };
-                    r.map(|()| {
-                        format!(
-                            "{id}: {}",
-                            if unload {
-                                tr!("unloaded", "scaricato")
-                            } else {
-                                tr!("loading started", "caricamento avviato")
-                            }
-                        )
-                    })
-                }));
+                let busy = Self::serving(&ctx.servers[i], &id);
+                if unload && busy > 0.0 {
+                    let q = trf!(
+                        "{id} is serving {busy:.0} requests: unload it anyway?",
+                        "{id} sta servendo {busy:.0} richieste: lo scarico lo stesso?"
+                    );
+                    self.target = id;
+                    ctx.ask("unload", Modal::ask(&q, false));
+                } else {
+                    self.toggle(id, unload, ctx);
+                }
             }
             return Act::None;
         }
-        let s = &mut ctx.servers[i];
+        let s = &ctx.servers[i];
+        let (base, api_key) = (s.base.clone(), s.api_key.clone());
         match key(ev) {
-            Some(KeyCode::Char('/')) => {
-                let cur = s.dash.search.clone();
-                ctx.ask("search", log_filter_prompt(&cur));
-            }
-            Some(KeyCode::Char('s')) if running => s.stop(),
-            // a router on another computer: leaving its screen never stops it
-            Some(KeyCode::Char('b')) if running => return background(ctx, i),
-            Some(KeyCode::Esc | KeyCode::Char('q')) if running && self.test.is_none() && s.host().is_some() => {
-                return background(ctx, i);
-            }
             Some(KeyCode::Char('t')) if running => match cur {
                 Some((id, _, usage)) if usage == "chat" => ctx.ask(
                     "prompt",
@@ -1045,46 +1098,22 @@ impl Screen for RouterLive {
                 let name = s.dash.alias().to_string();
                 return Act::Push(Box::new(agent::Export::new(ctx, &name)));
             }
-            Some(KeyCode::Char('o')) if running => open(ctx, &base),
-            Some(KeyCode::Char('c')) if running => copy(ctx, &format!("{base}/v1")),
-            Some(KeyCode::Esc) if self.test.is_some() => self.test = None,
-            Some(KeyCode::Esc | KeyCode::Char('q')) if running => {
-                let question = tr!(
-                    "stop the router (and its models) and go back?",
-                    "fermo il router (e i suoi modelli) e torno indietro?"
-                );
-                ctx.ask("leave", Modal::ask(question, true))
-            }
-            Some(KeyCode::Esc | KeyCode::Char('q')) => {
-                self.forget(ctx);
-                return Act::Pop;
-            }
-            Some(KeyCode::Char('m')) if !running => {
-                self.forget(ctx);
-                return Act::Home;
-            }
+            _ if matches!(ev, Ev::Answer(..)) => {}
             _ => return Act::Pass,
         }
         Act::None
     }
 
+    fn resume(&mut self, _ctx: &mut Ctx) {
+        self.profile = None; // its presets may have changed meanwhile
+    }
+
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
-        if let Some(t) = self.test.as_mut() {
-            t.poll();
+        match answer(&mut self.job) {
+            Some(Ok(m)) => ctx.toast(format!("✓ {m}"), OK),
+            Some(Err(e)) => ctx.error(e),
+            None => {}
         }
-        if let Some(j) = self.job.as_mut() {
-            for r in j.poll() {
-                match r {
-                    Ok(m) => ctx.toast(format!("✓ {m}"), OK),
-                    Err(e) => ctx.error(e),
-                }
-            }
-        }
-        let Some(i) = self.idx(ctx) else { return Act::Pop };
-        if self.leave && !ctx.servers[i].running() {
-            self.forget(ctx);
-            return Act::Pop;
-        }
-        Act::None
+        self.view.tick(ctx)
     }
 }
