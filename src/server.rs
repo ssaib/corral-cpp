@@ -1262,7 +1262,6 @@ impl Server {
     /// A server on another computer: all its API keys as its preset or profile stores them there
     /// (the general ones and each client's, the `preset::Keys` format), for the client configs.
     /// None: on this computer (see the preset), or a host whose Corral doesn't send them.
-    #[allow(dead_code)] // for the client configs of a remote server (tui/agent.rs)
     pub fn remote_keys(&self) -> Option<&str> {
         self.remote.as_ref().and_then(|r| r.keys.as_deref())
     }

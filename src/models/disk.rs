@@ -220,7 +220,6 @@ fn folder(p: &Path) -> String {
 
 /// What a done `dedup` says. On Unix a program that still has the replaced copy open (a server
 /// Corral didn't start, a tool reading it) keeps its space until it closes the file.
-#[allow(dead_code)] // for tui::disk's "linked" toast (its owner wires it)
 pub fn linked_message(freed: u64) -> String {
     if cfg!(unix) {
         trf!(
