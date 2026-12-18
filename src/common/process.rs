@@ -1,5 +1,6 @@
 //! Child processes (merged output, timeouts, logged runs, stopping them) and the quit signals.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
@@ -513,6 +514,115 @@ pub fn kill_tree(pid: u32) -> bool {
     ok
 }
 
+/// The RAM process `pid` holds now (resident set; Windows: working set), in bytes. None: gone,
+/// another user's, or not known on this system. Weights llama.cpp maps from the file count once
+/// they are read in.
+#[cfg(target_os = "linux")]
+pub fn process_ram(pid: u32) -> Option<u64> {
+    parse_vm_rss(&fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_ram(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let buffer = (&raw mut info).cast::<libc::c_void>();
+    let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTASKINFO, 0, buffer, size) };
+    (read == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(windows)]
+pub fn process_ram(pid: u32) -> Option<u64> {
+    win::working_set(pid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn process_ram(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// VmRSS of a /proc/<pid>/status, in bytes (the file says kB).
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_vm_rss(status: &str) -> Option<u64> {
+    let kib = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?.split_whitespace().next()?;
+    kib.parse::<u64>().ok().map(|k| k * 1024)
+}
+
+/// Which of `pids` listens on which TCP port (port -> pid). A router's models are servers of
+/// their own on ports the router picks (GET /models says which): this tells their processes apart.
+#[cfg(target_os = "linux")]
+pub fn listeners(pids: &[u32]) -> BTreeMap<u16, u32> {
+    let mut by_inode = BTreeMap::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        by_inode.extend(parse_proc_tcp(&fs::read_to_string(table).unwrap_or_default()).into_iter().map(|(p, i)| (i, p)));
+    }
+    let mut out = BTreeMap::new();
+    for &pid in pids {
+        for fd in fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+            let Ok(link) = fs::read_link(fd.path()) else { continue };
+            let inode = link.to_str().and_then(|l| l.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok());
+            if let Some(port) = inode.and_then(|i| by_inode.get(&i)) {
+                out.insert(*port, pid);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub fn listeners(pids: &[u32]) -> BTreeMap<u16, u32> {
+    if pids.is_empty() {
+        return BTreeMap::new();
+    }
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let mut c = Command::new("lsof");
+    c.args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &list.join(",")]);
+    capture(&mut c, Duration::from_secs(5)).map(|o| parse_lsof(&o.stdout)).unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn listeners(pids: &[u32]) -> BTreeMap<u16, u32> {
+    win::listeners().into_iter().filter(|(_, pid)| pids.contains(pid)).collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn listeners(_pids: &[u32]) -> BTreeMap<u16, u32> {
+    BTreeMap::new()
+}
+
+/// The listening sockets of a /proc/net/tcp (or tcp6) table: (port, inode). The local address
+/// is hex "ADDR:PORT", the state 0A is LISTEN, the inode the 10th field.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_tcp(text: &str) -> Vec<(u16, u64)> {
+    let mut out = vec![];
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(local), Some(&"0A"), Some(inode)) = (f.get(1), f.get(3), f.get(9)) else { continue };
+        let port = local.rsplit_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+        if let (Some(port), Ok(inode)) = (port, inode.parse::<u64>()) {
+            out.push((port, inode));
+        }
+    }
+    out
+}
+
+/// `lsof -Fpn` output: "p<pid>" starts a process, "n<address>:<port>" is one of its sockets.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_lsof(text: &str) -> BTreeMap<u16, u32> {
+    let mut out = BTreeMap::new();
+    let mut pid = None;
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.trim().parse::<u32>().ok();
+        } else if let (Some(addr), Some(pid)) = (line.strip_prefix('n'), pid)
+            && let Some(port) = addr.rsplit_once(':').and_then(|(_, p)| p.trim().parse::<u16>().ok())
+        {
+            out.insert(port, pid);
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     pub fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -562,6 +672,45 @@ mod win {
         open(pid, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) } != 0)
     }
 
+    /// The working set of `pid`, in bytes.
+    pub fn working_set(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(h.0, &mut c, c.cb) } != 0;
+        ok.then_some(c.WorkingSetSize as u64)
+    }
+
+    /// Every listening IPv4 TCP socket: port -> owning pid.
+    pub fn listeners() -> std::collections::BTreeMap<u16, u32> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        };
+        const AF_INET: u32 = 2;
+        let mut out = std::collections::BTreeMap::new();
+        let mut size: u32 = 0;
+        // the first call says how big the table is; it may grow before the second
+        for _ in 0..3 {
+            let mut buf = vec![0u32; (size as usize).div_ceil(4).max(1)];
+            let got = unsafe {
+                GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            };
+            if got != 0 {
+                continue; // ERROR_INSUFFICIENT_BUFFER: `size` is the new size
+            }
+            let n = buf[0] as usize;
+            let row = std::mem::size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+            for i in 0..n {
+                let Some(r) = buf.get(1 + i * row..1 + (i + 1) * row) else { break };
+                // dwLocalPort: network byte order in the low 16 bits; r[5] = dwOwningPid
+                out.insert(u16::from_be((r[2] & 0xffff) as u16), r[5]);
+            }
+            break;
+        }
+        out
+    }
+
     pub fn table() -> Vec<(u32, u32)> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
@@ -606,6 +755,28 @@ mod tests {
         assert!(descendants(&table, 300).is_empty());
         // a loop in a (corrupt) table ends
         assert_eq!(descendants(&[(1, 2), (2, 1)], 1), [2]);
+    }
+
+    #[test]
+    fn memory_and_listening_ports_from_the_system_tables() {
+        assert_eq!(parse_vm_rss("Name:\tllama-server\nVmRSS:\t  204800 kB\nVmSwap: 0 kB\n"), Some(200 << 20));
+        assert_eq!(parse_vm_rss("Name: x\n"), None);
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:CF45 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 812345 1 0 20 0
+   1: 0100007F:1F90 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 812399 1 0 20 0
+   2: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 7 1";
+        assert_eq!(parse_proc_tcp(tcp), [(0xCF45, 812345), (8080, 7)], "only LISTEN sockets");
+        let lsof = "p4242\nn127.0.0.1:53093\np4243\nn*:53094\nn[::1]:53095\nnot a line\n";
+        assert_eq!(parse_lsof(lsof), BTreeMap::from([(53093, 4242), (53094, 4243), (53095, 4243)]));
+        // this process's own RAM, and a port it listens on
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(process_ram(std::process::id()).is_some_and(|b| b > 1 << 20));
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            assert_eq!(listeners(&[std::process::id()]).get(&port), Some(&std::process::id()));
+            assert!(listeners(&[]).is_empty());
+        }
+        assert_eq!(process_ram(0), None);
     }
 
     #[test]
