@@ -1544,6 +1544,42 @@ mod remote_hosts {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The hello also carries the server's keys as its preset or profile stores them (every
+    /// client's, for the agent's client configs); an older host's hello has none.
+    #[test]
+    fn the_hello_carries_the_stored_keys() {
+        use crate::server::Server;
+
+        let dir = temp_dir("watch-keys");
+        let run = gone_run(&dir.join("llama.log"));
+        let (_tx, lines) = std::sync::mpsc::channel::<String>();
+        drop(_tx);
+        let keys = "generale,telefono=Abcdefghij0123456789Abcdefghij0123456789";
+        let mut sent = vec![];
+        cli::stream_keys(&mut sent, &run, &lines, "generale", Some(keys)).unwrap();
+        let wire = dir.join("wire.txt");
+        std::fs::write(&wire, &sent).unwrap();
+        let link = remote::connect(cat(&wire), 18398).unwrap();
+        assert_eq!((link.hello["key"].as_str(), link.hello["keys"].as_str()), (Some("generale"), Some(keys)));
+        let host_run = remote::Running {
+            pid: run.pid,
+            url: "http://localhost:18301".into(),
+            health: "ok".into(),
+            started: run.started,
+            keep: true,
+            log: "/home/ada/.corral/logs/llama.log".into(),
+            info: info("qwen3", false),
+            served: vec![],
+        };
+        let s = Server::remote("ws", &host_run, link);
+        assert_eq!(s.remote_keys(), Some(keys));
+        // an older Corral there: {"key": …} alone
+        std::fs::write(&wire, "\u{1e}hello {\"key\": \"k\"}\n\u{1e}end\n").unwrap();
+        let s = Server::remote("ws", &host_run, remote::connect(cat(&wire), 18398).unwrap());
+        assert_eq!((s.api_key.as_str(), s.remote_keys()), ("k", None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `corral watch` on one side, the link on the other: the hello with the key, the log
     /// (a greeting of the host's shell before the hello is not log), the GPUs, the end.
     #[test]
@@ -1597,6 +1633,7 @@ mod remote_hosts {
             (Some("ws"), "http://127.0.0.1:18399", "sk-segreto")
         );
         assert!(s.dash.url.is_some()); // the log arrived: "listening on" was read
+        assert_eq!(s.remote_keys(), None, "no keys stored for it: none said");
         assert!(!s.dash.lines.iter().any(|l| l.text.contains("benvenuto")));
         // the same stream cut before the end: the link dropped, the server may still run there
         let cut = text.split("\u{1e}end").next().unwrap();

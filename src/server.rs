@@ -76,6 +76,9 @@ pub struct RunFile {
     /// Corral to tell which files it uses; empty in run files written before
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cmd: Vec<String>,
+    /// its owner is a `corral start --foreground` (a service, usually), which stays with it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreground: bool,
 }
 
 // -- live metrics ------------------------------------------------------------------------------
@@ -207,6 +210,8 @@ struct Watch {
     pid: u32,
     local: bool,
     fleet: Arc<Shared>,
+    /// how often its models' /metrics may be read (see `supervise::metrics_every`)
+    metrics_every: Option<Duration>,
 }
 
 /// Every second: /health, /slots, /metrics (a router: its supervisor, see `fleet::supervise`);
@@ -240,8 +245,11 @@ fn poller(
             last_gpu = Some(Instant::now());
         }
         if health == "ok" && router {
-            let s = sup
-                .get_or_insert_with(|| Supervisor::new(&base, &key, watch.pid, watch.local, watch.fleet.clone(), true));
+            let s = sup.get_or_insert_with(|| {
+                let mut s = Supervisor::new(&base, &key, watch.pid, watch.local, watch.fleet.clone(), true);
+                s.metrics_every = watch.metrics_every;
+                s
+            });
             m.alerts = s.tick(Instant::now(), &api, &gpu.2);
             (m.models, m.source) = (s.models.clone(), s.source);
         } else if health == "ok" {
@@ -278,6 +286,7 @@ pub fn probe_metrics(r: &RunFile, sample: &gpu::Sample) -> Metrics {
     if health == "ok" && r.info.router {
         let api = supervise::Http::new(&r.base, &r.api_key, true);
         let mut sup = Supervisor::new(&r.base, &r.api_key, r.pid, true, Arc::default(), false);
+        sup.metrics_every = supervise::metrics_every(&r.cmd, true); // not every 2 s of a `corral top`
         sup.tick(Instant::now(), &api, &per);
         (m.models, m.source) = (sup.models.clone(), Source::Polling);
     } else if health == "ok" {
@@ -646,7 +655,42 @@ pub(crate) fn detach(c: &mut Command) {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        std_handles_private();
     }
+}
+
+/// Windows hands a new process every handle of its parent marked inheritable, whatever its own
+/// stdin/stdout/stderr are: a detached server would hold Corral's own output open (the pipe of
+/// `corral start | …`, of `$(corral start …)`, of the ssh that runs `corral start` on this
+/// computer for another one) until it ends, and the reader would wait for it. Corral's standard
+/// handles stop being inheritable (std duplicates them for a child that inherits them on purpose,
+/// so those still work).
+#[cfg(windows)]
+pub(crate) fn std_handles_private() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let h = unsafe { GetStdHandle(which) };
+        if !h.is_null() && h as isize != -1 {
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+#[cfg(windows)]
+const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+#[cfg(windows)]
+const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+#[cfg(windows)]
+const HANDLE_FLAG_INHERIT: u32 = 1;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+    fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    #[cfg(test)]
+    fn GetHandleInformation(h: *mut std::ffi::c_void, flags: *mut u32) -> i32;
 }
 
 #[cfg(unix)]
@@ -712,6 +756,7 @@ struct Remote {
     closed: Arc<AtomicBool>,    // the link is gone (its last lines read)
     errors: Arc<Mutex<String>>, // what ssh said: why the link dropped
     served: Vec<Served>,        // a router's models as clients see them
+    keys: Option<String>,       // its API keys as stored there (None: an older host's Corral)
 }
 
 pub struct Server {
@@ -744,6 +789,8 @@ pub struct Server {
     born: Instant,
     recorder: Recorder,
     recorded: Option<Instant>,
+    /// the history counts from here: an adopted server's log, read back, is seeded first (see `record`)
+    seeded: bool,
 }
 
 /// A router's models, loaded and unloaded on the user's behalf from any thread: an unload asked
@@ -753,15 +800,26 @@ pub struct ModelControl {
     base: String,
     key: String,
     fleet: Arc<Shared>,
+    /// the router's process here (0: on another computer, no hold file to write)
+    pid: u32,
 }
 
 impl ModelControl {
     pub fn load(&self, id: &str) -> Result<(), String> {
-        router::load(&self.base, &self.key, id)
+        router::load(&self.base, &self.key, id)?;
+        if self.pid != 0 {
+            set_hold(self.pid, id, false);
+        }
+        Ok(())
     }
 
+    /// The Corral in charge of the router, maybe another one, learns from the hold file that it
+    /// was on purpose (see `hold_path`).
     pub fn unload(&self, id: &str) -> Result<(), String> {
         lock(&self.fleet.asked).insert(id.into(), Instant::now());
+        if self.pid != 0 {
+            set_hold(self.pid, id, true);
+        }
         router::unload(&self.base, &self.key, id)
     }
 }
@@ -822,6 +880,7 @@ impl Server {
             owner_mark,
             mark: process_mark(pid).unwrap_or(0),
             cmd: cmd.clone(),
+            foreground: false,
         };
         let lent: Vec<Lent> = rpc.iter().map(|l| (l.host.clone(), l.gpus())).collect();
         let mut s = Self::new(run, Some(child), lent, true);
@@ -846,7 +905,7 @@ impl Server {
         thread::spawn(move || follow_log(path, on, tx, Some(caught)));
         let pid = run.pid;
         let mut s = Self::assemble(run, child, None, lines, tailing, owned, move || all_gpus(pid, &lent));
-        (s.caught_up, s.dash.replaying) = (caught_up, !fresh);
+        (s.caught_up, s.dash.replaying, s.seeded) = (caught_up, !fresh, fresh);
         s
     }
 
@@ -863,6 +922,25 @@ impl Server {
             s.save();
         }
         s
+    }
+
+    /// A `corral start --foreground` that finds its server running already (a service started
+    /// again after its Corral died, or a server started earlier by `corral start`): it becomes this
+    /// process's, as if started here: its rules applied here, stopped when this process is told to
+    /// quit, its end this process's exit. None: someone alive looks after it and doesn't leave it
+    /// running past themselves (an interface's server not kept, another service's).
+    pub fn take_on(mut run: RunFile) -> Option<Self> {
+        let me = me();
+        let owner_alive =
+            run.owner != 0 && (run.owner, run.owner_mark) != me && same_process(run.owner, run.owner_mark);
+        if owner_alive && (!run.keep || run.foreground) {
+            return None;
+        }
+        (run.owner, run.owner_mark, run.keep, run.foreground) = (me.0, me.1, false, true);
+        let mut s = Self::new(run, None, vec![], true);
+        s._quit = s.quit_guard();
+        s.save();
+        Some(s)
     }
 
     /// A server on another computer, reached through `link` (see `remote::link`); `r` is what its
@@ -889,6 +967,7 @@ impl Server {
             closed: link.closed,
             errors: link.errors,
             served: r.served.clone(),
+            keys: link.hello["keys"].as_str().map(String::from),
         };
         let gpus = link.gpus;
         // the log comes through the link: no file here to tail
@@ -916,7 +995,8 @@ impl Server {
         let (tx, polls) = mpsc::channel();
         let (base, key, router, on) = (run.base.clone(), run.api_key.clone(), run.info.router, polling.clone());
         let fleet = Arc::new(Shared::default());
-        let watch = Watch { pid: run.pid, local: remote.is_none(), fleet: fleet.clone() };
+        let metrics_every = supervise::metrics_every(&run.cmd, false);
+        let watch = Watch { pid: run.pid, local: remote.is_none(), fleet: fleet.clone(), metrics_every };
         thread::spawn(move || poller(base, key, router, watch, gpus_now, on, tx));
         let mut dash = Dashboard::new(run.info.clone(), run.log.clone());
         // an adopted server started before now; checked: the wall clock may be ahead of the
@@ -953,6 +1033,7 @@ impl Server {
             born: Instant::now(),
             recorder: Recorder::default(),
             recorded: None,
+            seeded: true,
         };
         s._quit = s.quit_guard();
         s
@@ -979,7 +1060,8 @@ impl Server {
 
     /// A router: load and unload its models (see `ModelControl`).
     pub fn control(&self) -> ModelControl {
-        ModelControl { base: self.base.clone(), key: self.api_key.clone(), fleet: self.fleet.clone() }
+        let pid = if self.remote.is_none() { self.pid } else { 0 };
+        ModelControl { base: self.base.clone(), key: self.api_key.clone(), fleet: self.fleet.clone(), pid }
     }
 
     /// A router: Corral's rules for its models (its profile's `rules`), applied while this
@@ -1005,7 +1087,12 @@ impl Server {
             return yes;
         }
         let orphan = self.run.owner != 0 && !same_process(self.run.owner, self.run.owner_mark);
-        let yes = self.remote.is_none() && (self.owned || orphan);
+        let may = self.remote.is_none() && (self.owned || orphan);
+        // one Corral at a time: the charge file says which (see `take_charge`)
+        let yes = may && take_charge(self.pid);
+        if !yes && self.remote.is_none() {
+            release_charge(self.pid); // its owner is back: the charge goes to it
+        }
         self.in_charge = Some((yes, Instant::now()));
         yes
     }
@@ -1034,12 +1121,21 @@ impl Server {
     /// ended is written. Only by the Corral in charge.
     fn record(&mut self, flush: bool) {
         let due = self.recorded.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-        if !(due || flush) || !self.in_charge() {
+        // an adopted server's old log is still being read back: what it counts isn't of now
+        if !(due || flush) || self.dash.replaying || !self.in_charge() {
             return;
         }
         self.recorded = Some(Instant::now());
         let now = unix_now();
         let alias = self.dash.info.alias.clone();
+        if !self.seeded {
+            // what the log held when adopted was recorded by whoever was in charge then
+            self.seeded = true;
+            self.recorder.seed(&alias, "", &self.dash.own_log().totals);
+            for (id, log) in &self.dash.per_model {
+                self.recorder.seed(&alias, id, &log.totals);
+            }
+        }
         let mut done = vec![];
         if self.dash.info.router {
             for s in &self.dash.m.models {
@@ -1092,20 +1188,17 @@ impl Server {
                 // its own process group, and its run file stays for the next Corral to adopt it
                 return;
             }
-            match child {
-                Some(c) => stop(&c, QUIT_GRACE),
-                None if same_process(pid, mark) => {
-                    // nobody waits here: graceful where there is such a thing
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGINT);
-                    }
-                    #[cfg(windows)]
-                    kill_group(pid);
+            let gone = match child {
+                Some(c) => {
+                    stop(&c, QUIT_GRACE);
+                    true
                 }
-                None => {}
+                None => stop_not_ours(pid, mark, QUIT_GRACE),
+            };
+            // one still running keeps its run file: a later Corral, `corral status`, `stop` see it
+            if gone {
+                forget_run(pid, mark);
             }
-            forget_run(pid, mark);
         }))
     }
 
@@ -1118,6 +1211,12 @@ impl Server {
             return; // its run file is on its host
         }
         let _ = write_run(&self.run_path(), &self.run); // it holds the API key
+    }
+
+    /// Its owner is a `corral start --foreground`, which lives as long as it (see `RunFile`).
+    pub fn set_foreground(&mut self) {
+        self.run.foreground = true;
+        self.save();
     }
 
     pub fn set_keep(&mut self, keep: bool) {
@@ -1158,6 +1257,14 @@ impl Server {
     /// The computer it runs on (None = this one).
     pub fn host(&self) -> Option<&str> {
         self.remote.as_ref().map(|r| r.host.as_str())
+    }
+
+    /// A server on another computer: all its API keys as its preset or profile stores them there
+    /// (the general ones and each client's, the `preset::Keys` format), for the client configs.
+    /// None: on this computer (see the preset), or a host whose Corral doesn't send them.
+    #[allow(dead_code)] // for the client configs of a remote server (tui/agent.rs)
+    pub fn remote_keys(&self) -> Option<&str> {
+        self.remote.as_ref().and_then(|r| r.keys.as_deref())
     }
 
     /// A router on another computer: its models as clients see them (from its host).
@@ -1405,6 +1512,7 @@ impl Drop for Server {
             return;
         }
         if self.running() && !self.stops_on_quit() {
+            release_charge(self.pid); // the next Corral (or another one open now) takes it
             return; // its run file stays: the next Corral adopts it
         }
         if self.running() && !self.gone() {
@@ -1421,6 +1529,7 @@ impl Drop for Server {
             let _ = lock(c).wait();
         }
         forget_run(self.pid, self.run.mark);
+        release_charge(self.pid);
     }
 }
 
@@ -1460,6 +1569,7 @@ fn remove_run(pid: u32, mark: u64) {
 fn forget_run(pid: u32, mark: u64) {
     remove_run(pid, mark);
     let _ = fs::remove_file(stop_path(pid));
+    let _ = fs::remove_file(hold_path(pid));
 }
 
 /// <data>/run/<pid>.stop: someone asked the server to stop. Its owner, maybe another Corral,
@@ -1479,6 +1589,94 @@ fn stop_asked(pid: u32, mark: u64) -> bool {
     let Ok(text) = fs::read_to_string(stop_path(pid)) else { return false };
     // the word left for an older process with the same pid doesn't count
     text.trim().parse::<u64>().is_ok_and(|m| m == 0 || mark == 0 || m == mark)
+}
+
+/// <data>/run/<pid>.hold: the router's models someone unloaded on purpose (`corral unload`, the
+/// interface), with when (unix time). The Corral in charge of the router reads it: a pinned model
+/// held there stays unloaded until it is loaded again, and its unload isn't an eviction.
+fn hold_path(pid: u32) -> PathBuf {
+    run_dir().join(format!("{pid}.hold"))
+}
+
+/// The models held for router `pid` (see `hold_path`): id -> unix time.
+pub fn holds(pid: u32) -> BTreeMap<String, u64> {
+    let text = fs::read_to_string(hold_path(pid)).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Model `id` of router `pid` was unloaded on purpose (`hold`) or loaded again (not).
+pub fn set_hold(pid: u32, id: &str, hold: bool) {
+    let mut all = holds(pid);
+    if hold {
+        all.insert(id.into(), unix_now());
+    } else if all.remove(id).is_none() {
+        return;
+    }
+    let path = hold_path(pid);
+    if all.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let _ = fs::create_dir_all(run_dir());
+    let tmp = path.with_extension(format!("hold.tmp-{}-{}", std::process::id(), unique()));
+    let json = serde_json::to_string(&all).unwrap_or_default();
+    if fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, &path)).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// <data>/run/<pid>.charge: which Corral (pid and mark) is in charge of server `pid` (see
+/// `Server::in_charge`), so that only one applies its rules and writes its alerts and history.
+fn charge_path(pid: u32) -> PathBuf {
+    run_dir().join(format!("{pid}.charge"))
+}
+
+/// This Corral as a charge file names it.
+fn charge_text() -> String {
+    let (pid, mark) = me();
+    format!("{pid} {mark}")
+}
+
+/// Take the charge of server `pid`, or keep it: false when another Corral that still runs has it.
+/// One left by a Corral that's gone is taken over.
+fn take_charge(pid: u32) -> bool {
+    let path = charge_path(pid);
+    let mine = charge_text();
+    let _ = fs::create_dir_all(run_dir());
+    for _ in 0..3 {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => return f.write_all(mine.as_bytes()).is_ok(),
+            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied) => {
+                let seen = fs::read_to_string(&path).unwrap_or_default();
+                if seen == mine {
+                    return true;
+                }
+                let mut words = seen.split_whitespace().map(|w| w.parse::<u64>().ok());
+                let holder = match (words.next().flatten(), words.next().flatten()) {
+                    (Some(p), Some(m)) => u32::try_from(p).ok().map(|p| (p, m)),
+                    _ => None,
+                };
+                let young = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(5));
+                match holder {
+                    Some((p, m)) if same_process(p, m) => return false,
+                    None if young => return false, // just created, not written yet
+                    _ => remove_stale(&path, &seen),
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Let the charge of server `pid` go, if this Corral has it.
+fn release_charge(pid: u32) {
+    let path = charge_path(pid);
+    if fs::read_to_string(&path).is_ok_and(|t| t == charge_text()) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The log of a new server: a name nobody else has (two servers started in the same second on
@@ -1555,11 +1753,14 @@ impl StartTurn {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let (pid, mark) = me();
-                    let _ = write!(f, "{pid} {mark}");
+                    let _ = write!(f, "{pid} {mark} {}", unique());
                     break true;
                 }
                 Err(_) if turn_is_stale(&path) => {
-                    let _ = fs::remove_file(&path);
+                    let seen = fs::read_to_string(&path).unwrap_or_default();
+                    if turn_is_stale(&path) {
+                        remove_stale(&path, &seen);
+                    }
                 }
                 // better a start without the turn than no start at all
                 Err(_) if t0.elapsed() > Duration::from_secs(10) => break false,
@@ -1613,6 +1814,7 @@ pub(crate) fn process_alive(r: &RunFile) -> bool {
 /// pid lives (another Corral may be writing it).
 fn live_runs(clean: bool) -> Vec<RunFile> {
     let mut out = vec![];
+    let mut extras = vec![]; // .hold and .charge files: they go with their server
     let older = |p: &Path, secs: u64| {
         fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default().as_secs() > secs)
     };
@@ -1620,7 +1822,13 @@ fn live_runs(clean: bool) -> Vec<RunFile> {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(pid) = name.strip_suffix(".json").and_then(|n| n.parse::<u32>().ok()) else {
-            let stale = (name.ends_with(".stop") && older(&path, 600)) || (name.contains(".tmp-") && older(&path, 60));
+            let extra = name.strip_suffix(".hold").or_else(|| name.strip_suffix(".charge"));
+            if let Some(pid) = extra.and_then(|n| n.parse::<u32>().ok()) {
+                extras.push((pid, path));
+                continue;
+            }
+            let stale = (name.ends_with(".stop") && older(&path, 600))
+                || ((name.contains(".tmp-") || name.contains(".stale-")) && older(&path, 60));
             if clean && stale {
                 let _ = fs::remove_file(&path);
             }
@@ -1633,6 +1841,13 @@ fn live_runs(clean: bool) -> Vec<RunFile> {
                 let _ = fs::remove_file(&path);
             }
             _ => {}
+        }
+    }
+    if clean {
+        for (pid, path) in extras {
+            if !out.iter().any(|r| r.pid == pid) && !pid_alive(pid) && older(&path, 60) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
     out.sort_by_key(|r| r.started);
@@ -1661,6 +1876,29 @@ pub fn adopt_new(known: &[Server]) -> Vec<Server> {
 /// binding its port counts, and no file is removed (a running Corral may own them).
 pub fn running_now() -> Vec<RunFile> {
     live_runs(false)
+}
+
+/// Stop server `pid` (mark `mark`), not a child of this process: graceful first, a kill of it and
+/// its processes after `grace`. True once it is verifiably gone (or was never that process).
+pub(crate) fn stop_not_ours(pid: u32, mark: u64, grace: Duration) -> bool {
+    let gone_within = |d: Duration| {
+        let t0 = Instant::now();
+        while same_process(pid, mark) && t0.elapsed() < d {
+            thread::sleep(Duration::from_millis(50));
+        }
+        !same_process(pid, mark)
+    };
+    if !same_process(pid, mark) {
+        return true;
+    }
+    signal_stop(pid, false); // Windows: the kill already
+    if gone_within(grace) {
+        return true;
+    }
+    if same_process(pid, mark) {
+        kill_group(pid);
+    }
+    gone_within(Duration::from_secs(2))
 }
 
 /// Ask the process `pid` to stop: SIGINT, the graceful Ctrl+C (`force`: SIGKILL to it and the
@@ -2290,6 +2528,181 @@ mod tests {
         let expected = (LOG_HEAD + LOG_TAIL) as usize / filler.len() + 10;
         assert!(lines.len() < expected, "{} lines", lines.len());
         assert!(lines.iter().all(|l| l.starts_with("0.") || l.contains("saltati")), "only whole lines");
+    }
+
+    /// A kept server adopted after its log recorded requests: those are in the history already
+    /// (whoever was in charge wrote them), not activity of the adoption's minute; what comes after is.
+    #[test]
+    fn an_adoption_does_not_record_the_old_log_again() {
+        let me = std::process::id();
+        let log = BASE.join(format!("hist-{me}.log"));
+        let line = |i: usize| {
+            format!(
+                "0.05.{i:03} I slot print_timing: id  0 | task {i} | prompt eval time =      20.00 ms /    25 tokens \
+                 (    0.80 ms per token,  1250.00 tokens per second)\n"
+            )
+        };
+        let text: String = std::iter::once("# 2026-12-17 10:00:00  llama-server -m x.gguf\n".to_string())
+            .chain((0..50).map(line))
+            .collect();
+        fs::write(&log, text).unwrap();
+        let alias = format!("hist-{me}");
+        let run = RunFile {
+            pid: me,
+            base: "http://127.0.0.1:1".into(),
+            log: log.clone(),
+            started: unix_now() - 86_400,
+            keep: true, // this test process plays the server: never stopped
+            info: Info { alias: alias.clone(), ..Info::default() },
+            owner: me,
+            owner_mark: my_mark(),
+            mark: my_mark(),
+            ..RunFile::default()
+        };
+        let mut s = Server::adopted(run);
+        assert!(s.in_charge());
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) && (s.dash.replaying || s.recorded.is_none()) {
+            s.pump();
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(s.dash.own_log().totals.requests, 50, "the old log read back");
+        // three new requests after the adoption: those count
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all((50..53).map(line).collect::<String>().as_bytes()).unwrap();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) && s.dash.own_log().totals.requests < 53 {
+            s.pump();
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(s); // writes the minute so far
+        let total: u64 = history::summary(&history::dir(), unix_now() + 120, history::Span::Day)
+            .iter()
+            .filter(|x| x.server == alias)
+            .map(|x| x.requests)
+            .sum();
+        let _ = fs::remove_file(&log);
+        assert_eq!(total, 3, "only the requests after the adoption");
+    }
+
+    /// A process of this test's own that stands for another Corral (its pid and mark).
+    fn another_corral() -> Child {
+        let mut c = Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        c.args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"] });
+        c.stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// Only one Corral is in charge of a server whose owner is gone: the one holding its charge
+    /// file; another takes it over once that one is gone too.
+    #[test]
+    fn one_corral_in_charge_of_a_server_left_behind() {
+        let mut server = another_corral(); // the server (the other tests use this process's pid)
+        let me = server.id();
+        let log = BASE.join(format!("charge-{me}.log"));
+        fs::write(&log, "").unwrap();
+        let run = RunFile {
+            pid: me,
+            base: "http://127.0.0.1:1".into(),
+            log: log.clone(),
+            started: unix_now(),
+            keep: true,
+            owner: dead_pid(), // its owner was a `corral start` that ended
+            owner_mark: 1,
+            mark: process_mark(me).unwrap_or(0),
+            ..RunFile::default()
+        };
+        let mut other = another_corral();
+        let holder = format!("{} {}", other.id(), process_mark(other.id()).unwrap_or(0));
+        fs::create_dir_all(run_dir()).unwrap();
+        fs::write(charge_path(me), &holder).unwrap();
+        let mut s = Server::adopted(run);
+        assert!(!s.owned);
+        assert!(!s.in_charge(), "another Corral that runs is in charge");
+        assert_eq!(fs::read_to_string(charge_path(me)).unwrap(), holder, "its charge stays");
+        let _ = other.kill();
+        let _ = other.wait();
+        thread::sleep(Duration::from_millis(200));
+        s.in_charge = None; // the next look (every 30 s)
+        assert!(s.in_charge(), "that one is gone: this Corral takes over");
+        assert_eq!(fs::read_to_string(charge_path(me)).unwrap(), charge_text());
+        drop(s); // kept: still running, the charge goes for the next Corral
+        assert!(!charge_path(me).exists());
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = fs::remove_file(&log);
+    }
+
+    /// The quit stop of a server that isn't this process's child: its run file goes only once it
+    /// is verifiably gone; one that ignores the graceful stop is killed after the grace.
+    #[test]
+    fn a_server_not_ours_is_forgotten_only_once_gone() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "trap '' INT; sleep 30 & wait"]);
+            c
+        };
+        detach(&mut c);
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        let (pid, mark) = (child.id(), process_mark(child.id()).unwrap_or(0));
+        thread::sleep(Duration::from_millis(300));
+        let t0 = Instant::now();
+        assert!(stop_not_ours(pid, mark, Duration::from_millis(500)), "killed after the grace");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        let _ = child.wait();
+        assert!(!same_process(pid, mark));
+        assert!(stop_not_ours(pid, mark, Duration::from_millis(100)), "gone already");
+    }
+
+    /// A router's model unloaded on purpose (`corral unload`, `ModelControl::unload`) is written
+    /// where the Corral in charge, maybe another process, reads it; loading it again ends it.
+    #[test]
+    fn holds_of_a_router_s_models() {
+        let pid = 4_000_000_003;
+        set_hold(pid, "a", true);
+        set_hold(pid, "b", true);
+        assert_eq!(holds(pid).keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert!(holds(pid)["a"] >= unix_now() - 5);
+        set_hold(pid, "a", false);
+        assert_eq!(holds(pid).keys().collect::<Vec<_>>(), ["b"]);
+        forget_run(pid, 0); // the router ended
+        assert!(holds(pid).is_empty() && !hold_path(pid).exists());
+        assert!(holds(4_000_000_004).is_empty(), "none written");
+    }
+
+    /// A server started by `corral start --foreground` says so in its run file (for `corral
+    /// restart`, which leaves a service's server to its service); older run files don't.
+    #[test]
+    fn a_foreground_owner_is_in_the_run_file() {
+        let run = RunFile { pid: 4_000_000_005, foreground: true, ..RunFile::default() };
+        let text = serde_json::to_string(&run).unwrap();
+        let back: RunFile = serde_json::from_str(&text).unwrap();
+        assert!(back.foreground);
+        let plain = serde_json::to_string(&RunFile::default()).unwrap();
+        assert!(!plain.contains("foreground"), "not written when false: {plain}");
+    }
+
+    /// Windows: Corral's own standard handles are not inherited by a detached server (it would
+    /// hold the pipe of `corral start | …` or of the ssh that ran it open until it ends).
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_server_doesnt_inherit_corral_s_output() {
+        let h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        if h.is_null() || h as isize == -1 || unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 1) } == 0 {
+            return; // no standard error to look at here
+        }
+        let flags = |h| {
+            let mut f = 0u32;
+            unsafe { GetHandleInformation(h, &mut f) };
+            f
+        };
+        assert_eq!(flags(h) & HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        let mut c = Command::new("cmd");
+        detach(&mut c);
+        assert_eq!(flags(h) & HANDLE_FLAG_INHERIT, 0, "no longer inherited");
     }
 
     #[test]

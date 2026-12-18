@@ -87,6 +87,12 @@ impl Recorder {
         done
     }
 
+    /// What (`server`, `model`) had done before this Corral started watching it (an adopted server's
+    /// log read back): the next `observe` counts only what comes after.
+    pub fn seed(&mut self, server: &str, model: &str, totals: &Counters) {
+        self.last.insert((server.to_string(), model.to_string()), totals.clone());
+    }
+
     /// Close the minute if `now` is in another one.
     pub fn roll(&mut self, now: u64) -> Vec<Minute> {
         let minute = now / 60 * 60;
