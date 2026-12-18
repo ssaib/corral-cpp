@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+pub use crate::common::ago;
 use crate::common::*;
 use crate::lang::Text;
 use crate::{hub, installs};
@@ -108,14 +108,13 @@ pub fn fetch(feeds: &[String]) -> News {
 
 /// The latest releases: a build per merged change (bNNNN, its commit message) and the stable ones.
 pub fn llama() -> Result<Vec<Item>, String> {
-    let rels: Vec<Value> = get_json(installs::gh(&format!("{}/releases?per_page=30", installs::GH_API)))?;
-    Ok(rels
+    Ok(installs::releases()?
         .iter()
         .map(|r| {
-            let tag = r["tag_name"].as_str().unwrap_or_default().to_string();
-            let text = release_text(r["body"].as_str().unwrap_or_default());
+            let tag = r.tag_name.clone();
+            let text = release_text(&r.body);
             let head = text.lines().next().unwrap_or_default();
-            let title = if !r["prerelease"].as_bool().unwrap_or(true) {
+            let title = if !r.prerelease {
                 trf!("llama.cpp {tag} · stable release", "llama.cpp {tag} · release stabile")
             } else if head.is_empty() {
                 tag.clone()
@@ -125,10 +124,10 @@ pub fn llama() -> Result<Vec<Item>, String> {
             Item {
                 src: "llama".into(),
                 source: "llama.cpp".into(),
-                date: parse_date(r["published_at"].as_str().unwrap_or_default()).unwrap_or(0),
+                date: parse_date(&r.published_at).unwrap_or(0),
                 title,
                 text,
-                url: r["html_url"].as_str().unwrap_or_default().into(),
+                url: r.html_url.clone(),
                 tag,
                 need: 0,
             }
@@ -399,28 +398,6 @@ pub fn parse_changelog(md: &str) -> Vec<Item> {
 
 // -- dates -------------------------------------------------------------------------------------------
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's days_from_civil).
-fn days(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-/// (year, month, day) of a day count since 1970-01-01 (civil_from_days).
-fn civil(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
 /// RFC 3339 (Atom, GitHub, Hugging Face) or RFC 2822 (RSS) to unix seconds.
 pub fn parse_date(s: &str) -> Option<u64> {
     static RE_3339: LazyLock<Regex> =
@@ -456,22 +433,6 @@ pub fn parse_date(s: &str) -> Option<u64> {
         },
         None => 0,
     };
-    let t = days(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - off;
+    let t = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - off;
     u64::try_from(t).ok()
-}
-
-/// "5 min ago", "3 h ago", "2 d ago", then the date (yyyy-mm-dd, or dd/mm/yy in Italian; UTC).
-pub fn ago(now: u64, t: u64) -> String {
-    if t == 0 {
-        return "—".into();
-    }
-    match now.saturating_sub(t) {
-        d @ 0..3600 => trf!("{} min ago", "{} min fa", (d / 60).max(1)),
-        d @ 3600..86_400 => trf!("{} h ago", "{} h fa", d / 3600),
-        d @ 86_400..604_800 => trf!("{} d ago", "{} g fa", d / 86_400),
-        _ => {
-            let (y, m, d) = civil((t / 86_400) as i64);
-            if crate::lang::italian() { format!("{d:02}/{m:02}/{:02}", y % 100) } else { format!("{y}-{m:02}-{d:02}") }
-        }
-    }
 }

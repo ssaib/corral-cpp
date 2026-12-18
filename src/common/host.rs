@@ -39,6 +39,49 @@ unsafe extern "system" {
     fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GetLocalTime(t: *mut WinTime);
+    #[allow(dead_code)] // API for the screens, not wired yet
+    fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut FileInfo) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)] // API for the screens, not wired yet
+struct FileInfo {
+    attributes: u32,
+    times: [u32; 6], // creation, last access, last write
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// The identity of a file: (volume, file number). Two paths with the same one are the same file
+/// (hard links, or a link followed); the same volume is what a hard link needs.
+#[cfg(unix)]
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn file_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn file_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let f = std::fs::File::open(p).ok()?;
+    let mut info = FileInfo::default();
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle().cast(), &mut info) };
+    (ok != 0).then(|| (u64::from(info.volume), (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(dead_code)] // API for the screens, not wired yet
+pub fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 /// RAM the OS could hand out now, in bytes (0 = unknown).
