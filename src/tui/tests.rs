@@ -1705,8 +1705,11 @@ mod last_flows {
         h.tick_until(|h| h.depth() == 1);
         let installed = format!("installata rel-b9999-{variant}");
         assert!(h.toasts().iter().any(|t| t.contains(&installed)), "{:?}", h.toasts());
-        // its row (marked ↩: the banner above names it too), whatever other tests installed meanwhile
-        h.select(&format!("{} ↩", old.name)).key(KeyCode::Char('x')).key(KeyCode::Char('s'));
+        // its row, not the banner above that may name it ("prima c'era: X · z …"): marked ↩ when it was
+        // the active one before, else followed by the column's padding
+        let marked = format!("{} ↩", old.name);
+        let row = if h.draw().contains(&marked) { marked } else { format!("{}  ", old.name) };
+        h.select(&row).key(KeyCode::Char('x')).key(KeyCode::Char('s'));
         assert!(!dir.exists(), "{:?}", h.toasts());
         // a source install rebuilt at another ref (it fails at the fetch: no network in the tests)
         let src = installs::new_source("src-update-test", "cpu", "master", vec![]).unwrap();
@@ -2305,7 +2308,8 @@ mod control_room {
         // 80 columns: still every part
         (h.width, h.height) = (80, 24);
         let s = h.draw();
-        for text in ["sala controllo", "memoria", "├ alpha", "solo-cr", "esc", "alpha · dettagli"] {
+        // (the single server's row may be scrolled out of the 4 the tree has room for: order by start)
+        for text in ["sala controllo", "memoria", "server e modelli", "├ alpha", "esc", "alpha · dettagli"] {
             assert!(s.contains(text), "80 columns: «{text}» missing:\n{s}");
         }
         assert!(s.lines().all(|l| l.chars().count() <= 80));
