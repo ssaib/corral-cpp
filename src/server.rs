@@ -960,7 +960,6 @@ impl Server {
 
     /// The command line it was started with (None: adopted from a run file written before
     /// Corral recorded it, or a server on another computer).
-    #[allow(dead_code)] // not used yet: nothing shows the command line
     pub fn command(&self) -> Option<&[String]> {
         match &self.launch {
             Some(l) => Some(&l.cmd),

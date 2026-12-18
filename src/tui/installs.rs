@@ -1310,13 +1310,13 @@ impl Screen for Build {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use ratatui::crossterm::event::KeyCode;
 
     use super::*;
     use crate::dashboard::Info;
-    use crate::tui::models::kit::{Kit, sleeper};
+    use crate::tui::models::kit::{Kit, sleeper_on};
     use crate::tui::tests::ctx;
 
     /// An install registered under installs/ (its binaries don't exist).
@@ -1373,7 +1373,10 @@ mod tests {
         let _servers = crate::fake::shared_servers();
         let i = registered("w8-busy-install", "release", None);
         let mut c = ctx();
-        c.servers.push(sleeper(Info { alias: "w8-on-it".into(), install: i.name.clone(), ..Info::default() }));
+        c.servers.push(sleeper_on(
+            Info { alias: "w8-on-it".into(), install: i.name.clone(), ..Info::default() },
+            Path::new(&i.bin_dir),
+        ));
         let mut k = Kit::new(Box::new(Installs::new()), c);
         k.tick();
         k.select("w8-busy-install").key(KeyCode::Char('x'));
@@ -1392,7 +1395,10 @@ mod tests {
         let _servers = crate::fake::shared_servers();
         let i = registered("w8-ext-in-use", "external", None);
         let mut c = ctx();
-        c.servers.push(sleeper(Info { alias: "w8-ext".into(), install: i.name.clone(), ..Info::default() }));
+        c.servers.push(sleeper_on(
+            Info { alias: "w8-ext".into(), install: i.name.clone(), ..Info::default() },
+            Path::new(&i.bin_dir),
+        ));
         let mut k = Kit::new(Box::new(Installs::new()), c);
         k.tick();
         k.select("w8-ext-in-use").key(KeyCode::Char('x'));

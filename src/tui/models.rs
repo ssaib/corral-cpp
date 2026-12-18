@@ -25,9 +25,8 @@ type Found = (Vec<Local>, Vec<bool>);
 
 /// The command lines of this computer's running servers, program first, as `installs::in_use` and
 /// `models::in_use_with` read them: (server id, its name, command).
-// TODO(Server::command): once server.rs has `Server::command()`, `command_of` is that call; this
-// rebuilds the command from what the dashboard knows (install, model, mmproj, the preset's draft
-// and LoRA, a router's INI and profile).
+/// A single server's is the one it was started with; a router's names its INI only, so its models
+/// come from the profile, as does the whole command of a server adopted from an old run file.
 pub(crate) fn running_cmds(ctx: &Ctx) -> Vec<(u64, String, Vec<String>)> {
     let insts = inst::all_installs();
     ctx.servers
@@ -39,6 +38,11 @@ pub(crate) fn running_cmds(ctx: &Ctx) -> Vec<(u64, String, Vec<String>)> {
 
 fn command_of(ctx: &Ctx, s: &Server, insts: &[Install]) -> Vec<String> {
     let info = &s.dash.info;
+    if !info.router
+        && let Some(cmd) = s.command()
+    {
+        return cmd.to_vec();
+    }
     let prog = insts.iter().find(|i| i.name == info.install).map_or_else(String::new, |i| ps(&inst::server(i)));
     let mut cmd = vec![prog];
     let files = |cmd: &mut Vec<String>, p: &Preset| {
@@ -949,6 +953,9 @@ pub(crate) mod kit {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
+    use std::path::Path;
+
+    use crate::common::ps;
     use crate::dashboard::Info;
     use crate::server::{Launch, Server};
     use crate::tui::{App, Ctx, Screen};
@@ -1056,13 +1063,39 @@ pub(crate) mod kit {
 
     /// A process that just waits, under a server's name: what the in-use guards look at is the
     /// dashboard's `info` (the model, the install), not the program.
+    /// A server that only sleeps, started like one of `info.model`: its command line names the
+    /// model as llama-server's would (`-m`), which is what the in-use guards read.
     pub fn sleeper(info: Info) -> Server {
-        let cmd: Vec<String> = if cfg!(windows) {
+        let args = if info.model.is_empty() { vec![] } else { vec!["-m".to_string(), info.model.clone()] };
+        sleeper_with(info, &args)
+    }
+
+    /// A sleeper whose command line goes on with `args` (a llama-server's -m, -md…), which it ignores.
+    pub fn sleeper_with(info: Info, args: &[String]) -> Server {
+        sleeper_as(shell(), info, args)
+    }
+
+    /// A sleeper run from install folder `bin` as its llama-server (a copy of the shell there), as a
+    /// server of that install is.
+    pub fn sleeper_on(info: Info, bin: &Path) -> Server {
+        std::fs::create_dir_all(bin).unwrap();
+        let prog = bin.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(shell(), &prog).unwrap();
+        sleeper_as(ps(&prog), info, &[])
+    }
+
+    fn shell() -> String {
+        if cfg!(windows) { std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()) } else { "/bin/sh".into() }
+    }
+
+    fn sleeper_as(prog: String, info: Info, args: &[String]) -> Server {
+        let mut cmd: Vec<String> = if cfg!(windows) {
             // whatever Server::start appends (--metrics, --port) goes to rem
-            ["cmd", "/c", "ping -n 120 127.0.0.1 >nul & rem"].map(String::from).to_vec()
+            vec![prog, "/c".into(), "ping -n 120 127.0.0.1 >nul & rem".into()]
         } else {
-            ["sh", "-c", "exec sleep 120", "sleeper"].map(String::from).to_vec()
+            vec![prog, "-c".into(), "exec sleep 120".into(), "sleeper".into()]
         };
+        cmd.extend_from_slice(args);
         Server::start(&Launch { cmd, env: vec![], info, notes: vec![] }, vec![]).expect("the sleeper starts")
     }
 }
@@ -1073,7 +1106,7 @@ mod tests {
 
     use ratatui::crossterm::event::KeyCode;
 
-    use super::kit::{Kit, sleeper};
+    use super::kit::{Kit, sleeper, sleeper_with};
     use super::*;
     use crate::dashboard::Info;
     use crate::tui::tests::ctx;
@@ -1164,7 +1197,8 @@ mod tests {
         let p = Preset::from([("draft".to_string(), ps(&draft))]);
         c.state.presets.entry(ps(&m)).or_default().insert("default".into(), p);
         let info = Info { alias: "w8-cmd".into(), model: ps(&m), install: "w8-none".into(), ..Info::default() };
-        c.servers.push(sleeper(info));
+        let args = ["-m".to_string(), ps(&m), "-md".to_string(), ps(&draft)];
+        c.servers.push(sleeper_with(info, &args));
         let mut prof = crate::router::Profile::default();
         let entry = |id: &str, p: &Path| crate::router::Entry { id: id.into(), model: ps(p), ..Default::default() };
         prof.models.push(entry("only-here", &model("test__W8Cmd", "W8Cmd-routed-Q4_0.gguf")));
@@ -1174,6 +1208,9 @@ mod tests {
         let names = |v: Vec<(u64, String)>| v.into_iter().map(|u| u.1).collect::<Vec<_>>();
         assert_eq!(names(model_users(&c, &m)), ["w8-cmd"]);
         assert_eq!(names(model_users(&c, &draft)), ["w8-cmd"], "a draft model in its preset");
+        // what it was started with counts, not the preset as edited since
+        c.state.presets.get_mut(&ps(&m)).unwrap().get_mut("default").unwrap().remove("draft");
+        assert_eq!(names(model_users(&c, &draft)), ["w8-cmd"], "the running server still reads its draft");
         let routed = m.with_file_name("W8Cmd-routed-Q4_0.gguf");
         assert_eq!(names(model_users(&c, &routed)), ["w8-profile"], "a model of a running router");
         assert!(model_users(&c, &m.with_file_name("other.gguf")).is_empty());
