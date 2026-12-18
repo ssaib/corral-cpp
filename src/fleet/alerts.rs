@@ -78,14 +78,12 @@ pub struct Alert {
 
 impl Alert {
     /// "coding · coder", "qwen".
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn who(&self) -> String {
         let s = if self.model.is_empty() { self.server.clone() } else { format!("{} · {}", self.server, self.model) };
         if self.host.is_empty() { s } else { format!("{s} @{}", self.host) }
     }
 
     /// One line for a toast, a list, the CLI.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn text(&self) -> String {
         let who = self.who();
         let tail = |s: &str| if s.is_empty() { String::new() } else { format!(" · {}", clip(s, 140)) };
@@ -129,7 +127,6 @@ impl Alert {
     }
 
     /// How bad: the colour a screen gives it.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn tone(&self) -> Tone {
         match self.kind {
             Kind::Crashed { .. } | Kind::OutOfMemory { .. } | Kind::LoadFailed { .. } | Kind::GaveUp { .. } => {
@@ -204,7 +201,6 @@ impl Log {
     }
 
     /// The ones after number `seq` (0 = all), oldest first.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn since(&self, seq: u64) -> Vec<Alert> {
         self.items.iter().filter(|a| a.seq > seq).cloned().collect()
     }
@@ -227,13 +223,11 @@ pub fn push(host: &str, server: &str, model: &str, kind: Kind, record: bool) -> 
 }
 
 /// The alerts after number `seq` (0 = all kept), oldest first.
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub fn since(seq: u64) -> Vec<Alert> {
     lock(&LOG).since(seq)
 }
 
 /// The last `n` alerts, oldest first.
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub fn recent(n: usize) -> Vec<Alert> {
     let all = since(0);
     all[all.len().saturating_sub(n)..].to_vec()
@@ -254,7 +248,7 @@ pub fn append(path: &Path, a: &Alert) -> std::io::Result<()> {
 
 /// The last `n` alerts written to `path` (and its rotated file), oldest first; lines that can't
 /// be read are skipped.
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+#[allow(dead_code)] // not used yet: the control room shows this process's alerts (`recent`)
 pub fn read(path: &Path, n: usize) -> Vec<Alert> {
     let mut out = vec![];
     for p in [path.with_extension("1.jsonl"), path.to_path_buf()] {

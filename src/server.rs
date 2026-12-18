@@ -748,7 +748,6 @@ pub struct Server {
 
 /// A router's models, loaded and unloaded on the user's behalf from any thread: an unload asked
 /// here is not taken for an eviction, and a pinned model stays unloaded until loaded again.
-#[allow(dead_code)] // API for the control room, not wired yet
 #[derive(Clone)]
 pub struct ModelControl {
     base: String,
@@ -756,7 +755,6 @@ pub struct ModelControl {
     fleet: Arc<Shared>,
 }
 
-#[allow(dead_code)] // API for the control room, not wired yet
 impl ModelControl {
     pub fn load(&self, id: &str) -> Result<(), String> {
         router::load(&self.base, &self.key, id)
@@ -962,7 +960,7 @@ impl Server {
 
     /// The command line it was started with (None: adopted from a run file written before
     /// Corral recorded it, or a server on another computer).
-    #[allow(dead_code)] // API for the control room, not wired yet
+    #[allow(dead_code)] // not used yet: nothing shows the command line
     pub fn command(&self) -> Option<&[String]> {
         match &self.launch {
             Some(l) => Some(&l.cmd),
@@ -971,7 +969,6 @@ impl Server {
     }
 
     /// The preset it was started with ("" = not known: see `name_preset`).
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn preset(&self) -> &str {
         self.run.info.preset()
     }
@@ -982,7 +979,6 @@ impl Server {
     }
 
     /// A router: load and unload its models (see `ModelControl`).
-    #[allow(dead_code)] // API for the control room, not wired yet
     pub fn control(&self) -> ModelControl {
         ModelControl { base: self.base.clone(), key: self.api_key.clone(), fleet: self.fleet.clone() }
     }
@@ -1016,7 +1012,6 @@ impl Server {
     }
 
     /// What `fleet::items` reads of it.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn observed<'a>(&'a self, state: &'a State, now: Instant) -> crate::fleet::Observed<'a> {
         crate::fleet::Observed {
             id: self.id,
@@ -1340,7 +1335,7 @@ impl Server {
     /// What started it, to start it the same way again: the launch itself, or for a server
     /// adopted from a run file its command line as it was started (its API key back on it, the
     /// router's cache). None: a run file written before Corral recorded it, or another computer's.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    #[allow(dead_code)] // only `restart_now`'s (see there)
     pub fn launch(&self) -> Option<Launch> {
         if let Some(l) = &self.launch {
             return Some(l.clone());
@@ -1361,7 +1356,7 @@ impl Server {
     /// A restart the user asked for, with the exact launch (see `launch`), once the old process
     /// has ended (`stop` it first): what `restart` does after a crash, without counting it.
     /// Err: it still runs, it uses other hosts' GPUs whose link dropped, or there's no launch.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    #[allow(dead_code)] // not used yet: the TUI restarts with the recorded preset as saved now, so edits apply
     pub fn restart_now(&mut self) -> Result<Server, String> {
         if self.running() {
             return Err(tr!("it's still running: stop it first", "è ancora attivo: prima fermalo").into());

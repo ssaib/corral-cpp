@@ -58,14 +58,12 @@ pub enum MemSource {
     /// what the driver / the OS says the process holds
     Process,
     /// worked out without loading it (llama-fit-params, the file's size)
-    #[allow(dead_code)] // the planner's (`planner::need_from_fit`), which the control room uses
     Estimated,
     #[default]
     Unknown,
 }
 
 impl MemSource {
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn label(self) -> &'static str {
         match self {
             MemSource::Measured => tr!("measured by llama.cpp", "misurata da llama.cpp"),
@@ -168,7 +166,6 @@ impl State {
         }
     }
 
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn tone(&self) -> Tone {
         match self {
             State::Ready => Tone::Good,
@@ -247,13 +244,12 @@ pub struct Item {
 
 impl Item {
     /// Bytes it holds on `dev` (None: not known, or nothing there).
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    #[allow(dead_code)] // only the tests use it so far
     pub fn bytes_on(&self, dev: Dev) -> Option<u64> {
         self.memory.iter().filter(|m| m.dev == dev).filter_map(|m| m.bytes).reduce(|a, b| a + b)
     }
 
     /// Bytes it holds on the GPUs in all.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn vram(&self) -> Option<u64> {
         self.memory.iter().filter(|m| m.dev != Dev::Ram).filter_map(|m| m.bytes).reduce(|a, b| a + b)
     }
@@ -294,7 +290,7 @@ impl Fleet {
     }
 
     /// A router's models.
-    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    #[allow(dead_code)] // only the tests use it: the control room walks `items` in tree order
     pub fn children<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Item> + 'a {
         self.items.iter().filter(move |i| i.parent.as_deref() == Some(key))
     }
@@ -558,7 +554,6 @@ pub fn assemble(items: Vec<Item>, gpus: &[Gpu], ram_free: Option<u64>) -> Fleet 
 }
 
 /// The fleet from the servers this Corral watches: no I/O, read every frame if you like.
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub fn snapshot(servers: &[Server], state: &crate::common::State) -> Fleet {
     let now = Instant::now();
     let mut items = vec![];
@@ -610,7 +605,7 @@ pub fn apply_rules(servers: &mut [Server], state: &crate::common::State) {
 }
 
 /// The router models (of profile `name`) whose memory the router measured: (id, MemoryUse).
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+#[allow(dead_code)] // not used yet: the control room's start reads one router's `Status` itself
 pub fn measured(models: &[Status]) -> Vec<(&str, &router::MemoryUse)> {
     models.iter().filter_map(|s| Some((s.id.as_str(), s.memory.as_ref()?.effective.as_ref()?))).collect()
 }

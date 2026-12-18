@@ -162,14 +162,12 @@ fn month_files(dir: &Path) -> Vec<PathBuf> {
 
 /// How far back a summary looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub enum Span {
     Day,
     Week,
     Month,
 }
 
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 impl Span {
     pub fn secs(self) -> u64 {
         match self {
@@ -190,7 +188,6 @@ impl Span {
 
 /// A model over a span.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub struct Summary {
     pub server: String,
     pub model: String,
@@ -208,7 +205,6 @@ pub struct Summary {
 }
 
 /// Every model's activity in `dir` over the `span` before `now`, the busiest first.
-#[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
 pub fn summary(dir: &Path, now: u64, span: Span) -> Vec<Summary> {
     let from = now.saturating_sub(span.secs());
     let first_month = month(from);

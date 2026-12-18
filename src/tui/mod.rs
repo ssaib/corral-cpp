@@ -314,7 +314,8 @@ fn hw_task(state: &State) -> Task<HwMsg> {
 /// What a restart starts again (see `Ctx::restart`).
 #[derive(Clone)]
 enum Relaunch {
-    Model(PathBuf),
+    /// the model with the preset it ran ("" = not recorded: the selected one)
+    Model(PathBuf, String),
     Profile(String),
 }
 
@@ -514,7 +515,7 @@ impl Ctx {
         self.devs_task = Some(Task::once(move || (inst::devices(&i), ram_available())));
     }
 
-    /// Stop server `id` and start it again with its preset (or profile) as saved now: what applies
+    /// Stop server `id` and start it again with the preset it ran (or its profile) as saved now: what applies
     /// a change. The new process takes the same id, so the screens showing it follow it.
     pub fn restart(&mut self, id: u64) -> Result<(), String> {
         let Some(s) = self.servers.iter_mut().find(|s| s.id == id) else { return Ok(()) };
@@ -535,7 +536,7 @@ impl Ctx {
         let what = if s.dash.is_router() {
             Relaunch::Profile(s.dash.alias().to_string())
         } else {
-            Relaunch::Model(PathBuf::from(&s.dash.info.model))
+            Relaunch::Model(PathBuf::from(&s.dash.info.model), s.preset().to_string())
         };
         let alias = s.dash.alias().to_string();
         if s.running() {
@@ -567,8 +568,14 @@ impl Ctx {
             .clone()
             .ok_or(tr!("no active llama.cpp install", "nessuna installazione di llama.cpp attiva"))?;
         let launch = match what {
-            Relaunch::Model(m) => {
-                let p = crate::preset::get_preset(&self.state, m);
+            Relaunch::Model(m, recorded) => {
+                // the preset it ran, as saved now (the selected one if that's gone or wasn't recorded)
+                let names = crate::preset::preset_names(&self.state, m);
+                let name = match names.contains(recorded) {
+                    true => recorded.clone(),
+                    false => crate::preset::preset_name(&self.state, m),
+                };
+                let p = crate::preset::get_named(&self.state, m, &name);
                 if !crate::preset::rpc_hosts(&p).is_empty() {
                     return Err(tr!(
                         "the preset now uses other hosts' GPUs: start it from the preset",
@@ -576,7 +583,9 @@ impl Ctx {
                     )
                     .into());
                 }
-                crate::server::model_launch(&inst, &self.hw.version, m, &p)
+                let mut launch = crate::server::model_launch(&inst, &self.hw.version, m, &p);
+                crate::server::name_preset(&mut launch, &name);
+                launch
             }
             Relaunch::Profile(name) => crate::server::profile_launch(&self.state, &inst, &self.hw.version, name)?,
         };
