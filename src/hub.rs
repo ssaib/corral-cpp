@@ -174,11 +174,7 @@ pub fn thousands(n: u64) -> String {
 
 /// Token for gated repos, where huggingface_hub keeps it: $HF_TOKEN or `hf auth login`'s file.
 pub fn token() -> Option<String> {
-    let file = || {
-        let cache = env::var_os("XDG_CACHE_HOME").map_or_else(|| home().join(".cache"), PathBuf::from);
-        let dir = env::var_os("HF_HOME").map_or_else(|| cache.join("huggingface"), PathBuf::from);
-        fs::read_to_string(dir.join("token")).ok()
-    };
+    let file = || fs::read_to_string(crate::models::hf_home().join("token")).ok();
     env::var("HF_TOKEN").ok().or_else(file).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
@@ -333,6 +329,9 @@ pub struct Origin {
     pub repo: String,
     #[serde(default)]
     pub sha256: BTreeMap<String, String>,
+    /// the branch, tag or commit the files come from (None = main)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// The origin of a repo folder; without the file (downloads before it existed) it is read from
@@ -343,7 +342,7 @@ pub fn origin(dir: &Path) -> Option<Origin> {
     }
     // ponytail: an org containing "__" would split wrong here; the origin file covers new downloads
     let (org, name) = dir.file_name()?.to_str()?.split_once("__")?;
-    Some(Origin { repo: format!("{org}/{name}"), sha256: BTreeMap::new() })
+    Some(Origin { repo: format!("{org}/{name}"), ..Origin::default() })
 }
 
 pub fn save_origin(dir: &Path, o: &Origin) {
@@ -368,9 +367,28 @@ pub fn safe_repo_path(p: &str) -> bool {
     })
 }
 
-/// Download one repo file into repo_dir (blocking); Err = message for the user.
+/// The download address of a repo file at `revision` (branch, tag or commit), every part encoded:
+/// a '#' or '%' in a file name is part of the name, not of the URL.
+pub fn resolve_url(repo: &str, revision: &str, file: &str) -> String {
+    format!("{}/{}/resolve/{}/{}", endpoint(), url_path(repo), url_segment(revision), url_path(file))
+}
+
+/// Download one repo file into repo_dir (blocking); Err = message for the user. The revision is the
+/// one the folder's files came from (main unless known otherwise).
 pub fn fetch(
     repo: &str,
+    file: &str,
+    size: u64,
+    sha: Option<&str>,
+    on: &mut dyn FnMut(Dl) -> bool,
+) -> Result<(), String> {
+    fetch_rev(repo, None, file, size, sha, on)
+}
+
+/// `fetch` from `revision` (None = the folder's own, else main), which the folder then remembers.
+pub fn fetch_rev(
+    repo: &str,
+    revision: Option<&str>,
     file: &str,
     size: u64,
     sha: Option<&str>,
@@ -383,12 +401,18 @@ pub fn fetch(
     let path = local(&dir, file);
     fs::create_dir_all(path.parent().unwrap_or(&models_dir())).map_err(|e| e.to_string())?;
     let mut o = origin(&dir).unwrap_or_else(|| Origin { repo: repo.into(), ..Origin::default() });
+    if let Some(r) = revision.filter(|r| !r.trim().is_empty()) {
+        o.revision = (r != "main").then(|| r.to_string());
+    }
+    let rev = o.revision.clone().unwrap_or_else(|| "main".into());
     // a changed remote file of the same size must not pass for the one already here
     let size = if sha.is_some_and(|s| o.sha256.get(file).is_some_and(|old| old != s)) { 0 } else { size };
-    match download(hf(&format!("{}/{repo}/resolve/main/{file}", endpoint())), &path, size, sha, on) {
+    match download(hf(&resolve_url(repo, &rev, file)), &path, size, sha, on) {
         Ok(()) => {
             if let Some(s) = sha {
                 o.sha256.insert(file.into(), s.into());
+            }
+            if sha.is_some() || revision.is_some() {
                 save_origin(&dir, &o);
             }
             Ok(())

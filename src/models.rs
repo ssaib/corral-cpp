@@ -24,16 +24,21 @@ pub struct Local {
 }
 
 fn cache_home() -> PathBuf {
-    env::var_os("XDG_CACHE_HOME").map_or_else(|| home().join(".cache"), PathBuf::from)
+    env_dir("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache"))
+}
+
+fn env_dir(k: &str) -> Option<PathBuf> {
+    env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// huggingface_hub's home ($HF_HOME, else ~/.cache/huggingface): the token and the hub cache.
+pub fn hf_home() -> PathBuf {
+    env_dir("HF_HOME").unwrap_or_else(|| cache_home().join("huggingface"))
 }
 
 /// Hugging Face hub cache, the way huggingface_hub (and llama.cpp's -hf since late 2025) find it.
 pub fn hf_cache() -> PathBuf {
-    let var = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    var("HF_HUB_CACHE")
-        .or_else(|| var("HUGGINGFACE_HUB_CACHE"))
-        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
-        .unwrap_or_else(|| cache_home().join("huggingface").join("hub"))
+    env_dir("HF_HUB_CACHE").or_else(|| env_dir("HUGGINGFACE_HUB_CACHE")).unwrap_or_else(|| hf_home().join("hub"))
 }
 
 /// llama.cpp's own cache ($LLAMA_CACHE; older -hf downloads went to the platform cache dir).

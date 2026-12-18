@@ -72,7 +72,7 @@ fn release(names: &[&str]) -> Release {
         .iter()
         .map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None })
         .collect();
-    Release { tag_name: "b1".into(), published_at: String::new(), assets }
+    Release { tag_name: "b1".into(), assets, ..Default::default() }
 }
 
 #[test]
@@ -1950,4 +1950,240 @@ fn gguf_vocabulary() {
         preset::Vocab { arch: "qwen3".into(), model: "gpt2".into(), pre: "qwen2".into(), size: 3, layers: 28 }
     );
     assert_eq!(preset::gguf_read(&mut &b[..]).map(|g| g.layers), Some(28));
+}
+
+#[test]
+fn hf_file_names_and_revisions_in_urls() {
+    assert_eq!(common::url_segment("a b#1%.gguf"), "a%20b%231%25.gguf");
+    assert_eq!(common::url_path("Q4/m è.gguf"), "Q4/m%20%C3%A8.gguf");
+    assert!(hub::resolve_url("o/r", "refs/pr/1", "x.gguf").ends_with("/o/r/resolve/refs%2Fpr%2F1/x.gguf"));
+    // a '#' in a file name is part of the name: without encoding the request would end before it
+    let body = b"GGUF odd name".to_vec();
+    crate::fake::route(
+        "/huggingface.co/test/enc/resolve/main/a%20b%231.gguf",
+        200,
+        "application/octet-stream",
+        body.clone(),
+    );
+    hub::fetch("test/enc", "a b#1.gguf", body.len() as u64, None, &mut |_| true).unwrap();
+    assert_eq!(std::fs::read(hub::repo_dir("test/enc").join("a b#1.gguf")).unwrap(), body);
+    // a folder from another branch keeps downloading from it
+    crate::fake::route("/huggingface.co/test/rev/resolve/v2/m.gguf", 200, "application/octet-stream", body.clone());
+    hub::fetch_rev("test/rev", Some("v2"), "m.gguf", 0, None, &mut |_| true).unwrap();
+    assert_eq!(hub::origin(&hub::repo_dir("test/rev")).unwrap().revision.as_deref(), Some("v2"));
+    crate::fake::route("/huggingface.co/test/rev/resolve/v2/n.gguf", 200, "application/octet-stream", body.clone());
+    hub::fetch("test/rev", "n.gguf", 0, None, &mut |_| true).unwrap();
+    let _ = std::fs::remove_dir_all(hub::repo_dir("test/enc"));
+    let _ = std::fs::remove_dir_all(hub::repo_dir("test/rev"));
+}
+
+mod installs_w3 {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::common::{self, ps};
+    use crate::installs::{self, Asset, Install, Release};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = common::BASE.parent().unwrap().join(format!("w3-{tag}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn exe(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
+    }
+
+    #[test]
+    fn version_text_of_current_builds() {
+        let out = "version: 1.2.0-dev (build 13435, commit 0c93da0d7)\nbuilt with Clang 22.1.8 for Windows x86_64\n";
+        assert_eq!(installs::version_of(out).as_deref(), Some("b13435 · 0c93da0d7"));
+        assert_eq!(installs::version_of("version: 1 (abc)\nbuild 1, commit abc").as_deref(), Some("abc"));
+        assert_eq!(installs::version_of("error"), None);
+    }
+
+    #[test]
+    fn verify_an_install() {
+        let none = Install {
+            name: "w3-none".into(),
+            kind: "external".into(),
+            backend: "cpu".into(),
+            bin_dir: ps(&tmp("verify").join("bin")),
+            git_ref: None,
+            flags: vec![],
+            src_dir: None,
+        };
+        assert!(installs::verify(&none).is_err(), "no llama-server: not a working install");
+        #[cfg(unix)]
+        assert_eq!(installs::verify(&crate::fake::install()).unwrap(), "b9999 · abc1234");
+    }
+
+    #[test]
+    fn imported_folders_with_the_same_name() {
+        let d = tmp("import");
+        let (a, b) = (d.join("one").join("w3imp"), d.join("two").join("w3imp"));
+        exe(&a);
+        exe(&b);
+        let ia = installs::import_dir(&a).unwrap();
+        let ib = installs::import_dir(&b).unwrap();
+        assert_eq!((ia.name.as_str(), ib.name.as_str()), ("ext-w3imp", "ext-w3imp-2"));
+        assert_eq!(installs::import_dir(&a).unwrap().name, "ext-w3imp", "the same folder keeps its name");
+        assert_eq!(installs::import_dir(&b).unwrap().name, "ext-w3imp-2");
+        // the external folders stay when the registrations go
+        installs::remove(&ia).unwrap();
+        installs::remove(&ib).unwrap();
+        assert!(a.is_dir() && b.is_dir());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn installs_in_use_by_a_server() {
+        let d = tmp("inuse");
+        let i = Install {
+            name: "w3-inuse".into(),
+            kind: "external".into(),
+            backend: "cpu".into(),
+            bin_dir: ps(&d.join("bin")),
+            git_ref: None,
+            flags: vec![],
+            src_dir: None,
+        };
+        let srv = |p: PathBuf| vec![ps(&p), "-m".into(), "x.gguf".into()];
+        assert!(installs::in_use(&i, &[srv(installs::server(&i))]));
+        assert!(installs::in_use(&i, &[srv(installs::binary(&i, "rpc-server"))]));
+        assert!(!installs::in_use(&i, &[srv(d.join("other").join("llama-server"))]));
+        assert!(!installs::in_use(&i, &[vec![]]));
+        if cfg!(windows) {
+            let upper = PathBuf::from(ps(&installs::server(&i)).to_uppercase());
+            assert!(installs::in_use(&i, &[srv(upper)]), "Windows paths ignore case");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    fn rel(tag: &str, names: &[&str]) -> Release {
+        let assets = names
+            .iter()
+            .map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None })
+            .collect();
+        Release { tag_name: tag.into(), assets, ..Default::default() }
+    }
+
+    #[test]
+    fn update_picks_the_newest_build_of_the_same_variant() {
+        let rels = [
+            rel("v1.2.0", &["nightly-tag.txt"]),
+            rel("b13435", &["llama-b13435-bin-win-cpu-x64.zip"]),
+            rel("b13434", &["llama-b13434-bin-win-cpu-x64.zip", "llama-b13434-bin-win-vulkan-x64.zip"]),
+            rel("b13000", &["llama-b13000-bin-win-vulkan-x64.zip"]),
+        ];
+        let inst = |name: &str, tag: &str| Install {
+            name: name.into(),
+            kind: "release".into(),
+            backend: "vulkan".into(),
+            bin_dir: String::new(),
+            git_ref: Some(tag.into()),
+            flags: vec![],
+            src_dir: None,
+        };
+        let (tag, v) = installs::update_for(&inst("rel-b13000-vulkan", "b13000"), &rels, "win", "x64").unwrap();
+        assert_eq!((tag.as_str(), v.variant.as_str()), ("b13434", "vulkan"), "b13435 has no Vulkan build");
+        assert!(installs::update_for(&inst("rel-b13434-vulkan", "b13434"), &rels, "win", "x64").is_none());
+        let (tag, _) = installs::update_for(&inst("rel-b13000-cpu", "b13000"), &rels, "win", "x64").unwrap();
+        assert_eq!(tag, "b13435");
+        let source = Install { kind: "source".into(), ..inst("rel-b13000-cpu", "b13000") };
+        assert!(installs::update_for(&source, &rels, "win", "x64").is_none());
+        // GitHub's JSON: a release with no notes has body null; the stable tags have no binaries
+        let json = r#"[{"tag_name":"v1.2.0","prerelease":false,"published_at":"2026-12-16T00:00:00Z","body":null,
+            "html_url":"u","assets":[{"name":"nightly-tag.txt","size":7}]},{"tag_name":"b1","assets":[]}]"#;
+        let parsed: Vec<Release> = serde_json::from_str(json).unwrap();
+        assert!(!parsed[0].prerelease && parsed[0].body.is_empty() && parsed[1].prerelease);
+    }
+
+    #[test]
+    fn activate_and_roll_back() {
+        let d = common::BASE.join("installs");
+        for n in ["w3-act-a", "w3-act-b", "w3-act-c"] {
+            let i = Install {
+                name: n.into(),
+                kind: "external".into(),
+                backend: "cpu".into(),
+                bin_dir: ps(&d.join(n)),
+                git_ref: None,
+                flags: vec![],
+                src_dir: None,
+            };
+            fs::create_dir_all(d.join(n)).unwrap();
+            fs::write(d.join(n).join("install.json"), serde_json::to_string(&i).unwrap()).unwrap();
+        }
+        let mut s = common::State { install: Some("w3-act-a".into()), ..Default::default() };
+        installs::activate(&mut s, "w3-act-b").unwrap();
+        installs::activate(&mut s, "w3-act-c").unwrap();
+        assert_eq!(s.install.as_deref(), Some("w3-act-c"));
+        assert_eq!(installs::previous(&s).unwrap().name, "w3-act-b");
+        assert_eq!(installs::rollback(&mut s).unwrap().name, "w3-act-b");
+        assert_eq!(installs::rollback(&mut s).unwrap().name, "w3-act-a", "a second rollback goes further back");
+        assert!(installs::activate(&mut s, "w3-act-missing").is_err());
+        for n in ["w3-act-a", "w3-act-b", "w3-act-c"] {
+            let _ = fs::remove_dir_all(d.join(n));
+        }
+    }
+
+    /// A release archive (one top folder with llama-server in it) served at a fake GitHub address.
+    fn serve_archive(tag: &str, content: &str) -> Asset {
+        let d = tmp(&format!("arc-{tag}-{content}"));
+        let top = d.join("llama-x");
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), content).unwrap();
+        let tar = match std::env::var_os("SystemRoot") {
+            Some(root) if cfg!(windows) => PathBuf::from(root).join("System32").join("tar.exe"),
+            _ => PathBuf::from("tar"),
+        };
+        let arc = d.join("a.tar.gz");
+        let ok = std::process::Command::new(tar).arg("-czf").arg(&arc).arg("-C").arg(&d).arg("llama-x").status();
+        assert!(ok.is_ok_and(|s| s.success()));
+        let bytes = fs::read(&arc).unwrap();
+        let name = format!("llama-{tag}-{content}.tar.gz");
+        crate::fake::route(&format!("/github.com/w3/rel/{name}"), 200, "application/gzip", bytes.clone());
+        Asset {
+            name: name.clone(),
+            size: bytes.len() as u64,
+            browser_download_url: format!("https://github.com/w3/rel/{name}"),
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn reinstalling_a_release_swaps_only_when_complete() {
+        let variant = |a: Vec<Asset>| installs::Variant {
+            variant: "w3swap".into(),
+            size: 0,
+            assets: a,
+            ok: true,
+            status: "ok".into(),
+        };
+        let first =
+            installs::install_release("b1", &variant(vec![serve_archive("b1", "old")]), &mut |_, _| true).unwrap();
+        let exe = installs::server(&first);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        // a download that fails leaves the install as it was
+        let broken = Asset {
+            browser_download_url: "https://github.com/w3/rel/missing.tar.gz".into(),
+            ..serve_archive("b1", "new")
+        };
+        assert!(installs::install_release("b1", &variant(vec![broken]), &mut |_, _| true).is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        // a whole one replaces it
+        installs::install_release("b1", &variant(vec![serve_archive("b1", "new")]), &mut |_, _| true).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        let leftovers: Vec<_> = fs::read_dir(common::BASE.join("installs"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("rel-b1-w3swap."))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging folder left behind");
+        assert!(installs::all_installs().iter().any(|i| i.name == "rel-b1-w3swap"));
+        installs::remove(&first).unwrap();
+    }
 }

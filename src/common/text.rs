@@ -102,3 +102,22 @@ pub fn shell_join(args: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// One URL path segment: everything but RFC 3986's unreserved characters percent-encoded (a '/'
+/// too: a branch like refs/pr/1 is a single segment).
+pub fn url_segment(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// A '/'-separated path with each segment encoded (see `url_segment`).
+pub fn url_path(p: &str) -> String {
+    p.split('/').map(url_segment).collect::<Vec<_>>().join("/")
+}

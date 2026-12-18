@@ -108,14 +108,13 @@ pub fn fetch(feeds: &[String]) -> News {
 
 /// The latest releases: a build per merged change (bNNNN, its commit message) and the stable ones.
 pub fn llama() -> Result<Vec<Item>, String> {
-    let rels: Vec<Value> = get_json(installs::gh(&format!("{}/releases?per_page=30", installs::GH_API)))?;
-    Ok(rels
+    Ok(installs::releases()?
         .iter()
         .map(|r| {
-            let tag = r["tag_name"].as_str().unwrap_or_default().to_string();
-            let text = release_text(r["body"].as_str().unwrap_or_default());
+            let tag = r.tag_name.clone();
+            let text = release_text(&r.body);
             let head = text.lines().next().unwrap_or_default();
-            let title = if !r["prerelease"].as_bool().unwrap_or(true) {
+            let title = if !r.prerelease {
                 trf!("llama.cpp {tag} · stable release", "llama.cpp {tag} · release stabile")
             } else if head.is_empty() {
                 tag.clone()
@@ -125,10 +124,10 @@ pub fn llama() -> Result<Vec<Item>, String> {
             Item {
                 src: "llama".into(),
                 source: "llama.cpp".into(),
-                date: parse_date(r["published_at"].as_str().unwrap_or_default()).unwrap_or(0),
+                date: parse_date(&r.published_at).unwrap_or(0),
                 title,
                 text,
-                url: r["html_url"].as_str().unwrap_or_default().into(),
+                url: r.html_url.clone(),
                 tag,
                 need: 0,
             }
