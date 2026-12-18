@@ -37,10 +37,18 @@
 //!   anything · Ctrl+C: quit (first it asks, when servers of this computer would stop) ·
 //!   ? (F1 where ? explains a parameter): the keys of the screen;
 //! - a start · s stop (a second s kills) · r restart, again, refresh (rename in the lists of named
-//!   things) · x remove or delete · n new · e export · c copy · o open outside Corral (the
-//!   browser, a host's own Corral; in the preset editor and the menu: optimize) · p presets, a
-//!   profile · v running servers · m memory estimate (menu from a dashboard that ended) ·
-//!   d details · f warnings only · / filter · space pause;
+//!   things) · x remove or delete · n new · e export (in the control room: edit the preset or the
+//!   profile) · c copy · o open outside Corral (the browser, a host's own Corral; in the preset
+//!   editor and the menu: optimize) · p presets, a profile (in the control room: pin a router's
+//!   model) · v the control room · m memory estimate (menu from a dashboard that ended) ·
+//!   d details · f warnings only · / filter · space pause · t try (in the arena: its options);
+//! - the menu's letters: a start server · o optimize · c search HF · s suggested · r arena ·
+//!   v control room · m multi-model · g agents · h remote hosts · l logs · n news · i installs;
+//! - the control room: enter a server's dashboard · l / u load / unload a router's model · r
+//!   restart · s stop · S stop all · a start another model (the planner) · k keep running on quit
+//!   · c copy the URL · t try · e edit · p pin · i idle minutes · g GPUs · h history · ! alerts;
+//! - [ ] on a server's dashboard (single or router): the previous / next running server's
+//!   dashboard in its place, nothing stops; in the control room: the previous / next server;
 //! - ↑↓ move the selection of a list; in a view with no list (a server's log, a log file) they
 //!   scroll the text. PgUp/PgDn/Home/End and the wheel over a log always scroll the log.
 
@@ -48,6 +56,7 @@ pub mod agent;
 pub mod arena;
 pub mod bench;
 pub mod config;
+pub mod control;
 pub mod dashboard;
 pub mod disk;
 pub mod hf;
@@ -336,6 +345,10 @@ pub struct Ctx {
     pub servers: Vec<Server>,
     /// a program to give the terminal to, until it ends (a host's Corral over ssh -t)
     pub foreground: Option<Command>,
+    /// the last alert shown as a toast (`fleet::alerts`)
+    alert_seq: u64,
+    /// the servers (id, pid) the routers' rules were handed to: a new one gets them too
+    ruled: Vec<(u64, u32)>,
 }
 
 impl Ctx {
@@ -370,6 +383,9 @@ impl Ctx {
             relaunch: vec![],
             servers: vec![],
             foreground: None,
+            // what was noticed before this Corral's screens existed isn't news
+            alert_seq: crate::fleet::alerts::since(0).last().map_or(0, |a| a.seq),
+            ruled: vec![],
         }
     }
 
@@ -438,6 +454,42 @@ impl Ctx {
                     notify(&trf!("{what} and won't start again", "{what} e non riparte"));
                 }
             }
+        }
+    }
+
+    /// A server adopted, started or restarted (a new pid): every router gets its profile's rules,
+    /// so pins and idle unloads work without the control room open.
+    fn hand_rules(&mut self) {
+        let now: Vec<(u64, u32)> = self.servers.iter().map(|s| (s.id, s.pid)).collect();
+        if now != self.ruled {
+            crate::fleet::apply_rules(&mut self.servers, &self.state);
+            self.ruled = now;
+        }
+    }
+
+    /// Each new alert about one of these servers as a toast, in its tone. A crash of a server
+    /// started here is told by `restart_crashed` already.
+    fn show_alerts(&mut self) {
+        use crate::fleet::alerts::{self, Kind};
+        let new = alerts::since(self.alert_seq);
+        let Some(last) = new.last() else { return };
+        self.alert_seq = last.seq;
+        for a in new {
+            let ours = self.servers.iter().any(|s| s.dash.alias() == a.server && s.host().unwrap_or("") == a.host);
+            let told = a.model.is_empty() && matches!(a.kind, Kind::Crashed { .. } | Kind::GaveUp { .. });
+            if !ours || told {
+                continue;
+            }
+            let tone = a.tone();
+            let mark = match tone {
+                crate::dashboard::Tone::Bad => "✖ ",
+                crate::dashboard::Tone::Warning => "⚠ ",
+                _ => "",
+            };
+            if tone == crate::dashboard::Tone::Bad {
+                notify(&a.text());
+            }
+            self.toast(format!("{mark}{}", a.text()), dashboard::tone_color(tone));
         }
     }
 
@@ -555,8 +607,8 @@ impl Ctx {
         {
             let n = found.len();
             let msg = trf!(
-                "{n} servers still running, picked up again: menu › running servers",
-                "{n} server ancora attivi ripresi: menu › server attivi"
+                "{n} servers still running, picked up again: menu › control room",
+                "{n} server ancora attivi ripresi: menu › sala controllo"
             );
             self.toast(msg, OK);
             self.servers.extend(found);
@@ -566,8 +618,8 @@ impl Ctx {
             let found = crate::server::adopt_new(&self.servers); // reads run/ only: quick
             for s in &found {
                 let msg = trf!(
-                    "{} started outside Corral: menu › running servers",
-                    "{} avviato fuori da Corral: menu › server attivi",
+                    "{} started outside Corral: menu › control room",
+                    "{} avviato fuori da Corral: menu › sala controllo",
                     s.dash.alias()
                 );
                 self.toast(msg, OK);
@@ -579,6 +631,8 @@ impl Ctx {
         }
         self.restart_crashed();
         self.relaunch_ready();
+        self.hand_rules();
+        self.show_alerts();
         if let Some((devs, ram)) = answer(&mut self.devs_task) {
             (self.hw.devs, self.hw.ram) = (devs, ram);
         }
@@ -665,7 +719,7 @@ struct App {
     stack: Vec<Box<dyn Screen>>,
     ctx: Ctx,
     footer: Zones<KeyCode>,
-    servers_zone: Rect, // the header's running servers counter (a click opens their list)
+    servers_zone: Rect, // the header's running servers counter (a click opens the control room)
 }
 
 impl App {
@@ -817,9 +871,9 @@ impl App {
         self.ctx.ask(HELP, m);
     }
 
-    /// The running servers' list, unless it's already on top.
+    /// The control room, unless it's already on top.
     fn open_servers(&mut self) {
-        let title = tr!("running servers", "server attivi");
+        let title = tr!("control room", "sala controllo");
         if self.stack.last().is_some_and(|s| s.title() != title) {
             self.apply(Act::Push(Box::new(dashboard::Servers::new())));
         }

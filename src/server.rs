@@ -481,8 +481,8 @@ pub fn endpoint(host: &str, port: &str) -> String {
 
 /// llama-server for `model` with the preset values `p` (the port moves if it's taken).
 /// `version`: the install's llama.cpp version, for the dashboard ("" = not known yet).
-pub fn model_launch(inst: &Install, version: &str, model: &Path, p: &Preset) -> Launch {
-    let mut p = p.clone();
+pub fn model_launch(inst: &Install, version: &str, model: &Path, values: &Preset) -> Launch {
+    let mut p = values.clone();
     let mut notes = vec![];
     if let Some((free, note)) = free_port_note(&p["host"], &p["port"]) {
         p.insert("port".into(), free.to_string());
@@ -514,6 +514,7 @@ pub fn model_launch(inst: &Install, version: &str, model: &Path, p: &Preset) -> 
     let srv = installs::server(inst);
     crate::preset::supported_flags(&srv); // blocking once per build: build_cmd then drops what it doesn't know
     let cmd = crate::preset::build_cmd(&srv, model, &p, None);
+    let named = saved_preset_named(model, values);
     if exposed_without_key(&cmd) {
         notes.push(
             tr!(
@@ -523,7 +524,24 @@ pub fn model_launch(inst: &Install, version: &str, model: &Path, p: &Preset) -> 
             .into(),
         );
     }
-    Launch { cmd, env: vec![], info, notes }
+    let mut launch = Launch { cmd, env: vec![], info, notes };
+    name_preset(&mut launch, &named);
+    launch
+}
+
+/// The name of the saved preset of `model` whose values are `p`, the selected one first ("" =
+/// none: a draft not saved, a benchmark's values): every way a model is started (the interface's
+/// too) records which preset it runs. From state.json as saved: the screens save it before a start.
+fn saved_preset_named(model: &Path, p: &Preset) -> String {
+    let text = fs::read_to_string(BASE.join("state.json")).unwrap_or_default();
+    serde_json::from_str::<State>(&text).map(|state| preset_named(&state, model, p)).unwrap_or_default()
+}
+
+/// The preset of `model` in `state` whose values are `p`, the selected one first ("" = none).
+pub fn preset_named(state: &State, model: &Path, p: &Preset) -> String {
+    let selected = crate::preset::preset_name(state, model);
+    let mut names = std::iter::once(selected).chain(crate::preset::preset_names(state, model));
+    names.find(|n| crate::preset::get_named(state, model, n) == *p).unwrap_or_default()
 }
 
 /// The router of multi-model profile `name` (the port moves if it's taken); writes its INI.
@@ -751,8 +769,7 @@ impl ModelControl {
 }
 
 /// Mark the launch with the name of the preset it runs (a line of the dashboard's settings,
-/// kept in the run file: `Info::preset`).
-#[allow(dead_code)] // API for the control room, not wired yet
+/// kept in the run file: `Info::preset`), what `corral restart` starts again.
 pub fn name_preset(launch: &mut Launch, name: &str) {
     launch.info.settings.retain(|(k, _)| k != "preset");
     if !name.is_empty() {
@@ -954,6 +971,7 @@ impl Server {
     }
 
     /// The preset it was started with ("" = not known: see `name_preset`).
+    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn preset(&self) -> &str {
         self.run.info.preset()
     }
@@ -998,6 +1016,7 @@ impl Server {
     }
 
     /// What `fleet::items` reads of it.
+    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
     pub fn observed<'a>(&'a self, state: &'a State, now: Instant) -> crate::fleet::Observed<'a> {
         crate::fleet::Observed {
             id: self.id,
@@ -1295,20 +1314,73 @@ impl Server {
                 l.host
             )));
         }
-        match Server::start(&launch, std::mem::take(&mut self.rpc)) {
-            Ok(mut fresh) => {
-                fresh.id = self.id;
-                fresh.restarts = recent;
-                fresh.restarts.push(Instant::now());
-                fresh.set_rules(self.rules.clone());
-                fresh.watch_model(lock(&self.fleet.watched).clone());
-                if self.keep {
-                    fresh.set_keep(true);
-                }
-                Some(Restart::Started(Box::new(fresh)))
-            }
+        let rpc = std::mem::take(&mut self.rpc);
+        let mut recent = recent;
+        recent.push(Instant::now());
+        match self.again(&launch, rpc, recent) {
+            Ok(fresh) => Some(Restart::Started(Box::new(fresh))),
             Err(e) => Some(Restart::Failed(e)),
         }
+    }
+
+    /// The same launch started again in its place: the same id (the screens follow it), its
+    /// rules, the model watched, keep, and the automatic restarts in `restarts`.
+    fn again(&mut self, launch: &Launch, rpc: Vec<RpcLink>, restarts: Vec<Instant>) -> Result<Server, String> {
+        let mut fresh = Server::start(launch, rpc)?;
+        fresh.id = self.id;
+        fresh.restarts = restarts;
+        fresh.set_rules(self.rules.clone());
+        fresh.watch_model(lock(&self.fleet.watched).clone());
+        if self.keep {
+            fresh.set_keep(true);
+        }
+        Ok(fresh)
+    }
+
+    /// What started it, to start it the same way again: the launch itself, or for a server
+    /// adopted from a run file its command line as it was started (its API key back on it, the
+    /// router's cache). None: a run file written before Corral recorded it, or another computer's.
+    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    pub fn launch(&self) -> Option<Launch> {
+        if let Some(l) = &self.launch {
+            return Some(l.clone());
+        }
+        if self.remote.is_some() || self.run.cmd.is_empty() {
+            return None;
+        }
+        let mut cmd = self.run.cmd.clone();
+        let has_key = flag_value(&cmd, "--api-key").is_some() || flag_value(&cmd, "--api-key-file").is_some();
+        if !has_key && !self.run.api_key.is_empty() {
+            // `start` moved it to the environment: it goes there again
+            cmd.extend(["--api-key".into(), self.run.api_key.clone()]);
+        }
+        let env = if self.run.info.router { router::env() } else { vec![] };
+        Some(Launch { cmd, env, info: self.run.info.clone(), notes: vec![] })
+    }
+
+    /// A restart the user asked for, with the exact launch (see `launch`), once the old process
+    /// has ended (`stop` it first): what `restart` does after a crash, without counting it.
+    /// Err: it still runs, it uses other hosts' GPUs whose link dropped, or there's no launch.
+    #[allow(dead_code)] // the control room's (tui/control.rs), not wired yet
+    pub fn restart_now(&mut self) -> Result<Server, String> {
+        if self.running() {
+            return Err(tr!("it's still running: stop it first", "è ancora attivo: prima fermalo").into());
+        }
+        let launch = self.launch().ok_or(tr!(
+            "how it was started isn't known: start it from its preset",
+            "non si sa come era stato avviato: avvialo dal suo preset"
+        ))?;
+        if let Some(l) = self.rpc.iter().find(|l| l.closed()) {
+            return Err(trf!("the link to the GPUs of {} dropped", "il collegamento alle GPU di {} è caduto", l.host));
+        }
+        let rpc = std::mem::take(&mut self.rpc);
+        let restarts = self.restarts.clone();
+        self.again(&launch, rpc, restarts)
+    }
+
+    /// Someone asked it to stop (this Corral, `corral stop`, another Corral): its end isn't a crash.
+    pub fn stop_was_asked(&self) -> bool {
+        self.stops > 0 || self.stop_asked || stop_asked(self.pid, self.run.mark)
     }
 
     fn gone(&mut self) -> bool {
@@ -1580,9 +1652,14 @@ pub fn adopt() -> Vec<Server> {
 
 /// The servers in run/ that aren't among `known` yet (started by the CLI or a service after
 /// this Corral opened): call it now and then, the servers already there aren't doubled. Stale
-/// files go.
+/// files go. Never one this process started and doesn't keep: a `Server` of this process holds
+/// it already (a benchmark's, a screen's not in `known`), and stops it when it goes.
 pub fn adopt_new(known: &[Server]) -> Vec<Server> {
-    let fresh = live_runs(true).into_iter().filter(|r| !known.iter().any(|s| s.is(r)));
+    let me = me();
+    let fresh = live_runs(true)
+        .into_iter()
+        .filter(|r| !known.iter().any(|s| s.is(r)))
+        .filter(|r| r.keep || owner_of(r, me, true) != Owner::Me);
     fresh.map(Server::adopted).collect()
 }
 
@@ -1606,8 +1683,8 @@ pub fn signal_stop(pid: u32, force: bool) {
 }
 
 /// Stop a server that may not be our child and wait for it: graceful first, a kill after `grace`.
-/// The CLI uses `stop_pid_checked`; only the Unix tests keep this one.
-#[cfg(all(test, unix))]
+/// The CLI uses `stop_pid_checked`; only the tests keep this one.
+#[cfg(test)]
 pub fn stop_pid(pid: u32, grace: Duration) {
     stop_pid_checked(pid, grace);
 }
@@ -1797,55 +1874,25 @@ pub enum Chunk {
     Err(String),
 }
 
-/// POST /v1/chat/completions with stream=true; blocking (run it in a Task). Returns when the
-/// answer ends or the receiver is dropped (the connection closes and the server stops).
+/// The dashboard's test prompt (at most 1024 tokens), streamed as the arena streams its answers
+/// (`arena::stream`); blocking (run it in a Task). Returns when the answer ends or the receiver
+/// is dropped (the connection closes and the server stops).
 pub fn chat(base: &str, key: &str, model: &str, prompt: &str, tx: &Sender<Chunk>) {
-    let mut body = serde_json::json!({
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": true,
-        "max_tokens": 1024,
+    use crate::arena::{self, Msg};
+    let target = arena::Target { base: base.into(), key: key.into(), model: model.into(), ..Default::default() };
+    let opts = arena::Options { max_tokens: 1024, ..Default::default() };
+    arena::stream(&target, &opts, prompt, &mut |m| match m {
+        Msg::Thinking(s) | Msg::Text(s) => tx.send(Chunk::Text(s)).is_ok(),
+        Msg::First(_) => true,
+        Msg::End(end) => {
+            let _ = tx.send(Chunk::Done(end.tokens, end.tps));
+            false
+        }
+        Msg::Err(e) => {
+            let _ = tx.send(Chunk::Err(e));
+            false
+        }
     });
-    if !model.is_empty() {
-        body["model"] = model.into(); // a router needs it to pick the model
-    }
-    let mut req = HTTP.post(&format!("{base}/v1/chat/completions"));
-    if !key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-    let resp = match req.send_json(body) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
-            let msg = r.into_string().unwrap_or_default();
-            let _ = tx.send(Chunk::Err(format!("HTTP {code}: {}", clip(msg.trim(), 200))));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send(Chunk::Err(e.to_string()));
-            return;
-        }
-    };
-    let (t0, mut n, mut done) = (Instant::now(), 0u64, None);
-    let mut r = BufReader::new(resp.into_reader().take(64 << 20));
-    let mut line = String::new();
-    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
-        let data = line.trim().strip_prefix("data:").map(str::trim).unwrap_or("").to_string();
-        line.clear();
-        let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
-        let delta = &v["choices"][0]["delta"];
-        for k in ["reasoning_content", "content"] {
-            if let Some(s) = delta[k].as_str().filter(|s| !s.is_empty()) {
-                n += 1;
-                if tx.send(Chunk::Text(s.into())).is_err() {
-                    return;
-                }
-            }
-        }
-        if let Some(t) = v.get("timings") {
-            done = Some((t["predicted_n"].as_u64().unwrap_or(n), t["predicted_per_second"].as_f64().unwrap_or(0.0)));
-        }
-    }
-    let (n, tps) = done.unwrap_or((n, n as f64 / t0.elapsed().as_secs_f64().max(1e-3)));
-    let _ = tx.send(Chunk::Done(n, tps));
 }
 
 #[cfg(test)]
@@ -2115,6 +2162,61 @@ mod tests {
 
     const KEEP_READ: usize = 1000;
 
+    fn pump_until(s: &mut Server, done: impl Fn(&Server) -> bool) {
+        let t0 = Instant::now();
+        while !done(s) && t0.elapsed() < Duration::from_secs(15) {
+            s.pump();
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(done(s), "{}", read_tail(s.log_path(), 2048));
+    }
+
+    /// Every start of a model records the preset its values are (the interface's starts too:
+    /// from state.json as saved); a restart the user asks for runs the exact launch again, an
+    /// adopted server's from its run file, with its key back on it.
+    #[test]
+    fn a_restart_now_reuses_the_exact_launch() {
+        let _disk = crate::fake::disk();
+        let _servers = crate::fake::shared_servers();
+        let m = crate::cli::tests::on_the_fake_llama_cpp::model("Again-Q4_K_M.gguf");
+        let mut p = crate::preset::defaults(&m);
+        p.insert("port".into(), crate::tui::tests::free_port());
+        p.insert("alias".into(), "Again".into());
+        p.insert("api_key".into(), "sk-di-nuovo".into());
+        let mut state = State::default();
+        crate::preset::put_named(&mut state, &m, "uno", &p);
+        crate::preset::put_named(&mut state, &m, "due", &p);
+        crate::preset::select_preset(&mut state, &m, "due");
+        assert_eq!(preset_named(&state, &m, &p), "due", "the selected one first");
+        let mut draft = p.clone();
+        draft.insert("ctx".into(), "1234".into());
+        assert_eq!(preset_named(&state, &m, &draft), "", "values no preset has");
+        save_state(&state).unwrap();
+        let inst = crate::fake::install();
+        assert_eq!(model_launch(&inst, "b9999", &m, &draft).info.preset(), "");
+        let launch = model_launch(&inst, "b9999", &m, &p);
+        assert_eq!(launch.info.preset(), "due");
+        let mut s = Server::start(&launch, vec![]).unwrap();
+        pump_until(&mut s, |s| s.dash.m.health == "ok");
+        assert!(s.restart_now().is_err(), "still running");
+        assert!(!s.stop_was_asked());
+        s.stop();
+        pump_until(&mut s, |s| !s.running());
+        assert!(s.stop_was_asked());
+        let mut fresh = s.restart_now().unwrap();
+        assert_eq!((fresh.id, fresh.preset()), (s.id, "due"));
+        assert_eq!(fresh.launch().map(|l| l.cmd), Some(launch.cmd.clone()));
+        pump_until(&mut fresh, |s| s.dash.m.health == "ok");
+        // adopted: no launch, its run file's command line (the key went to the environment)
+        fresh.launch = None;
+        assert!(!fresh.run.cmd.iter().any(|a| a == "sk-di-nuovo"));
+        let again = fresh.launch().unwrap();
+        assert!(again.cmd.windows(2).any(|w| w == ["--api-key", "sk-di-nuovo"]), "{:?}", again.cmd);
+        assert!(again.cmd.iter().any(|a| a == "--metrics") && again.info.preset() == "due");
+        fresh.stop();
+        pump_until(&mut fresh, |s| !s.running());
+    }
+
     #[test]
     fn adoption_cleans_what_is_verifiably_gone() {
         let _alone = crate::fake::all_servers(); // it adopts every server in run/
@@ -2147,6 +2249,24 @@ mod tests {
         drop(found);
         assert!(run_path(me).exists(), "kept: its run file stays");
         let _ = fs::remove_file(run_path(me));
+        // a server this process started and doesn't keep is held by one of its `Server`s already
+        let mut child = Command::new(if cfg!(windows) { "ping" } else { "sleep" })
+            .args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"] })
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut run = RunFile { pid, mark: process_mark(pid).unwrap_or(0), keep: false, ..run };
+        write_run(&run_path(pid), &run).unwrap();
+        assert!(adopt_new(&[]).iter().all(|s| s.pid != pid), "not adopted: not kept, and mine");
+        run.keep = true;
+        write_run(&run_path(pid), &run).unwrap();
+        let kept: Vec<Server> = adopt_new(&[]).into_iter().filter(|s| s.pid == pid).collect();
+        assert_eq!(kept.len(), 1, "kept: a next Corral (here, this one) takes it");
+        drop(kept); // kept: not stopped
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(run_path(pid));
     }
 
     #[test]
