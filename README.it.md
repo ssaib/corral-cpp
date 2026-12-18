@@ -39,7 +39,7 @@ git clone https://github.com/ssaib/corral-cpp.git && cd corral-cpp
 ```
 
 Oppure `cargo build --release` e poi `target/release/corral`: i dati vanno in `~/.corral`, o nella cartella
-indicata da `$CORRAL_HOME`. `corral --help` riassume opzioni e variabili d'ambiente (token Hugging Face, proxy).
+indicata da `$CORRAL_HOME` (o passata come `corral --home DIR …`). `corral --help` riassume opzioni e variabili d'ambiente (token Hugging Face, proxy).
 
 Ogni release su GitHub ha anche una build pronta per Linux (x86_64 e ARM64, statica: va su ogni distribuzione),
 macOS (Apple Silicon) e Windows (x86_64), ognuna con il suo sha256; `corral --version` dice quale hai.
@@ -116,23 +116,27 @@ preso per un'espulsione e un modello fissato non gli va contro.
 altrimenti llama-fit-params, altrimenti la dimensione del file) rispetto alla memoria libera ora. Se ci
 sta parte; se ci sta scaricando altri modelli li elenca (prima quelli usati meno di recente, mai uno
 fissato) e chiede; se non ci sta propone un preset più leggero del modello, di avviarlo comunque o di
-annullare.
+annullare. Dove la memoria libera della GPU non si legge (per esempio AMD o Intel via Vulkan) avvia il
+modello e lascia decidere a `--fit` di llama.cpp.
 
-**Avvisi**: un crash, la memoria esaurita, un modello espulso per fare spazio o che non si carica, una
+**Avvisi**: un crash (anche di un server preso in carico da questo Corral), la memoria esaurita, un modello espulso per fare spazio o che non si carica, una
 coda che continua a crescere, i riavvii abbandonati, un modello fissato ricaricato o uno inattivo
 scaricato. Compaiono come notifica in qualsiasi schermata (i più gravi anche sul desktop) e restano
 elencati nella sala controllo; sono conservati in `events.jsonl`, i numeri di ogni modello in `history/`.
 
-Chiudere Corral ferma solo i server che ha avviato lui e che non sono segnati «lascia attivo» (k); prima
-chiede, e mostra quali restano. I server di un altro Corral, di `corral start --foreground` e di un servizio
+Chiudere Corral (Ctrl+C, da qualsiasi schermata) ferma solo i server che ha avviato lui e che non sono
+segnati «lascia attivo» (k), tutti insieme; prima chiede, e mostra quali restano. I server di un altro Corral, di `corral start --foreground` e di un servizio
 restano attivi, e un server avviato altrove compare qui entro pochi secondi.
 
 ## Tasti
 
 Una lettera vuol dire la stessa cosa in ogni schermata che ha quell'azione: invio apre, esc o q torna
-indietro senza fermare né cancellare nulla, Ctrl+C esce (prima chiede, se dei server si fermerebbero),
-? o F1 elenca i tasti della schermata, a avvia, s ferma, r riavvia, x toglie, n nuovo, e esporta, c copia,
-d dettagli, / filtra, spazio pausa.
+indietro senza fermare né cancellare nulla, Ctrl+C esce da ogni schermata, dashboard comprese (prima
+chiede, se dei server si fermerebbero; in una dashboard s ferma il server), ? o F1 elenca i tasti della
+schermata, a avvia, s ferma, r riavvia, x toglie, n nuovo, e esporta, c copia, d dettagli (negli editor:
+ripristina default, che tiene l'API key, l'host e l'mmproj), / filtra, spazio pausa. Su Windows tasti e
+caratteri scritti con AltGr (`[ ] @ # { }` sulle tastiere italiana, tedesca o francese) funzionano
+ovunque.
 
 Da 0.6: la stima della memoria è su m (era v), l'INI di un profilo su i (era v), i preset orfani su X
 (era o), la pausa di un log su spazio (era p); v è la sala controllo ovunque; uscire da una dashboard non
@@ -144,10 +148,13 @@ avviarne un'altra copia.
 Sulla riga «API key (generale, per client)» di un preset o delle opzioni del router di un profilo, invio
 apre le sue chiavi: una generale (tua, un valore qualsiasi) e una per client, generata (n nuova,
 r rinomina, x revoca, c copia). Le config esportate per un client usano la sua chiave, altrimenti quella
-generale; revocare la chiave di un client lascia funzionare gli altri. Le chiavi arrivano a llama-server in
-un file privato (`run/keys/` nella cartella dati, `--api-key-file`), mai sulla riga di comando; dopo una
-modifica Corral propone di riavviare il server, che le legge all'avvio. llama-server non scrive nel log
-quale chiave ha usato una richiesta.
+generale, anche per il router di un profilo che gira su un altro computer (se il Corral di quell'host è
+aggiornato; uno più vecchio manda una sola chiave, che riceve ogni formato, e la schermata
+dell'esportazione lo dice). Revocare la chiave di un client lascia funzionare gli altri. Le chiavi arrivano
+a llama-server in un file che solo tu puoi leggere (`run/keys/` nella cartella dati, `--api-key-file`; su
+Windows la sua cartella riceve un'ACL del solo proprietario), mai sulla riga di comando; dopo una modifica
+Corral propone di riavviare il server, che le legge all'avvio. Una chiave copiata mostra nell'avviso solo
+il suo inizio. llama-server non scrive nel log quale chiave ha usato una richiesta.
 
 ## Altri strumenti
 
@@ -180,30 +187,42 @@ quale chiave ha usato una richiesta.
 
 ```sh
 corral start qwen3-8b --preset lungo   # un modello (anche solo una parte del nome); aspetta che sia pronto
-corral start --profile coding          # un profilo multi-modello
+corral start --profile coding          # un profilo multi-modello (già attivo: dice dove; --another ne avvia una copia)
 corral status                          # i server attivi e i modelli di ogni router (--json per gli script)
 corral ps                              # ogni modello: memoria e sua fonte, contesto, slot, coda, tok/s
-corral top                             # richieste e tok/s, aggiornati ogni 2 s (--once: un'occhiata)
+corral top                             # richieste IN CORSO+CODA e tok/s, ogni 2 s (--once: un'occhiata)
 corral models                          # i modelli con i loro preset, e i profili
-corral load coding qwen3-coder         # carica (o scarica) un modello di un profilo multi-modello attivo
+corral load coding qwen3-coder         # carica (o scarica) un modello di un profilo attivo: id o nome del file
 corral restart qwen3                   # ferma e riavvia, con il preset con cui era partito
-corral stop qwen3                      # per nome, porta o pid (vince il pid); --pid N, --all li ferma tutti
+corral stop Q8_0                       # per nome, nome del file del modello, porta o pid (vince il pid); --pid N, --all
 corral service install --profile coding   # parte con il computer e riparte se cade
 corral service list
 corral service remove coding
 ```
 
-I servizi usano systemd (Linux), launchd (macOS) e l'Utilità di pianificazione (Windows: un'attività
-nella cartella `Corral` che parte quando accedi, senza finestra, e riavvia il server se cade, 3 volte a un
-minuto l'una dall'altra; un nuovo `corral service install` ci sposta il servizio di un Corral precedente
-dalla cartella Esecuzione automatica). Su Linux, per farli partire anche senza accedere, serve
-`loginctl enable-linger`. `corral stop` ferma davvero il server di un servizio, fino al prossimo avvio;
-mentre un servizio gira valgono le regole del suo profilo (fissato, inattività). Un server avviato da
-terminale compare nella sala controllo della prossima interfaccia aperta, e viceversa.
+I servizi usano systemd (Linux), launchd (macOS) e l'Utilità di pianificazione (Windows). Su Linux, per
+farli partire anche senza accedere, serve `loginctl enable-linger`. `corral stop` ferma davvero il server
+di un servizio, fino al prossimo avvio; `corral restart` rifiuta il server di un servizio e indica il
+comando che riavvia il servizio; mentre un servizio gira valgono le regole del suo profilo (fissato,
+inattività). Un server avviato da terminale compare nella sala controllo della prossima interfaccia
+aperta, e viceversa.
+
+Su Windows un servizio è un'attività nella cartella `Corral` dell'Utilità di pianificazione che avvia
+direttamente `corral.exe` quando accedi (`corral --home DIR start … --foreground --service corral-NOME`):
+niente script, niente console nascosta, e all'accesso può comparire per un attimo una finestra di console.
+Se il server cade o non parte, Corral riprova 3 volte, a un minuto di distanza; uno stop chiesto da te non
+viene ritentato. Ciò che stampa va in `logs/service-corral-NOME.log`. Un nuovo `corral service install`
+sostituisce un servizio più vecchio con lo stesso nome, compreso uno script della 0.6 nella cartella
+Esecuzione automatica, e `service list` e `remove` gestiscono anche i tipi vecchi.
+
+> **Windows Defender** può segnalare un `corral.exe` non firmato che si registra per partire all'accesso
+> (una versione precedente è stata messa in quarantena come `Behavior:Win32/Persistence.A!ml`). Questa
+> versione non è ancora stata provata con una vera attività pianificata. Se Defender la segnala, usa una
+> release firmata o compila Corral tu, o non usare il servizio.
 
 `corral ps --json` dà tutto l'albero con la sua memoria (ogni dato con la sua fonte, `null` quando non si
 sa); `corral status --prom` stampa il formato testo di Prometheus, una serie per server o modello con le
-etichette `server`, `model` e `host`, e solo i valori noti: `corral_server_up`,
+etichette `server`, `pid`, `model` e `host`, e solo i valori noti: `corral_server_up`,
 `corral_server_start_time_seconds`, `corral_model_state`, `corral_requests_processing`,
 `corral_requests_deferred`, `corral_requests_total`, `corral_prompt_tokens_total`,
 `corral_tokens_predicted_total`, `corral_tokens_predicted_seconds_total`, `corral_slots`,
