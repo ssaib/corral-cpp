@@ -6,6 +6,9 @@
 //! once (`need_measured`), llama-fit-params for a model and preset (`need_from_fit`), or the
 //! file's size (`need_from_size`, a rough guess: weights plus a little for the context).
 
+// the control room's launch planner (tui/control.rs), not wired yet
+#![allow(dead_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

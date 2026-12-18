@@ -2297,20 +2297,18 @@ mod models_w3 {
         let lora = file(&d.join("style.gguf"), 1);
         let other = file(&d.join("Other-Q8_0.gguf"), 1);
         let cmd = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
+        let in_use = |p: &Path, cmds: &[Vec<String>]| models::in_use_with(p, cmds, &[]);
         let srv =
             cmd(&["llama-server", "-m", &ps(&m), "--mmproj", &ps(&mm), "--lora-scaled", &format!("{}:0.5", ps(&lora))]);
-        assert!(
-            models::in_use(&m, std::slice::from_ref(&srv)) && models::in_use(&part2, std::slice::from_ref(&srv)),
-            "any part of it"
-        );
-        assert!(models::in_use(&mm, std::slice::from_ref(&srv)) && models::in_use(&lora, std::slice::from_ref(&srv)));
-        assert!(!models::in_use(&other, std::slice::from_ref(&srv)));
+        assert!(in_use(&m, std::slice::from_ref(&srv)) && in_use(&part2, std::slice::from_ref(&srv)), "any part of it");
+        assert!(in_use(&mm, std::slice::from_ref(&srv)) && in_use(&lora, std::slice::from_ref(&srv)));
+        assert!(!in_use(&other, std::slice::from_ref(&srv)));
         // a router: its models are in the INI it was started with
         let ini = d.join("p.ini");
         fs::write(&ini, format!("version = 1\n\n[x]\nmodel = {}\nmd = {}\n", ps(&other), ps(&mm))).unwrap();
         let router = cmd(&["llama-server", "--models-preset", &ps(&ini), "--port", "8080"]);
-        assert!(models::in_use(&other, std::slice::from_ref(&router)));
-        assert!(!models::in_use(&lora, std::slice::from_ref(&router)));
+        assert!(in_use(&other, std::slice::from_ref(&router)));
+        assert!(!in_use(&lora, std::slice::from_ref(&router)));
         assert!(models::in_use_with(&lora, &[router], std::slice::from_ref(&lora)), "what a router says it serves");
         let _ = fs::remove_dir_all(d);
     }

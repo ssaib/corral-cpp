@@ -805,9 +805,17 @@ mod tests {
             assert!(descendants(&process_table(), me).contains(&child.id()));
             tree.extend(descendants(&process_table(), child.id()));
         }
+        // each one's mark before the kill: a pid freed by it may name a new process at once (Windows
+        // reuses them quickly), which is not the one killed
+        let marked: Vec<(u32, u64)> = tree.iter().map(|&p| (p, process_mark(p).unwrap_or(0))).collect();
         assert!(kill_group(child.id()));
         let _ = child.wait();
         thread::sleep(Duration::from_millis(300));
-        assert!(tree.iter().all(|&p| !same_process(p, 0)), "{tree:?}");
+        let left: Vec<u32> =
+            marked.iter().filter(|&&(p, mark)| mark != 0 && same_process(p, mark)).map(|m| m.0).collect();
+        assert!(left.is_empty(), "{left:?} of {marked:?}");
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(marked[0].1 != 0, "the child itself was marked: {marked:?}");
+        }
     }
 }
