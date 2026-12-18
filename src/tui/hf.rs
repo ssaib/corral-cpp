@@ -606,16 +606,6 @@ impl Screen for RepoScreen {
         if self.guard.ready(ctx).is_some() {
             self.check_disk(ctx);
         }
-        if let Some(rf) = &self.files
-            && !self.marked
-            && ctx.devices_known()
-        {
-            self.marked = true;
-            let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
-            let rec = hub::recommend_now(&rf.quants, &self.live.room.free, true, mm);
-            self.list = List::new(rec.unwrap_or(0));
-            self.list.mark = rec;
-        }
         if let Some(t) = self.task.as_mut()
             && let Some(r) = t.poll().pop()
         {
@@ -631,6 +621,16 @@ impl Screen for RepoScreen {
                     return Act::Pop;
                 }
             }
+        }
+        if let Some(rf) = &self.files
+            && !self.marked
+            && ctx.devices_known()
+        {
+            self.marked = true;
+            let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
+            let rec = hub::recommend_now(&rf.quants, &self.live.room.free, true, mm);
+            self.list = List::new(rec.unwrap_or(0));
+            self.list.mark = rec;
         }
         let Some(d) = self.dl.as_mut() else { return Act::None };
         for m in d.task.poll() {
@@ -659,5 +659,75 @@ impl Screen for RepoScreen {
             }
         }
         Act::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::installs::Device;
+    use crate::tui::models::kit::{Kit, sleeper};
+    use crate::tui::tests::{ctx, gpu};
+
+    const GIB: u64 = 1 << 30;
+
+    fn room() -> Room {
+        Room {
+            free: vec![6 * GIB, 6 * GIB],
+            ram: 16 * GIB,
+            held: vec![("small".into(), 2 * GIB), ("big".into(), 8 * GIB)],
+        }
+    }
+
+    #[test]
+    fn what_fits_next_to_the_running_models() {
+        let r = room();
+        assert_eq!(r.budget(), 12 * GIB, "llama.cpp splits a model over both GPUs");
+        assert_eq!(r.label(10 * GIB), ("GPU".to_string(), OK));
+        assert_eq!(r.label(15 * GIB), ("GPU fermando big".to_string(), SLOT), "the fewest servers, biggest first");
+        assert_eq!(r.label(21 * GIB), ("GPU fermando big, small".to_string(), SLOT));
+        assert_eq!(r.label(40 * GIB), ("troppo grande".to_string(), ERR), "not even with both stopped");
+        assert!(r.too_big(40 * GIB) && !r.too_big(30 * GIB), "30 GiB runs on GPU+RAM once they stop");
+        let s = r.summary();
+        assert!(s.contains("VRAM libera 12.0 GiB su 2 GPU") && s.contains("accanto ai 2 modelli attivi qui"), "{s}");
+        let alone = Room { held: vec![], ..room() };
+        assert_eq!(alone.label(15 * GIB), ("GPU+RAM".to_string(), WARN));
+        assert!(!alone.summary().contains("accanto"));
+        assert_eq!(Room::default().summary(), "nessuna GPU · RAM disponibile 0 B");
+    }
+
+    #[test]
+    fn the_running_servers_count_in_the_search() {
+        let mut c = ctx();
+        c.hw.devs.push(Device { name: "Vulkan1".into(), ..gpu() });
+        let m = crate::hub::models_dir().join("test__W8Room").join("W8Room-Q4_0.gguf");
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(&m, vec![7u8; 4096]).unwrap();
+        c.servers.push(sleeper(Info { alias: "w8-room".into(), model: ps(&m), ..Info::default() }));
+        let mut k = Kit::new(Box::new(Search::new()), c);
+        k.tick();
+        let s = k.draw();
+        assert!(s.contains("su 2 GPU") && s.contains("accanto ai 1 modelli attivi qui"), "{s}");
+        let room = Room::now(&k.app.ctx);
+        assert_eq!(room.held, [("w8-room".to_string(), 4096)], "no VRAM measured: the model's size");
+        assert_eq!(room.budget(), 2 * (gpu().free << 20));
+        // a repo's quants: the same memory
+        k.typed("qwen").key(KeyCode::Enter);
+        k.tick_until(|k| k.draw().contains("unsloth/Qwen3-8B-GGUF"));
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    #[test]
+    fn a_repo_marks_the_quant_for_the_memory_free_now() {
+        let mut c = ctx();
+        c.hw.devs.push(Device { name: "Vulkan1".into(), ..gpu() });
+        let mut k = Kit::new(Box::new(RepoScreen::new("test/Download-GGUF")), c);
+        k.tick_until(|k| k.draw().contains("Q4_K_M"));
+        k.tick();
+        let s = k.draw();
+        assert!(s.contains("su 2 GPU") && s.contains("●"), "{s}");
     }
 }

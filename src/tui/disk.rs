@@ -81,6 +81,11 @@ fn scan(state: &State) -> Report {
     }
 }
 
+/// The copies of a report, one row each: (group, index in the group).
+fn rows_of(r: &Report) -> Vec<(usize, usize)> {
+    r.dups.iter().enumerate().flat_map(|(g, v)| (0..v.len()).map(move |k| (g, k))).collect()
+}
+
 /// What the pending question (or the guard) is about.
 #[derive(Clone)]
 enum Target {
@@ -131,8 +136,7 @@ impl Disk {
 
     /// The copies, one row each: (group, index in the group).
     fn copy_rows(&self) -> Vec<(usize, usize)> {
-        let Some(r) = &self.report else { return vec![] };
-        r.dups.iter().enumerate().flat_map(|(g, v)| (0..v.len()).map(move |k| (g, k))).collect()
+        self.report.as_ref().map_or(vec![], rows_of)
     }
 
     fn unused(&self, ctx: &Ctx) -> Vec<(PathBuf, Option<u64>)> {
@@ -325,8 +329,7 @@ impl Disk {
             let msg = tr!("no file is kept twice", "nessun file è tenuto due volte");
             return f.render_widget(Paragraph::new(sp(msg, st(OK))), area);
         }
-        let rows = self
-            .copy_rows()
+        let rows = rows_of(r)
             .iter()
             .map(|&(g, k)| {
                 let c = &r.dups[g][k];
@@ -548,5 +551,93 @@ impl Screen for Disk {
 
     fn resume(&mut self, ctx: &mut Ctx) {
         self.reload(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::tui::models::kit::{Kit, sleeper};
+    use crate::tui::tests::ctx;
+
+    /// A file of the test's own under models/: `tag` makes its bytes unlike any other test's.
+    fn file(dir: &str, name: &str, tag: &str) -> PathBuf {
+        let p = crate::hub::models_dir().join(dir).join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = tag.bytes().cycle().take(64 * 1024).collect();
+        fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn disk(ctx: Ctx) -> Kit {
+        let d = Disk::new(&ctx);
+        let mut k = Kit::new(Box::new(d), ctx);
+        k.tick_until(|k| k.draw().contains("di file GGUF"));
+        k
+    }
+
+    #[test]
+    fn space_per_source_and_copies_joined_with_a_hard_link() {
+        let keep = file("test__W8DiskA", "W8Disk-Q4_0.gguf", "w8-disk-copies");
+        let dup = file("test__W8DiskB", "W8Disk-Q4_0.gguf", "w8-disk-copies");
+        let mut k = disk(ctx());
+        assert_eq!(k.title(), "disco");
+        let s = k.draw();
+        assert!(s.contains("spazio per sorgente") && s.contains("corral") && s.contains("liberi sul disco"), "{s}");
+        k.key(KeyCode::Tab);
+        assert!(k.draw().contains("più del necessario"));
+        k.select("test__W8DiskB").key(KeyCode::Char('l'));
+        let s = k.draw();
+        assert!(k.modal_open() && s.contains("unisci le copie") && s.contains("test__W8DiskA"), "{s}");
+        k.key(KeyCode::Char('s'));
+        k.tick_until(|k| k.toasted("legate"));
+        assert_eq!(file_id(&keep), file_id(&dup), "{:?}", k.toasts());
+        assert_eq!(fs::read(&dup).unwrap().len(), 64 * 1024);
+        // the kept copy itself can't be linked to itself
+        k.tick_until(|k| k.app.ctx.modal.is_none() && !k.draw().contains("rileggo"));
+        let _ = fs::remove_dir_all(keep.parent().unwrap());
+        let _ = fs::remove_dir_all(dup.parent().unwrap());
+    }
+
+    #[test]
+    fn a_copy_in_use_is_not_deleted_until_its_server_stops() {
+        let keep = file("test__W8DiskC", "W8Busy-Q4_0.gguf", "w8-disk-busy");
+        let busy = file("test__W8DiskD", "W8Busy-Q4_0.gguf", "w8-disk-busy");
+        let mut c = ctx();
+        c.servers.push(sleeper(Info { alias: "w8-busy".into(), model: ps(&busy), ..Info::default() }));
+        let mut k = disk(c);
+        k.key(KeyCode::Tab);
+        k.select("test__W8DiskD").key(KeyCode::Char('x'));
+        assert!(k.draw().contains("è in uso"), "{}", k.draw());
+        k.key(KeyCode::Char('n'));
+        assert!(busy.exists() && !k.modal_open());
+        k.key(KeyCode::Char('x')).key(KeyCode::Char('s')); // this time: stop it
+        k.tick_until(|k| k.modal_open() && k.draw().contains("non si può annullare"));
+        k.key(KeyCode::Char('s'));
+        assert!(!busy.exists() && keep.exists(), "{:?}", k.toasts());
+        let _ = fs::remove_dir_all(keep.parent().unwrap());
+        let _ = fs::remove_dir_all(busy.parent().unwrap());
+    }
+
+    #[test]
+    fn models_not_used_for_a_while() {
+        let old = file("test__W8Unused", "W8Unused-Q4_0.gguf", "w8-disk-unused");
+        let mut k = disk(ctx());
+        k.key(KeyCode::Tab).key(KeyCode::Tab);
+        let s = k.draw();
+        assert!(s.contains("non avviati da Corral da 30 giorni") && s.contains("mai da Corral"), "{s}");
+        k.key(KeyCode::Char('g')).ctrl('u').typed("molti").key(KeyCode::Enter);
+        assert!(k.toasted("non è un numero"), "{:?}", k.toasts());
+        k.key(KeyCode::Char('g')).ctrl('u').typed("7").key(KeyCode::Enter);
+        assert!(k.draw().contains("da 7 giorni"));
+        k.select("W8Unused-Q4_0").key(KeyCode::Char('x'));
+        assert!(k.draw().contains("non si può annullare"));
+        k.key(KeyCode::Char('s'));
+        assert!(!old.exists() && k.toasted("eliminato W8Unused"), "{:?}", k.toasts());
+        k.tick_until(|k| !k.draw().contains("W8Unused-Q4_0"));
+        let _ = fs::remove_dir_all(old.parent().unwrap());
     }
 }

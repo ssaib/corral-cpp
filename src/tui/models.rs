@@ -516,6 +516,7 @@ impl Screen for Models {
             return;
         }
         let tick = |b: bool| sp(if b { "✓" } else { "" }, st(OK));
+        let tagged = view.iter().any(|&i| !models::tags_of(&ctx.state, &self.rows[i].path).is_empty());
         let rows = view
             .iter()
             .map(|&i| {
@@ -536,12 +537,18 @@ impl Screen for Models {
                     let port = s.dash.info.endpoint.rsplit(':').next().unwrap_or("");
                     format!("● :{port}")
                 });
-                let star = if models::is_favorite(&ctx.state, &r.path) { "★" } else { "" };
-                let tags: Vec<String> = models::tags_of(&ctx.state, &r.path).iter().map(|t| format!("#{t}")).collect();
-                vec![
-                    sp(star, bold(WARN)),
-                    sp(fname(&key).to_string(), bold(FG)),
-                    sp(tags.join(" "), st(CYAN)),
+                let name = fname(&key).to_string();
+                let mut row = vec![if models::is_favorite(&ctx.state, &r.path) {
+                    sp(format!("★ {name}"), bold(WARN))
+                } else {
+                    sp(name, bold(FG))
+                }];
+                if tagged {
+                    let tags: Vec<String> =
+                        models::tags_of(&ctx.state, &r.path).iter().map(|t| format!("#{t}")).collect();
+                    row.push(sp(tags.join(" "), st(CYAN)));
+                }
+                row.extend([
                     sp(up, bold(OK)),
                     sp(r.source, st(if r.managed { SIDE } else { CYAN })),
                     sp(r.folder.clone(), st(DIM)),
@@ -549,13 +556,16 @@ impl Screen for Models {
                     cell(used),
                     cell(pre),
                     tick(v),
-                ]
+                ]);
+                row
             })
             .collect();
-        let head = [
-            "★",
-            tr!("model", "modello"),
-            tr!("tags", "etichette"),
+        // the tags' column only when some model shown has tags: the names keep their room
+        let mut head = vec![tr!("model", "modello")];
+        if tagged {
+            head.push(tr!("tags", "etichette"));
+        }
+        head.extend([
             tr!("running", "attivo"),
             tr!("source", "sorgente"),
             tr!("folder", "cartella"),
@@ -563,7 +573,7 @@ impl Screen for Models {
             tr!("last used", "ultimo uso"),
             "preset",
             "vision",
-        ];
+        ]);
         self.list.draw(f, table, &head, rows, ctx);
     }
 
@@ -924,5 +934,280 @@ impl Screen for Presets {
             _ => return Act::Pass,
         }
         Act::None
+    }
+}
+
+/// A screen in the loop's whole chrome (header, footer, modals, toasts), drawn into a TestBackend,
+/// with the context at hand: the screens of this wave test themselves with it (`tui::tests::Harness`
+/// keeps its context to itself).
+#[cfg(test)]
+pub(crate) mod kit {
+    use std::thread;
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::dashboard::Info;
+    use crate::server::{Launch, Server};
+    use crate::tui::{App, Ctx, Screen};
+
+    pub struct Kit {
+        pub(in crate::tui) app: App,
+        _servers: crate::fake::SharedServers, // after `app`: dropped once its servers stopped
+    }
+
+    impl Kit {
+        pub fn new(screen: Box<dyn Screen>, ctx: Ctx) -> Self {
+            let servers = crate::fake::shared_servers();
+            Self { app: App::new(vec![screen], ctx), _servers: servers }
+        }
+
+        pub fn ctx(&mut self) -> &mut Ctx {
+            &mut self.app.ctx
+        }
+
+        pub fn draw(&mut self) -> String {
+            let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            term.draw(|f| self.app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        }
+
+        pub fn tick(&mut self) {
+            self.app.ctx.pump();
+            if let Some(top) = self.app.stack.last_mut() {
+                let a = top.tick(&mut self.app.ctx);
+                self.app.apply(a);
+            }
+            if !self.app.stack.is_empty() {
+                self.draw();
+            }
+        }
+
+        /// Ticks until `done`, at most ~15 s.
+        pub fn tick_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+            for _ in 0..1500 {
+                if done(self) {
+                    return;
+                }
+                self.tick();
+                thread::sleep(Duration::from_millis(10));
+            }
+            let screen = self.draw();
+            panic!("still waiting after 15 s\ntoasts: {:?}\n{screen}", self.toasts());
+        }
+
+        pub fn key(&mut self, code: KeyCode) -> &mut Self {
+            self.app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            self.draw();
+            self
+        }
+
+        pub fn ctrl(&mut self, c: char) -> &mut Self {
+            self.app.event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
+            self.draw();
+            self
+        }
+
+        pub fn typed(&mut self, text: &str) -> &mut Self {
+            for c in text.chars() {
+                self.key(KeyCode::Char(c));
+            }
+            self
+        }
+
+        /// Move the selection (the row with ▌) to the row showing `text`.
+        pub fn select(&mut self, text: &str) -> &mut Self {
+            self.key(KeyCode::Home);
+            for _ in 0..300 {
+                if self.draw().lines().any(|l| l.contains('▌') && l.contains(text)) {
+                    return self;
+                }
+                self.key(KeyCode::Down);
+            }
+            panic!("no row shows «{text}»:\n{}", self.draw());
+        }
+
+        pub fn toasts(&self) -> Vec<String> {
+            self.app.ctx.toasts.iter().map(|t| t.msg.clone()).collect()
+        }
+
+        pub fn toasted(&self, text: &str) -> bool {
+            self.toasts().iter().any(|t| t.contains(text))
+        }
+
+        pub fn modal_open(&self) -> bool {
+            self.app.ctx.modal.is_some()
+        }
+
+        pub fn title(&self) -> String {
+            self.app.stack.last().map(|s| s.title()).unwrap_or_default()
+        }
+    }
+
+    /// A process that just waits, under a server's name: what the in-use guards look at is the
+    /// dashboard's `info` (the model, the install), not the program.
+    pub fn sleeper(info: Info) -> Server {
+        let cmd: Vec<String> = if cfg!(windows) {
+            // whatever Server::start appends (--metrics, --port) goes to rem
+            ["cmd", "/c", "ping -n 120 127.0.0.1 >nul & rem"].map(String::from).to_vec()
+        } else {
+            ["sh", "-c", "exec sleep 120", "sleeper"].map(String::from).to_vec()
+        };
+        Server::start(&Launch { cmd, env: vec![], info, notes: vec![] }, vec![]).expect("the sleeper starts")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::kit::{Kit, sleeper};
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::tui::tests::ctx;
+
+    /// A model file of the test's own under models/ (different bytes from every other test's).
+    fn model(dir: &str, name: &str) -> PathBuf {
+        let p = crate::hub::models_dir().join(dir).join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, format!("GGUF {dir}/{name}")).unwrap();
+        p
+    }
+
+    fn models(ctx: crate::tui::Ctx, wait_for: &str) -> Kit {
+        let m = Models::new(&ctx);
+        let mut k = Kit::new(Box::new(m), ctx);
+        k.tick_until(|k| k.draw().contains(wait_for));
+        k
+    }
+
+    #[test]
+    fn favorites_tags_and_the_filter() {
+        let alpha = model("test__W8Fav", "W8Fav-Alpha-Q4_K_M.gguf");
+        let _beta = model("test__W8Fav", "W8Fav-Beta-Q8_0.gguf");
+        let gamma = model("test__W8Fav", "W8Fav-Gamma-Q4_K_M.gguf");
+        let mut k = models(ctx(), "W8Fav-Gamma");
+        // `/`: by name, folder, quant
+        k.key(KeyCode::Char('/')).typed("w8fav q4_k_m").key(KeyCode::Enter);
+        let s = k.draw();
+        assert!(s.contains("W8Fav-Alpha") && s.contains("W8Fav-Gamma") && !s.contains("W8Fav-Beta"), "{s}");
+        assert!(s.contains("2 mostrati"), "{s}");
+        // a favorite goes first, and the selection follows it
+        k.select("W8Fav-Gamma").key(KeyCode::Char('*'));
+        assert!(k.toasted("preferito"), "{:?}", k.toasts());
+        assert_eq!(k.ctx().state.favorites, [ps(&gamma)]);
+        let s = k.draw();
+        assert!(s.find("W8Fav-Gamma").unwrap() < s.find("W8Fav-Alpha").unwrap(), "{s}");
+        assert!(s.lines().any(|l| l.contains('▌') && l.contains("★ W8Fav-Gamma")), "{s}");
+        // tags, then found by the filter
+        k.key(KeyCode::Char('t')).typed("lavoro, #test").key(KeyCode::Enter);
+        assert_eq!(k.ctx().state.tags[&ps(&gamma)], ["lavoro", "test"]);
+        assert!(k.draw().contains("#lavoro #test"));
+        k.key(KeyCode::Char('/')).ctrl('u').typed("#lavoro").key(KeyCode::Enter);
+        let s = k.draw();
+        assert!(s.contains("W8Fav-Gamma") && !s.contains("W8Fav-Alpha"), "{s}");
+        // esc clears the filter first, a second one goes back
+        k.key(KeyCode::Esc);
+        assert!(k.draw().contains("W8Fav-Beta"));
+        k.key(KeyCode::Char('/')).typed("nothing-is-called-so").key(KeyCode::Enter);
+        assert!(k.draw().contains("nessun modello per «nothing-is-called-so»"));
+        k.key(KeyCode::Esc).select("W8Fav-Gamma").key(KeyCode::Char('*')); // the star again: off
+        assert!(k.ctx().state.favorites.is_empty(), "{:?}", k.toasts());
+        // the keys the footer has no room for are in the ? window
+        k.key(KeyCode::Char('?'));
+        assert!(k.draw().contains("preset orfani"));
+        k.key(KeyCode::Esc).key(KeyCode::Char('q'));
+        assert!(k.app.stack.is_empty());
+        let _ = fs::remove_dir_all(alpha.parent().unwrap());
+    }
+
+    #[test]
+    fn delete_refused_while_a_server_uses_the_model() {
+        let m = model("test__W8Guard", "W8Guard-Q4_0.gguf");
+        let mut c = ctx();
+        let info = Info { alias: "w8-guard".into(), model: ps(&m), ..Info::default() };
+        c.servers.push(sleeper(info));
+        let mut k = models(c, "W8Guard-Q4_0");
+        k.select("W8Guard-Q4_0").key(KeyCode::Char('x'));
+        let s = k.draw();
+        assert!(s.contains("W8Guard-Q4_0.gguf è in uso") && s.contains("w8-guard"), "{s}");
+        k.key(KeyCode::Char('s')); // stop it
+        assert!(k.toasted("fermo 1 server"), "{:?}", k.toasts());
+        // once it ended, the delete is asked again
+        k.tick_until(|k| k.modal_open() && k.draw().contains("non si può annullare"));
+        k.key(KeyCode::Char('s'));
+        assert!(!m.exists(), "{:?}", k.toasts());
+        let _ = fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    #[test]
+    fn the_running_commands_name_the_files_in_use() {
+        let m = model("test__W8Cmd", "W8Cmd-Q4_0.gguf");
+        let draft = model("test__W8Cmd", "W8Cmd-draft-Q4_0.gguf");
+        let mut c = ctx();
+        let p = Preset::from([("draft".to_string(), ps(&draft))]);
+        c.state.presets.entry(ps(&m)).or_default().insert("default".into(), p);
+        let info = Info { alias: "w8-cmd".into(), model: ps(&m), install: "w8-none".into(), ..Info::default() };
+        c.servers.push(sleeper(info));
+        let mut prof = crate::router::Profile::default();
+        let entry = |id: &str, p: &Path| crate::router::Entry { id: id.into(), model: ps(p), ..Default::default() };
+        prof.models.push(entry("only-here", &model("test__W8Cmd", "W8Cmd-routed-Q4_0.gguf")));
+        c.state.routers.insert("w8-profile".into(), prof);
+        let info = Info { alias: "w8-profile".into(), router: true, ..Info::default() };
+        c.servers.push(sleeper(info));
+        let names = |v: Vec<(u64, String)>| v.into_iter().map(|u| u.1).collect::<Vec<_>>();
+        assert_eq!(names(model_users(&c, &m)), ["w8-cmd"]);
+        assert_eq!(names(model_users(&c, &draft)), ["w8-cmd"], "a draft model in its preset");
+        let routed = m.with_file_name("W8Cmd-routed-Q4_0.gguf");
+        assert_eq!(names(model_users(&c, &routed)), ["w8-profile"], "a model of a running router");
+        assert!(model_users(&c, &m.with_file_name("other.gguf")).is_empty());
+        let _ = fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    #[test]
+    fn an_import_shows_what_it_sets_and_is_not_selected() {
+        let m = model("test__W8Import", "W8Import-Q4_0.gguf");
+        let dir = m.parent().unwrap().to_path_buf();
+        let risky = dir.join("risky.preset.json");
+        let values = r#"{"ctx": "8192", "extra": "--tools all", "host": "0.0.0.0", "mmproj": "/nonexistent/mm.gguf"}"#;
+        fs::write(&risky, format!(r#"{{"corral_preset": 1, "name": "shared", "values": {values}}}"#)).unwrap();
+        let plain = dir.join("plain.json");
+        fs::write(&plain, r#"{"ctx": "4096"}"#).unwrap();
+        let mut k = Kit::new(Box::new(Presets::new(&m)), ctx());
+        k.draw();
+        let import = |k: &mut Kit, f: &Path| {
+            k.key(KeyCode::Char('i')).ctrl('u').typed(&ps(f)).key(KeyCode::Enter);
+        };
+        import(&mut k, &risky);
+        let s = k.draw();
+        assert!(k.modal_open(), "{s}");
+        for shown in ["extra = --tools all", "host = 0.0.0.0", "non c'è su questo computer", "resta con «default»"] {
+            assert!(s.contains(shown), "«{shown}» missing:\n{s}");
+        }
+        k.key(KeyCode::Char('n'));
+        assert!(!preset::preset_names(&k.ctx().state, &m).contains(&"shared".to_string()), "refused: nothing saved");
+        import(&mut k, &risky);
+        k.key(KeyCode::Char('s'));
+        let names = preset::preset_names(&k.ctx().state, &m);
+        assert!(names.contains(&"shared".to_string()), "{names:?} {:?}", k.toasts());
+        assert_eq!(preset::preset_name(&k.ctx().state, &m), "default", "an import is never selected by itself");
+        let shared = preset::get_named(&k.ctx().state, &m, "shared");
+        assert_eq!((shared["extra"].as_str(), shared["ctx"].as_str()), ("--tools all", "8192"));
+        // nothing to show: in at once
+        import(&mut k, &plain);
+        assert!(!k.modal_open() && k.toasted("importato \"plain\""), "{:?}", k.toasts());
+        let _ = fs::remove_dir_all(dir);
     }
 }

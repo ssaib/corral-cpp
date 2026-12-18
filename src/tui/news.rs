@@ -350,3 +350,38 @@ impl Screen for News {
         Act::None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::installs::Device;
+    use crate::tui::models::kit::sleeper;
+    use crate::tui::tests::{ctx, gpu};
+
+    #[test]
+    fn a_new_model_is_sized_next_to_the_running_ones() {
+        let mut c = ctx();
+        c.hw.devs = vec![Device { free: 4096, ..gpu() }, Device { name: "Vulkan1".into(), free: 4096, ..gpu() }];
+        let m = crate::hub::models_dir().join("test__W8News").join("W8News-Q4_0.gguf");
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(&m, vec![1u8; 1 << 20]).unwrap();
+        let mut n = News::new(&mut c);
+        n.tick(&mut c);
+        assert_eq!(n.live.room.budget(), 8 << 30, "both GPUs");
+        let item = Item { src: "models".into(), need: (8 << 30) + (512 << 20), ..Item::default() };
+        let label = |n: &News, c: &Ctx| News::extra(&item, c, &n.live.room).content.to_string();
+        assert!(label(&n, &c).starts_with("GPU+RAM"), "{}", label(&n, &c));
+        // a server starts: the memory it holds counts (its VRAM as measured, or its files)
+        let mut s = sleeper(Info { alias: "w8-news".into(), model: ps(&m), ..Info::default() });
+        s.dash.m.vram = Some(1024);
+        c.servers.push(s);
+        n.tick(&mut c);
+        assert_eq!(n.live.room.held, [("w8-news".to_string(), 1 << 30)]);
+        assert!(label(&n, &c).starts_with("GPU fermando w8-news"), "{}", label(&n, &c));
+        assert!(!News::too_big(&item, &n.live.room));
+        let huge = Item { need: 200 << 30, ..item.clone() };
+        assert!(News::too_big(&huge, &n.live.room), "hidden: too big even with everything stopped");
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+}

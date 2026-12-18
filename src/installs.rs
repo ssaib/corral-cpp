@@ -806,7 +806,18 @@ pub fn downloading(name: &str) -> bool {
 
 /// The installs that were active before, oldest first (installs/history.json).
 fn history_file() -> PathBuf {
-    installs_dir().join("history.json")
+    // the tests run in parallel threads over one data folder: each thread its own history
+    #[cfg(test)]
+    let name = format!("history-{:?}.json", std::thread::current().id()).replace(['(', ')'], "");
+    #[cfg(not(test))]
+    let name = "history.json";
+    installs_dir().join(name)
+}
+
+/// Where `history` is kept (this thread's file in the tests).
+#[cfg(test)]
+pub fn history_path() -> PathBuf {
+    history_file()
 }
 
 pub fn history() -> Vec<String> {

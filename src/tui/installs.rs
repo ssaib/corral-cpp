@@ -129,7 +129,9 @@ impl Installs {
         let state = ctx.state.clone();
         self.ltask = Some(Task::once(move || {
             let latest = inst::latest_tag();
-            let current = inst::active(&state);
+            // the install the user made active (with none chosen the first one stands in, and u
+            // installs a newer build through the release screen, as for any other row)
+            let current = state.install.as_ref().and_then(|_| inst::active(&state));
             // the whole list (GitHub's rate limit) only when a newer build exists at all
             let newer = latest.as_ref().is_some_and(|l| current.is_some_and(|c| inst::newer_release(&c, l)));
             let update = if newer { inst::check_update(&state).ok().flatten() } else { None };
@@ -321,7 +323,7 @@ impl Installs {
 
     fn on_update_key(&mut self, ctx: &mut Ctx) {
         let Some(i) = self.selected().cloned() else { return };
-        let is_active = self.active(ctx).is_some_and(|a| a.name == i.name);
+        let is_active = ctx.state.install.as_ref() == Some(&i.name);
         match i.kind.as_str() {
             "source" => self.ask_rebuild(ctx, i),
             "release" if is_active && self.update.is_some() => self.ask_update(ctx),
@@ -1302,5 +1304,154 @@ impl Screen for Build {
                 Act::None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::*;
+    use crate::dashboard::Info;
+    use crate::tui::models::kit::{Kit, sleeper};
+    use crate::tui::tests::ctx;
+
+    /// An install registered under installs/ (its binaries don't exist).
+    fn registered(name: &str, kind: &str, git_ref: Option<&str>) -> Install {
+        let dir = crate::common::BASE.join("installs").join(name);
+        let i = Install {
+            name: name.into(),
+            kind: kind.into(),
+            backend: "cpu".into(),
+            bin_dir: ps(&dir.join("bin")),
+            git_ref: git_ref.map(String::from),
+            flags: vec![],
+            src_dir: None,
+        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("install.json"), serde_json::to_string(&i).unwrap()).unwrap();
+        i
+    }
+
+    fn installs(active: &str) -> Kit {
+        let _ = fs::remove_file(crate::installs::history_path()); // this thread's, from an earlier run
+        let mut c = ctx();
+        c.state.install = Some(active.into());
+        let mut k = Kit::new(Box::new(Installs::new()), c);
+        k.tick();
+        k
+    }
+
+    #[test]
+    fn switching_keeps_the_previous_install_to_go_back_to() {
+        let old = registered("w8-rb-old", "external", None);
+        let new = registered("w8-rb-new", "external", None);
+        let mut k = installs(&old.name);
+        k.select("w8-rb-new").key(KeyCode::Enter);
+        assert_eq!(k.app.ctx.state.install.as_deref(), Some("w8-rb-new"), "{:?}", k.toasts());
+        let s = k.draw();
+        assert!(
+            s.contains("prima c'era: w8-rb-old") && s.contains("w8-rb-old ↩") && s.contains("torna indietro"),
+            "{s}"
+        );
+        k.key(KeyCode::Char('z'));
+        assert!(k.draw().contains("torno a w8-rb-old?"), "{}", k.draw());
+        k.key(KeyCode::Char('s'));
+        assert!(k.toasted("di nuovo su w8-rb-old"), "{:?}", k.toasts());
+        assert_eq!(k.ctx().state.install.as_deref(), Some("w8-rb-old"));
+        assert!(!k.draw().contains("prima c'era"), "nothing further back");
+        let _ = inst::remove(&old);
+        let _ = inst::remove(&new);
+    }
+
+    #[test]
+    fn delete_refused_while_a_server_runs_on_it() {
+        let i = registered("w8-busy-install", "release", None);
+        let mut c = ctx();
+        c.servers.push(sleeper(Info { alias: "w8-on-it".into(), install: i.name.clone(), ..Info::default() }));
+        let mut k = Kit::new(Box::new(Installs::new()), c);
+        k.tick();
+        k.select("w8-busy-install").key(KeyCode::Char('x'));
+        let s = k.draw();
+        assert!(s.contains("w8-busy-install è in uso") && s.contains("w8-on-it"), "{s}");
+        k.key(KeyCode::Char('s'));
+        k.tick_until(|k| k.modal_open() && k.draw().contains("e tutti i suoi file?"));
+        k.key(KeyCode::Char('s'));
+        assert!(k.toasted("eliminata w8-busy-install"), "{:?}", k.toasts());
+        assert!(!inst::exists(&i.name));
+    }
+
+    #[test]
+    fn an_imported_folder_leaves_the_list_even_in_use() {
+        let i = registered("w8-ext-in-use", "external", None);
+        let mut c = ctx();
+        c.servers.push(sleeper(Info { alias: "w8-ext".into(), install: i.name.clone(), ..Info::default() }));
+        let mut k = Kit::new(Box::new(Installs::new()), c);
+        k.tick();
+        k.select("w8-ext-in-use").key(KeyCode::Char('x'));
+        assert!(k.draw().contains("la cartella originale non viene toccata"), "its files stay: no guard");
+        k.key(KeyCode::Char('n'));
+        let _ = inst::remove(&i);
+    }
+
+    /// The newer build of the active install's variant: the note, then u downloads it, checks it,
+    /// switches to it, and z goes back. The fake GitHub has b9999; its archives are served on unix
+    /// only (with the fake llama.cpp in them), so on Windows the download fails and nothing changes.
+    #[test]
+    fn update_to_the_newer_build_and_back() {
+        #[cfg(unix)]
+        let _turn = crate::tui::tests::release_turn();
+        #[cfg(unix)]
+        crate::fake::serve_release();
+        let Some((os, arch)) = inst::platform() else { return };
+        let rels = inst::releases().unwrap();
+        let b9999 = rels.iter().find(|r| r.tag_name == "b9999").unwrap();
+        let variant = inst::release_variants(b9999, None, os, arch)[0].variant.clone();
+        let old = registered(&inst::release_name("b9000", &variant), "release", Some("b9000"));
+        let target = inst::release_name("b9999", &variant);
+        let had = inst::exists(&target);
+        let mut k = installs(&old.name);
+        k.tick_until(|k| k.draw().contains("è uscita la b9999"));
+        assert!(k.draw().contains(&format!("per {variant}")), "{}", k.draw());
+        k.select(&old.name).key(KeyCode::Char('u'));
+        let s = k.draw();
+        assert!(k.modal_open(), "{s}");
+        if s.contains("già installata") {
+            k.key(KeyCode::Char('s')); // another test installed it: switching is all there is to do
+        } else {
+            assert!(s.contains("controllo che parta") && s.contains(&format!("{} resta", old.name)), "{s}");
+            k.key(KeyCode::Char('s'));
+            k.tick_until(|k| {
+                k.app.ctx.toasts.iter().any(|t| t.msg.contains("ora su") || t.msg.contains("non riuscito"))
+            });
+        }
+        if k.toasted("non riuscito") {
+            assert_eq!(k.ctx().state.install.as_deref(), Some(old.name.as_str()), "a failed update changes nothing");
+            assert!(!inst::exists(&target) || had);
+        } else {
+            assert_eq!(k.app.ctx.state.install.as_deref(), Some(target.as_str()), "{:?}", k.toasts());
+            assert!(k.draw().contains(&format!("prima c'era: {}", old.name)));
+            k.key(KeyCode::Char('z')).key(KeyCode::Char('s'));
+            assert!(k.toasted(&format!("di nuovo su {}", old.name)), "{:?}", k.toasts());
+            if !had {
+                let _ = inst::remove(&inst::all_installs().into_iter().find(|i| i.name == target).unwrap());
+            }
+        }
+        let _ = inst::remove(&old);
+    }
+
+    #[test]
+    fn a_staging_folder_written_to_lately_is_a_download_under_way() {
+        let name = "w8-staging-test";
+        let staging: PathBuf = crate::common::BASE.join("installs").join(format!(".{name}.new"));
+        assert!(!inst::downloading(name));
+        fs::create_dir_all(staging.join("bin")).unwrap();
+        fs::write(staging.join("archive.zip"), "part").unwrap();
+        assert!(inst::downloading(name));
+        assert!(!inst::downloading("../escape"), "only plain names");
+        let _ = fs::remove_dir_all(staging);
     }
 }
