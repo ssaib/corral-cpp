@@ -34,12 +34,22 @@ news, servizi, host remoti via ssh, RPC su più computer. Documentazione utente:
 - Server: un Corral ferma all'uscita solo quelli suoi (`RunFile.owner`) non tenuti (`keep`); pid verificati con
   il mark di avvio del processo; gli stop voluti scrivono `run/<pid>.stop` (non sono crash). `state.json` si
   salva con fusione a 3 vie sotto lock: chi salva uno `State` costruito senza caricarlo sovrascrive.
+- Servizio Windows: l'attività avvia `corral.exe --home DIR start … --foreground --service corral-NOME` (niente
+  .cmd né conhost: Defender aveva messo in quarantena quel design); i tentativi dopo un crash li fa
+  `cli::service_loop`. Mai provato con una vera attività pianificata: su questa macchina non eseguire
+  `service install` né `schtasks /Create|/Run` (decisione dell'utente); nei test schtasks non fa nulla.
 - MSRV: Rust 1.88 (`rust-version` in Cargo.toml), edition 2024. `rustfmt.toml`: max_width 120.
 - Copertura righe ≥ 85% in CI (`cargo llvm-cov --ignore-filename-regex 'fake(_tool)?\.rs'`).
 - Test in parallelo su risorse finte condivise: chi avvia server tiene `fake::shared_servers()` **prima** di
   avviarli (un test che adotta «tutti i server rimasti» prende `fake::all_servers()` esclusivo); chi installa
   la build finta b9999 prende `tui::tests::release_turn()`, chi importa la cartella del finto llama.cpp
   `import_turn()`. In test la cronologia delle installazioni è per thread. Corse viste: tenerne conto.
+- Isolamento per nome (la cartella dati dei test è una sola): le guardie `Stop` dei test CLI fermano **ogni**
+  server con quell'alias, quindi alias e nomi di profilo unici per test (es. `squadra-mm`, non `squadra`);
+  nomi di modello che non siano parte di altri (`Cli-Q4` trovava anche `CrashCli-Q4_K_M.gguf`, ora `Crasher-…`).
+  Chi installa b9999 toglie ogni `rel-b9999-*` all'inizio e alla fine; chi cerca il suo modello in elenchi
+  lunghi (gli altri test aggiungono decine di modelli) filtra prima di selezionare, e clicca la sua riga, non
+  il primo testo uguale sullo schermo.
 
 ## Comandi (gli stessi controlli della CI)
 ```sh

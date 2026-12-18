@@ -38,7 +38,7 @@ git clone https://github.com/ssaib/corral-cpp.git && cd corral-cpp
 ```
 
 Or `cargo build --release` and then `target/release/corral`: the data goes to `~/.corral`, or to the folder
-in `$CORRAL_HOME`. `corral --help` sums up the options and environment variables (Hugging Face token, proxy).
+in `$CORRAL_HOME` (or given as `corral --home DIR …`). `corral --help` sums up the options and environment variables (Hugging Face token, proxy).
 
 Each release on GitHub also has a ready build for Linux (x86_64 and ARM64, static: any distribution), macOS
 (Apple Silicon) and Windows (x86_64), each with its sha256; `corral --version` tells which one you have.
@@ -112,23 +112,27 @@ Corral's behalf, so an unload you asked for isn't taken for an eviction and a pi
 **Starting another model** (a): Corral estimates what the model needs (what the router measured for it,
 else llama-fit-params, else the file's size) against the memory free now. If it fits it starts; if it
 fits after unloading other models it lists them (least recently used first, never a pinned one) and asks;
-if it doesn't fit it offers a lighter preset of the model, starting it anyway, or cancelling.
+if it doesn't fit it offers a lighter preset of the model, starting it anyway, or cancelling. Where the
+GPU's free memory can't be read (AMD or Intel through Vulkan, say) it starts the model and lets
+llama.cpp's `--fit` decide.
 
-**Alerts**: a crash, running out of memory, a model evicted to make room or failing to load, a queue that
+**Alerts**: a crash (of a server this Corral took over too), running out of memory, a model evicted to make room or failing to load, a queue that
 keeps growing, restarts given up, a pinned model loaded again or an idle one unloaded. They show up as a
 notification on any screen (the serious ones on the desktop too) and stay listed in the control room;
 they're kept in `events.jsonl`, each model's numbers in `history/`.
 
-Quitting Corral stops only the servers it started itself and didn't mark «keep running» (k); it asks
-first, and shows which ones stay. Servers of another Corral, of `corral start --foreground` and of a service
+Quitting Corral (Ctrl+C, from any screen) stops only the servers it started itself and didn't mark «keep
+running» (k), all at once; it asks first, and shows which ones stay. Servers of another Corral, of `corral start --foreground` and of a service
 keep running, and a server started elsewhere shows up here within a few seconds.
 
 ## Keys
 
 A letter means the same on every screen that has that action: enter opens, esc or q goes back without
-stopping or deleting anything, Ctrl+C quits (it asks first when servers would stop), ? or F1 lists the
-keys of the screen, a starts, s stops, r restarts, x removes, n new, e export, c copy, d details,
-/ filter, space pause.
+stopping or deleting anything, Ctrl+C quits from every screen, dashboards included (it asks first when
+servers would stop; in a dashboard s stops the server), ? or F1 lists the keys of the screen, a starts,
+s stops, r restarts, x removes, n new, e export, c copy, d details (in the editors: reset to defaults,
+which keeps the API key, the host and the mmproj), / filter, space pause. On Windows, keys and characters
+typed with AltGr (`[ ] @ # { }` on Italian, German or French keyboards) work everywhere.
 
 Coming from 0.6: the memory estimate is on m (was v), a profile's INI on i (was v), the orphaned presets
 on X (was o), pausing a log on space (was p); v is the control room everywhere; leaving a dashboard no
@@ -139,10 +143,13 @@ or start another copy.
 
 On the «API keys (general, per client)» row of a preset or of a profile's router options, enter opens its
 keys: a general one (yours, any value) and one per client, generated (n new, r rename, x revoke, c copy).
-The configs exported for a client use its own key, else the general one; revoking one client's key leaves
-the others working. The keys reach llama-server in a private file (`run/keys/` in the data folder,
-`--api-key-file`), never on the command line; after a change Corral offers to restart the server, which
-reads them at start. llama-server doesn't log which key a request used.
+The configs exported for a client use its own key, else the general one, also for a profile's router
+running on another computer (when that host's Corral is up to date; an older one sends a single key,
+which every format then gets, and the export screen says so). Revoking one client's key leaves the others
+working. The keys reach llama-server in a file only you can read (`run/keys/` in the data folder,
+`--api-key-file`; on Windows its folder gets an owner-only ACL), never on the command line; after a
+change Corral offers to restart the server, which reads them at start. A copied key shows only its start
+in the notice. llama-server doesn't log which key a request used.
 
 ## More tools
 
@@ -174,30 +181,40 @@ reads them at start. llama-server doesn't log which key a request used.
 
 ```sh
 corral start qwen3-8b --preset long    # a model (a part of the name will do); waits until it's ready
-corral start --profile coding          # a multi-model profile
+corral start --profile coding          # a multi-model profile (already running: says where; --another starts a copy)
 corral status                          # the running servers and each router's models (--json for scripts)
 corral ps                              # every model: memory and its source, context, slots, queue, tok/s
-corral top                             # requests and tok/s, refreshed every 2 s (--once: one look)
+corral top                             # ACTIVE+QUEUED requests and tok/s, every 2 s (--once: one look)
 corral models                          # the models with their presets, and the profiles
-corral load coding qwen3-coder         # load (or unload) a model of a running multi-model profile
+corral load coding qwen3-coder         # load (or unload) a model of a running profile: its id or file name
 corral restart qwen3                   # stop and start again, with the preset it was started with
-corral stop qwen3                      # by name, port or pid (a pid wins); --pid N, --all stops them all
+corral stop Q8_0                       # by name, model file name, port or pid (a pid wins); --pid N, --all
 corral service install --profile coding   # starts with the computer and again if it crashes
 corral service list
 corral service remove coding
 ```
 
-Services use systemd (Linux), launchd (macOS) and the Task Scheduler (Windows: a task in the `Corral`
-folder that starts when you log in, without a window, and starts the server again after a crash, 3 times
-a minute apart; `corral service install` again moves a service of an older Corral there from the Startup
-folder). On Linux, to start them even with nobody logged in, run `loginctl enable-linger`. `corral stop`
-stops a service's server for good, until the next start; while a service runs, its profile's rules (pin,
-idle time) apply. A server started from the terminal shows up in the control room of the next interface
-you open, and the other way round.
+Services use systemd (Linux), launchd (macOS) and the Task Scheduler (Windows). On Linux, to start them
+even with nobody logged in, run `loginctl enable-linger`. `corral stop` stops a service's server for good,
+until the next start; `corral restart` refuses a service's server and names the command that restarts
+the service; while a service runs, its profile's rules (pin, idle time) apply. A server started from the
+terminal shows up in the control room of the next interface you open, and the other way round.
+
+On Windows a service is a task in the Task Scheduler's `Corral` folder that starts `corral.exe` itself
+when you log in (`corral --home DIR start … --foreground --service corral-NAME`): no script, no hidden
+console, and a console window may flash at logon. If the server crashes or doesn't start, Corral tries
+again 3 times, a minute apart; a stop you asked for isn't retried. What it prints goes to
+`logs/service-corral-NAME.log`. `corral service install` again replaces an older service of the same name,
+a 0.6 Startup-folder script included, and `service list` and `remove` handle the older kinds too.
+
+> **Windows Defender** may flag an unsigned `corral.exe` that registers itself to start at logon (an
+> earlier design was quarantined as `Behavior:Win32/Persistence.A!ml`). This design hasn't been tried with
+> a real scheduled task yet. If Defender flags it, use a signed release or build Corral yourself, or don't
+> use the service.
 
 `corral ps --json` gives the whole tree with its memory (each figure with its source, `null` when not
 known); `corral status --prom` prints the Prometheus text format, one series per server or model with
-the labels `server`, `model` and `host`, and only the values that are known: `corral_server_up`,
+the labels `server`, `pid`, `model` and `host`, and only the values that are known: `corral_server_up`,
 `corral_server_start_time_seconds`, `corral_model_state`, `corral_requests_processing`,
 `corral_requests_deferred`, `corral_requests_total`, `corral_prompt_tokens_total`,
 `corral_tokens_predicted_total`, `corral_tokens_predicted_seconds_total`, `corral_slots`,
