@@ -67,8 +67,10 @@ llama.cpp updates with a way back to the previous install (installs: u, z).
 Other computers' servers come in over SSH, through a tunnel (menu › remote hosts).
 Full-screen interface: keyboard and mouse.
 
-usage: corral [-y]            full-screen interface
-       corral <command> …     commands without the interface (list below)
+usage: corral [--home DIR] [-y]          full-screen interface
+       corral [--home DIR] <command> …  commands without the interface (list below)
+  --home DIR      the data folder, instead of $CORRAL_HOME (first, before the rest;
+                  what a Windows service's task passes)
   -y, --yes       start the last model right away (active install + its preset)
   -V, --version   the version
   -h, --help      this help
@@ -96,8 +98,10 @@ precedente (installazioni: u, z).
 I server di altri computer arrivano via SSH, con un tunnel (menu › host remoti).
 Interfaccia a schermo intero: tastiera e mouse.
 
-uso: corral [-y]              interfaccia a schermo intero
-     corral <comando> …       comandi senza interfaccia (elenco sotto)
+uso: corral [--home DIR] [-y]            interfaccia a schermo intero
+     corral [--home DIR] <comando> …    comandi senza interfaccia (elenco sotto)
+  --home DIR      la cartella dei dati, al posto di $CORRAL_HOME (per prima, prima del
+                  resto; la passa l'attività di un servizio Windows)
   -y, --yes       avvia subito l'ultimo modello (installazione attiva + suo preset)
   -V, --version   la versione
   -h, --help      questo aiuto
@@ -112,7 +116,17 @@ colori: NO_COLOR=1 li spegne; COLORTERM=truecolor forza i colori a 24 bit
 repo gated su Hugging Face: token in $HF_TOKEN o via `hf auth login`";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // --home DIR first: the data folder, for a Windows service (a task can't set CORRAL_HOME)
+    if args.first().is_some_and(|a| a == "--home") {
+        let Some(dir) = args.get(1).cloned() else {
+            eprintln!("{}", tr!("--home needs a folder", "--home vuole una cartella"));
+            return ExitCode::from(2);
+        };
+        // SAFETY: the first thing the program does, no other thread yet; BASE reads it later
+        unsafe { std::env::set_var("CORRAL_HOME", dir) };
+        args.drain(..2);
+    }
     if let Some(code) = cli::run(&args) {
         return code;
     }

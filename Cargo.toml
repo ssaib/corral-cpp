@@ -20,7 +20,7 @@ libc = "0.2"
 
 # already in the tree through other crates: process identity (creation time) and trees by pid,
 # memory per process, which process listens on a port, the system's random generator (API keys),
-# owner-only folders (the key files)
+# owner-only folders (the key files), a Windows service letting go of its console
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -30,6 +30,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Security_Cryptography",
     "Win32_Security_Authorization",
+    "Win32_System_Console",
 ] }
 
 [profile.release]
