@@ -50,6 +50,12 @@ pub struct State {
     pub news_seen: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<Vec<String>>,
+    /// local models list: the favorite models' paths (listed first)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
+    /// model path -> the user's free-text tags (the list's / filter finds them)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, Vec<String>>,
 }
 
 pub const DEFAULT_PRESET: &str = "default";
@@ -133,7 +139,7 @@ fn remember(path: &Path, state: &State) {
 fn depth(field: &str) -> usize {
     match field {
         "presets" => 2, // model -> preset name
-        "preset_sel" | "last_used" | "routers" => 1,
+        "preset_sel" | "last_used" | "routers" | "tags" => 1,
         _ => 0,
     }
 }
@@ -147,7 +153,7 @@ pub fn merge_state_values(base: &Value, ours: &Value, disk: &Value) -> Value {
     let mut out = Map::new();
     let keys: BTreeSet<&String> = b.keys().chain(o.keys()).chain(d.keys()).collect();
     for k in keys {
-        let merged = if k == "model_dirs" {
+        let merged = if k == "model_dirs" || k == "favorites" {
             merge_list(b.get(k), o.get(k), d.get(k))
         } else {
             merge_entry(b.get(k), o.get(k), d.get(k), depth(k))
@@ -185,7 +191,7 @@ fn merge_entry(b: Option<&Value>, o: Option<&Value>, d: Option<&Value>, depth: u
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// A list kept as a set (the extra model folders): the saver's, without what the disk dropped,
+/// A list kept as a set (the extra model folders, the favorites): the saver's, without what the disk dropped,
 /// plus what the disk added.
 fn merge_list(b: Option<&Value>, o: Option<&Value>, d: Option<&Value>) -> Option<Value> {
     if o == b || d == b {
@@ -239,7 +245,7 @@ pub fn save_state_at(state: &State, path: &Path) -> Result<(), String> {
 }
 
 /// The fields of `State` (the others in the file belong to another version of Corral).
-const KNOWN: [&str; 10] = [
+const KNOWN: [&str; 12] = [
     "version",
     "install",
     "presets",
@@ -250,6 +256,8 @@ const KNOWN: [&str; 10] = [
     "routers",
     "news_seen",
     "feeds",
+    "favorites",
+    "tags",
 ];
 
 /// What the file holds now, as `State` writes it plus the fields it doesn't know; None when
@@ -470,6 +478,20 @@ mod tests {
     }
 
     #[test]
+    fn favorites_and_tags_merge_per_model() {
+        let base = json!({"favorites": ["/a"], "tags": {"/a": ["x"]}});
+        let ours = json!({"favorites": ["/a", "/b"], "tags": {"/a": ["x"], "/b": ["mine"]}});
+        let disk = json!({"favorites": ["/c"], "tags": {"/a": ["theirs"]}});
+        // a favorite added on each side stays, one removed on disk goes; tags merge model by model
+        assert_eq!(
+            merge_state_values(&base, &ours, &disk),
+            json!({"favorites": ["/b", "/c"], "tags": {"/a": ["theirs"], "/b": ["mine"]}})
+        );
+        let old: State = serde_json::from_str(r#"{"version": 2}"#).unwrap();
+        assert!(old.favorites.is_empty() && old.tags.is_empty(), "a state from before has none");
+    }
+
+    #[test]
     fn unknown_fields_survive_a_save() {
         let d = dir("future");
         let path = d.join("state.json");
@@ -495,6 +517,8 @@ mod tests {
             routers: BTreeMap::from([("r".into(), crate::router::Profile::default())]),
             news_seen: Some(1),
             feeds: Some(vec![]),
+            favorites: vec!["m".into()],
+            tags: BTreeMap::from([("m".into(), vec!["t".into()])]),
             ..State::default()
         };
         let v = serde_json::to_value(&full).unwrap();

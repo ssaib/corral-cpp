@@ -49,6 +49,7 @@ pub mod arena;
 pub mod bench;
 pub mod config;
 pub mod dashboard;
+pub mod disk;
 pub mod hf;
 pub mod hosts;
 pub mod installs;

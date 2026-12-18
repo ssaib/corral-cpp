@@ -502,6 +502,10 @@ mod installs {
             h.key(KeyCode::Char('u'));
             h.toasts().iter().any(|t| t.contains("già all'ultima release") || t.contains("controllo"))
         });
+        // the other tests that install b9999 start without it
+        for i in crate::installs::all_installs().into_iter().filter(|i| i.name.starts_with("rel-b9999-")) {
+            crate::installs::remove(&i).unwrap();
+        }
     }
 
     #[test]
