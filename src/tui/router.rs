@@ -9,7 +9,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::config::Config;
+use super::config::{ApiKeys, Config, KeyScope, keys_summary};
 use super::dashboard::{Test, quit_note, tone_color};
 use super::view::ServerView;
 use super::widgets::*;
@@ -303,10 +303,14 @@ impl Editor {
                 let p = router::entry_preset(&ctx.state, e);
                 let pname = if e.preset.is_empty() { preset::preset_name(&ctx.state, m) } else { e.preset.clone() };
                 let file = sp(fname(&e.model).to_string(), if m.is_file() { st(FG) } else { st(ERR) });
+                let rule = prof.rules.get(&e.id).cloned().unwrap_or_default();
+                let gpu = router::model_gpu(&ctx.state, &prof, &e.id).unwrap_or_default();
                 vec![
                     sp(e.id.clone(), bold(FG)),
                     file,
                     cell(pname),
+                    sp(rule_text(&rule), if rule.is_empty() { st(DIM) } else { st(SLOT) }),
+                    sp(gpu_text(&gpu.0, &gpu.1), if gpu.0.is_empty() { st(DIM) } else { st(FG) }),
                     if e.startup {
                         sp(tr!("at startup", "all'avvio"), st(OK))
                     } else {
@@ -324,13 +328,12 @@ impl Editor {
                 ]
             })
             .collect();
-        let o = router::opts(&prof);
         let (install, cmd) = match &ctx.hw.inst {
             Some(i) => {
                 let srv = installs::server(i);
                 let c =
                     router::command(&srv, &router::ini_path(&self.name), &prof, preset::cached_flags(&srv).as_deref());
-                (i.name.clone(), masked(&shell_join(&c), &[o["api_key"].as_str()]))
+                (i.name.clone(), masked(&shell_join(&c), &router::keys(&prof).all()))
             }
             None => (String::new(), "—".into()),
         };
@@ -376,6 +379,8 @@ impl Editor {
         let pname =
             if e.preset.is_empty() { preset::preset_name(&ctx.state, Path::new(&e.model)) } else { e.preset.clone() };
         let others = preset::preset_names(&ctx.state, Path::new(&e.model)).join(", ");
+        let rule = prof.rules.get(&e.id).cloned().unwrap_or_default();
+        let gpu = router::model_gpu(&ctx.state, &prof, &e.id).unwrap_or_default();
         let rows = vec![
             vec![
                 cell(trf!("edit the preset «{pname}»", "modifica il preset «{pname}»")),
@@ -404,6 +409,25 @@ impl Editor {
                     st(DIM),
                 ),
             ],
+            vec![
+                cell(if rule.pin {
+                    tr!("unpin: the router may unload it", "togli il pin: il router può scaricarlo")
+                } else {
+                    tr!("pin: loaded again whenever unloaded", "pin: ricaricato ogni volta che viene scaricato")
+                }),
+                sp(tr!("applies at once", "vale subito"), st(DIM)),
+            ],
+            vec![
+                cell(tr!("unload when idle…", "scarica se inattivo…")),
+                sp(
+                    match rule.ttl_min {
+                        Some(m) => trf!("now: after {m} min without requests", "ora: dopo {m} min senza richieste"),
+                        None => tr!("now: never (llama.cpp decides)", "ora: mai (decide llama.cpp)").into(),
+                    },
+                    st(DIM),
+                ),
+            ],
+            vec![cell(tr!("GPU…", "GPU…")), sp(trf!("now: {}", "ora: {}", gpu_text(&gpu.0, &gpu.1)), st(DIM))],
             vec![
                 cell(tr!("remove from the profile…", "togli dal profilo…")),
                 sp(tr!("the file and its presets stay", "il file e i suoi preset restano"), st(DIM)),
@@ -478,7 +502,63 @@ impl Editor {
                 prof.models[i].startup = !prof.models[i].startup;
                 self.put(ctx, prof);
             }
-            ("act", Answer::Pick(4)) => self.ask_remove(i, ctx),
+            ("act", Answer::Pick(4)) if i < prof.models.len() => {
+                let id = prof.models[i].id.clone();
+                let mut rule = prof.rules.get(&id).cloned().unwrap_or_default();
+                rule.pin = !rule.pin;
+                router::set_rule(&mut prof, &id, rule);
+                self.put_rules(ctx, prof);
+            }
+            ("act", Answer::Pick(5)) if i < prof.models.len() => {
+                let cur =
+                    prof.rules.get(&prof.models[i].id).and_then(|r| r.ttl_min).map_or(String::new(), |m| m.to_string());
+                let hint = tr!(
+                    "minutes without requests, then Corral unloads it for real (empty = never)",
+                    "minuti senza richieste, poi Corral lo scarica davvero (vuoto = mai)"
+                );
+                ctx.ask("ttl", Modal::prompt(tr!("unload when idle", "scarica se inattivo"), hint, &cur));
+            }
+            ("ttl", Answer::Text(t)) if i < prof.models.len() => {
+                let ttl = match t.trim() {
+                    "" | "0" => None,
+                    m => match m.parse::<u32>() {
+                        Ok(m) => Some(m),
+                        Err(_) => {
+                            return self
+                                .fail(ctx, trf!("«{m}» isn't a number of minutes", "«{m}» non è un numero di minuti"));
+                        }
+                    },
+                };
+                let id = prof.models[i].id.clone();
+                let rule = router::Rule { ttl_min: ttl, ..prof.rules.get(&id).cloned().unwrap_or_default() };
+                router::set_rule(&mut prof, &id, rule);
+                self.put_rules(ctx, prof);
+            }
+            ("act", Answer::Pick(6)) if i < prof.models.len() => self.ask_gpu(i, ctx),
+            ("gpu", Answer::Pick(k)) if i < prof.models.len() => {
+                let n = ctx.hw.devs.len();
+                match *k {
+                    k if k < n => {
+                        let dev = ctx.hw.devs[k].name.clone();
+                        self.set_gpu(ctx, &prof, i, &dev, "");
+                    }
+                    k if k == n => self.set_gpu(ctx, &prof, i, "", ""),
+                    _ => {
+                        let (dev, ts) = router::model_gpu(&ctx.state, &prof, &prof.models[i].id).unwrap_or_default();
+                        let hint = tr!(
+                            "devices separated by commas, then the split: e.g. CUDA0,CUDA1 3,1",
+                            "dispositivi separati da virgola, poi la ripartizione: es. CUDA0,CUDA1 3,1"
+                        );
+                        ctx.ask("gpus", Modal::prompt("GPU", hint, format!("{dev} {ts}").trim()));
+                    }
+                }
+            }
+            ("gpus", Answer::Text(t)) if i < prof.models.len() => {
+                let mut words = t.split_whitespace();
+                let (dev, ts) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                self.set_gpu(ctx, &prof, i, dev, ts);
+            }
+            ("act", Answer::Pick(7)) => self.ask_remove(i, ctx),
             ("remove", Answer::Yes) if i < prof.models.len() => {
                 let gone = prof.models.remove(i);
                 self.put(ctx, prof);
@@ -502,6 +582,69 @@ impl Editor {
             _ => {}
         }
         Act::None
+    }
+
+    fn fail(&mut self, ctx: &mut Ctx, e: String) -> Act {
+        ctx.error(e);
+        Act::None
+    }
+
+    /// Store changed rules: a running router's supervisor takes them at once, no restart.
+    fn put_rules(&mut self, ctx: &mut Ctx, p: Profile) {
+        ctx.state.routers.insert(self.name.clone(), p);
+        ctx.save();
+        self.shown = None;
+        crate::fleet::apply_rules(&mut ctx.servers, &ctx.state);
+    }
+
+    fn ask_gpu(&mut self, i: usize, ctx: &mut Ctx) {
+        let prof = self.prof(ctx);
+        let Some(e) = prof.models.get(i) else { return };
+        let (cur, _) = router::model_gpu(&ctx.state, &prof, &e.id).unwrap_or_default();
+        let devs = &ctx.hw.devs;
+        let mut rows: Vec<_> = devs
+            .iter()
+            .map(|d| {
+                let free = trf!("{} · {}/{} MiB free", "{} · {}/{} MiB liberi", d.desc, d.free, d.total);
+                vec![cell(d.name.clone()), sp(free, st(DIM))]
+            })
+            .collect();
+        rows.push(vec![cell("auto"), sp(tr!("llama.cpp decides", "decide llama.cpp"), st(DIM))]);
+        let several = tr!(
+            "several, with their split (e.g. CUDA0,CUDA1 3,1)",
+            "più GPU, con la ripartizione (es. CUDA0,CUDA1 3,1)"
+        );
+        rows.push(vec![cell("…"), sp(several, st(DIM))]);
+        let sel = match cur.as_str() {
+            "" => devs.len(),
+            c => devs.iter().position(|d| d.name == c).unwrap_or(devs.len() + 1),
+        };
+        let head = [tr!("device", "dispositivo"), tr!("memory", "memoria")];
+        ctx.ask("gpu", Modal::choose(&trf!("GPU of {}", "GPU di {}", e.id), &head, rows, sel));
+    }
+
+    /// Put entry `i` on `device` with split `ts`: written into the preset it runs with, taken at
+    /// the router's next start.
+    fn set_gpu(&mut self, ctx: &mut Ctx, prof: &Profile, i: usize, device: &str, ts: &str) {
+        let id = prof.models[i].id.clone();
+        match router::set_model_gpu(&mut ctx.state, prof, &id, device, ts) {
+            Ok(name) => {
+                ctx.save();
+                self.shown = None;
+                self.changed |= running(ctx, &self.name).is_some();
+                let shared = preset::profiles_using(&ctx.state, Path::new(&prof.models[i].model), &name).len() > 1;
+                let msg = if shared {
+                    trf!(
+                        "GPU written into preset «{name}», shared with other profiles",
+                        "GPU scritta nel preset «{name}», condiviso con altri profili"
+                    )
+                } else {
+                    trf!("GPU written into preset «{name}»", "GPU scritta nel preset «{name}»")
+                };
+                ctx.toast(msg, OK);
+            }
+            Err(e) => ctx.error(e),
+        }
     }
 
     fn set_opt(&mut self, ctx: &mut Ctx, v: &str) {
@@ -666,6 +809,8 @@ impl Screen for Editor {
             "id",
             "file",
             "preset",
+            tr!("rules", "regole"),
+            "GPU",
             tr!("loads", "carica"),
             tr!("use", "uso"),
             tr!("context", "contesto"),
@@ -682,7 +827,7 @@ impl Screen for Editor {
             .map(|fl| {
                 let v = &o[fl.key];
                 let shown = match (fl.key, v.is_empty()) {
-                    ("api_key", false) => "••••••".into(),
+                    ("api_key", _) => keys_summary(v),
                     (_, true) => "—".into(),
                     _ => v.clone(),
                 };
@@ -709,8 +854,8 @@ impl Screen for Editor {
         } else {
             sp(
                 tr!(
-                    "p: the model's parameters in the preset editor · i: the INI file llama-server gets",
-                    "p: i parametri del modello nell'editor dei preset · i: il file INI che riceve llama-server"
+                    "enter: pin, unload when idle, GPU · p: the model's preset · i: the INI file llama-server gets",
+                    "invio: pin, scarica se inattivo, GPU · p: il preset del modello · i: il file INI per llama-server"
                 ),
                 st(DIM),
             )
@@ -751,6 +896,10 @@ impl Screen for Editor {
         }
         if mouse || self.on_opts {
             match self.opts.on(ev) {
+                Some(Opt::Open(_)) if OPTS[self.opts.list.sel].key == "api_key" => {
+                    self.on_opts = true;
+                    return Act::Push(Box::new(ApiKeys::new(KeyScope::Profile(self.name.clone()))));
+                }
                 Some(Opt::Open(_)) => {
                     self.on_opts = true;
                     self.edit_opt(ctx);
@@ -803,6 +952,27 @@ impl Screen for Editor {
             ctx.refresh_devices(); // the free VRAM it shows, with the servers running now (B19)
         }
         Act::None
+    }
+}
+
+/// A model's rules in a cell: "pin", "15 min", "pin · 15 min", "—".
+fn rule_text(r: &router::Rule) -> String {
+    let mut parts = vec![];
+    if r.pin {
+        parts.push("pin".to_string());
+    }
+    if let Some(m) = r.ttl_min {
+        parts.push(format!("{m} min"));
+    }
+    if parts.is_empty() { "—".into() } else { parts.join(" · ") }
+}
+
+/// A model's GPUs in a cell: "auto", "CUDA1", "CUDA0,CUDA1 3,1".
+fn gpu_text(device: &str, ts: &str) -> String {
+    match (device, ts) {
+        ("", _) => "auto".into(),
+        (d, "") => d.into(),
+        (d, t) => format!("{d} {t}"),
     }
 }
 
@@ -878,9 +1048,10 @@ impl RouterLive {
 
     fn toggle(&mut self, id: String, unload: bool, ctx: &Ctx) {
         let Some(s) = self.view.server(ctx) else { return };
-        let (base, api_key) = (s.base.clone(), s.api_key.clone());
+        // through the router's supervisor: an unload asked here is no eviction, a pin doesn't undo it
+        let control = s.control();
         self.job = Some(Task::once(move || {
-            let r = if unload { router::unload(&base, &api_key, &id) } else { router::load(&base, &api_key, &id) };
+            let r = if unload { control.unload(&id) } else { control.load(&id) };
             r.map(|()| {
                 let done =
                     if unload { tr!("unloaded", "scaricato") } else { tr!("loading started", "caricamento avviato") };
@@ -1030,6 +1201,9 @@ impl Screen for RouterLive {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if matches!(key(ev), Some(KeyCode::Char('[' | ']'))) {
+            return Act::Pass; // the app's: the previous / next server's dashboard
+        }
         let Some(i) = self.view.idx(ctx) else { return Act::Pop };
         let rows = self.rows(ctx, &ctx.servers[i]);
         let cur = rows.get(self.list.sel).cloned();
@@ -1115,5 +1289,71 @@ impl Screen for RouterLive {
             None => {}
         }
         self.view.tick(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+
+    use super::*;
+    use crate::tui::models::kit::Kit;
+    use crate::tui::tests::ctx;
+
+    #[test]
+    fn the_router_dashboard_leaves_the_server_keys_to_the_app() {
+        let mut c = ctx();
+        let mut live = RouterLive::attach(424242);
+        for k in ['[', ']'] {
+            let ev = Ev::Key(KeyEvent::new(KeyCode::Char(k), KeyModifiers::NONE));
+            assert!(matches!(live.on(&ev, &mut c), Act::Pass), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_profile_shows_and_edits_its_models_rules_and_keys() {
+        let m = crate::hub::models_dir().join("test__rules").join("Ruled-Q4_K_M.gguf");
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(&m, b"GGUF ruled").unwrap();
+        let mut c = ctx();
+        let entry = Entry { id: "ruled".into(), model: ps(&m), preset: String::new(), startup: false };
+        c.state.routers.insert("regole".into(), Profile { models: vec![entry], ..Profile::default() });
+        let mut h = Kit::new(Box::new(Editor::new("regole")), c);
+        let rule = |h: &Kit| h.app.ctx.state.routers["regole"].rules.get("ruled").cloned().unwrap_or_default();
+        let open = |h: &mut Kit| {
+            h.key(KeyCode::Home).key(KeyCode::Enter);
+            assert!(h.modal_open(), "{}", h.draw());
+        };
+        open(&mut h);
+        h.typed("5"); // pin
+        assert!(rule(&h).pin);
+        open(&mut h);
+        h.typed("6").typed("15").key(KeyCode::Enter); // unloaded after 15 idle minutes
+        assert_eq!(rule(&h), router::Rule { pin: true, ttl_min: Some(15) });
+        open(&mut h);
+        h.typed("6").ctrl('u').typed("tanti").key(KeyCode::Enter);
+        assert!(h.toasts().iter().any(|t| t.contains("non è un numero di minuti")), "{:?}", h.toasts());
+        open(&mut h);
+        h.typed("7").typed("1"); // its GPU: the first one
+        let prof = h.app.ctx.state.routers["regole"].clone();
+        assert_eq!(router::model_gpu(&h.app.ctx.state, &prof, "ruled"), Some(("Vulkan0".into(), String::new())));
+        let screen = h.draw();
+        assert!(screen.contains("pin · 15 min") && screen.contains("Vulkan0"), "{screen}");
+        open(&mut h);
+        h.typed("7").typed("3").ctrl('u').typed("Vulkan0,Vulkan1 3,1").key(KeyCode::Enter); // several
+        let prof = h.app.ctx.state.routers["regole"].clone();
+        assert_eq!(router::model_gpu(&h.app.ctx.state, &prof, "ruled").unwrap().1, "3,1");
+        open(&mut h);
+        h.typed("5"); // unpinned: the rule keeps its ttl
+        assert_eq!(rule(&h), router::Rule { pin: false, ttl_min: Some(15) });
+        // the router's keys: from its options
+        h.key(KeyCode::Tab).select("API key (generale").key(KeyCode::Enter);
+        assert_eq!(h.title(), "API key · profilo regole", "{}", h.draw());
+        h.key(KeyCode::Char('n')).typed("open-webui").key(KeyCode::Enter);
+        let keys = router::keys(&h.app.ctx.state.routers["regole"]);
+        assert_eq!(keys.clients[0].0, "open-webui");
+        h.key(KeyCode::Esc);
+        assert!(h.draw().contains("1 client"), "{}", h.draw());
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
     }
 }

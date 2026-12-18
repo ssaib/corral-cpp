@@ -221,6 +221,7 @@ pub struct Export {
     server: Option<u64>,
     fmt: usize,
     texts: Vec<(String, String, String)>, // per format: file, where it goes, text
+    lacking: Vec<bool>,                   // per format: the server wants a key and its client has none
     ids: Vec<String>,
     view: ScrollView, // the config shown: a document, opened at its top
     tabs: Zones<usize>,
@@ -247,6 +248,7 @@ impl Export {
             server,
             fmt: 0,
             texts: vec![],
+            lacking: vec![],
             ids: vec![],
             view: Self::document(),
             tabs: Zones::default(),
@@ -295,6 +297,7 @@ impl Export {
         let t = self.target(ctx);
         self.ids = t.models.iter().map(|m| m.id.clone()).collect();
         self.texts = (0..FORMATS.len()).map(|i| agent::render(i, &t)).collect();
+        self.lacking = (0..FORMATS.len()).map(|i| t.lacks_key(i)).collect();
     }
 
     fn test(&mut self, ctx: &mut Ctx) {
@@ -374,11 +377,12 @@ impl Screen for Export {
         let (file, place, text) = &self.texts[self.fmt];
         // the API key (the profile's, or the one the running router got) never shows; c copies it
         let here = ctx.state.routers.get(&self.name).filter(|_| self.server.is_none());
-        let profile_key = here.map(|p| router::opts(p)["api_key"].clone());
-        let live_key = self.live(ctx).map(|s| s.api_key.clone());
+        let mut secrets: Vec<String> =
+            here.map(|p| router::keys(p).all().into_iter().map(String::from).collect()).unwrap_or_default();
+        secrets.extend(self.live(ctx).map(|s| s.api_key.clone()));
         let mut shown = text.clone();
-        for key in [profile_key, live_key].into_iter().flatten().filter(|k| !k.is_empty()) {
-            shown = shown.replace(&key, "•••");
+        for key in secrets.iter().filter(|k| !k.is_empty()) {
+            shown = shown.replace(key, "•••");
         }
         let lines: Vec<Line> = shown.lines().map(|l| Line::from(sp(l.to_string(), st(FG)))).collect();
         let blk = panel(file, SLOT);
@@ -392,7 +396,19 @@ impl Screen for Export {
         } else {
             tr!("router not started", "router non avviato")
         };
-        f.render_widget(Paragraph::new(sp(trf!("where: {place} · {live}", "dove: {place} · {live}"), st(DIM))), hint);
+        let note = if self.lacking.get(self.fmt).copied().unwrap_or(false) {
+            let client = agent::CLIENTS[self.fmt][0];
+            sp(
+                trf!(
+                    "⚠ no key for this client: add one named «{client}» (or a general one) in the profile's API keys",
+                    "⚠ nessuna chiave per questo client: aggiungine una di nome «{client}» (o una generale) nelle API key del profilo"
+                ),
+                st(WARN),
+            )
+        } else {
+            sp(trf!("where: {place} · {live}", "dove: {place} · {live}"), st(DIM))
+        };
+        f.render_widget(Paragraph::new(note), hint);
         if !tests.is_empty() {
             let blk = panel(tr!("models' test", "prova dei modelli"), CYAN);
             f.render_widget(Paragraph::new(tests).wrap(Wrap { trim: true }).block(blk), tests_area);
@@ -460,5 +476,22 @@ mod tests {
             h.key(KeyCode::Tab);
         }
         assert!(h.draw().contains("opencode.json"), "back to the first one");
+    }
+
+    #[test]
+    fn an_export_says_when_its_client_has_no_key() {
+        let mut c = ctx();
+        let mut prof = router::Profile::default();
+        let mut keys = preset::Keys::default();
+        let own = keys.add("opencode").unwrap();
+        router::set_keys(&mut prof, &keys);
+        c.state.routers.insert("chiavi".into(), prof);
+        let mut h = Harness::new(Box::new(Export::new(&c, "chiavi")), c);
+        let screen = h.draw();
+        assert!(!screen.contains("nessuna chiave per questo client"), "OpenCode has its own: {screen}");
+        assert!(!screen.contains(&own), "{screen}");
+        h.key(KeyCode::Tab); // Qwen Code: none of its own, no general one
+        let screen = h.draw();
+        assert!(screen.contains("nessuna chiave per questo client") && screen.contains("«qwen-code»"), "{screen}");
     }
 }

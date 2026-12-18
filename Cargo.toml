@@ -19,7 +19,7 @@ ureq = { version = "2.12", features = ["json"] }
 libc = "0.2"
 
 # already in the tree through other crates: process identity (creation time) and trees by pid,
-# memory per process, which process listens on a port
+# memory per process, which process listens on a port, the system's random generator (API keys)
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -27,6 +27,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_Security_Cryptography",
 ] }
 
 [profile.release]
