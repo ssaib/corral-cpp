@@ -56,20 +56,17 @@ impl Agents {
         let role = &r.roles[w.picks.len()];
         let sug = agent::suggest(role, &w.models);
         w.order = sug.iter().map(|s| s.0).collect();
-        let rows = sug
+        let items: Vec<Choice> = sug
             .iter()
             .map(|&(i, good)| {
                 let p = &w.models[i];
-                vec![
-                    cell(fname(&ps(p)).to_string()),
-                    sp(size(preset::model_size(p)), st(DIM)),
-                    if good { sp(tr!("● a good fit", "● adatto"), st(OK)) } else { cell("") },
-                ]
+                let note = if good { sp(tr!("● a good fit", "● adatto"), st(OK)) } else { cell("") };
+                (p.clone(), preset::model_size(p), note)
             })
             .collect();
         let step = w.picks.len() + 1;
         let title = format!("{} · {} ({step}/{}): {}", pick(r.name), role.id, r.roles.len(), pick(role.what));
-        ctx.ask("role", Modal::choose(&title, &[tr!("model", "modello"), tr!("size", "dimensione"), ""], rows, 0));
+        ctx.ask("role", model_picker(&title, "", &items, 0));
     }
 
     fn picked(&mut self, k: usize, ctx: &mut Ctx) -> Act {
@@ -225,11 +222,10 @@ pub struct Export {
     fmt: usize,
     texts: Vec<(String, String, String)>, // per format: file, where it goes, text
     ids: Vec<String>,
-    scroll: u16,
+    view: ScrollView, // the config shown: a document, opened at its top
     tabs: Zones<usize>,
     results: Vec<Option<Result<String, String>>>,
     task: Option<Task<(usize, Result<String, String>)>>,
-    view: Rect,
 }
 
 impl Export {
@@ -252,14 +248,27 @@ impl Export {
             fmt: 0,
             texts: vec![],
             ids: vec![],
-            scroll: 0,
+            view: Self::document(),
             tabs: Zones::default(),
             results: vec![],
             task: None,
-            view: Rect::default(),
         };
         s.rebuild(ctx);
         s
+    }
+
+    fn document() -> ScrollView {
+        let mut v = ScrollView::default().at_top();
+        v.filterable = false;
+        v
+    }
+
+    fn format(&mut self, i: usize) {
+        (self.fmt, self.view) = (i, Self::document());
+    }
+
+    fn lines(&self) -> usize {
+        self.texts[self.fmt].2.lines().count()
     }
 
     /// The running router the configs are for.
@@ -372,11 +381,12 @@ impl Screen for Export {
             shown = shown.replace(&key, "•••");
         }
         let lines: Vec<Line> = shown.lines().map(|l| Line::from(sp(l.to_string(), st(FG)))).collect();
-        let max = (lines.len() as u16).saturating_sub(body.height.saturating_sub(2));
-        self.scroll = self.scroll.min(max);
-        self.view = body;
-        let p = Paragraph::new(lines).scroll((self.scroll, 0)).block(panel(file, SLOT));
-        f.render_widget(p, body);
+        let blk = panel(file, SLOT);
+        let inner = blk.inner(body);
+        let range = self.view.range(body, inner, lines.len());
+        f.render_widget(blk, body);
+        f.render_widget(Paragraph::new(lines[range].to_vec()), inner);
+        self.view.scrollbar(f, inner, lines.len());
         let live = if self.live(ctx).is_some() {
             tr!("router running", "router attivo")
         } else {
@@ -393,25 +403,15 @@ impl Screen for Export {
         if let Some(p) = click(ev)
             && let Some(i) = self.tabs.at(p)
         {
-            (self.fmt, self.scroll) = (i, 0);
+            self.format(i);
             return Act::None;
         }
-        if let Some((d, p)) = wheel(ev)
-            && self.view.contains(p)
-        {
-            self.scroll = self.scroll.saturating_add_signed(d as i16 * 3);
-            return Act::None;
+        if !matches!(key(ev), Some(KeyCode::Char(' '))) && self.view.on(ev, self.lines(), ctx) {
+            return Act::None; // (space would only "pause" a text that doesn't move)
         }
-        let page = self.view.height.saturating_sub(2).max(1);
         match key(ev) {
-            Some(KeyCode::Tab | KeyCode::Right) => (self.fmt, self.scroll) = ((self.fmt + 1) % FORMATS.len(), 0),
-            Some(KeyCode::BackTab | KeyCode::Left) => {
-                (self.fmt, self.scroll) = ((self.fmt + FORMATS.len() - 1) % FORMATS.len(), 0)
-            }
-            Some(KeyCode::Down) => self.scroll = self.scroll.saturating_add(1),
-            Some(KeyCode::Up) => self.scroll = self.scroll.saturating_sub(1),
-            Some(KeyCode::PageDown) => self.scroll = self.scroll.saturating_add(page),
-            Some(KeyCode::PageUp) => self.scroll = self.scroll.saturating_sub(page),
+            Some(KeyCode::Tab | KeyCode::Right) => self.format((self.fmt + 1) % FORMATS.len()),
+            Some(KeyCode::BackTab | KeyCode::Left) => self.format((self.fmt + FORMATS.len() - 1) % FORMATS.len()),
             Some(KeyCode::Char('c')) => {
                 let text = self.texts[self.fmt].2.clone();
                 copy(ctx, &text);

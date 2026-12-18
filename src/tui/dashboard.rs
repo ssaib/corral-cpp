@@ -1,7 +1,7 @@
 //! The dashboard of a running llama-server: startup steps, slots, speeds, live metrics, a
 //! filterable coloured log and a test prompt. `Dashboard` (see `crate::dashboard`) is what the
-//! server is doing; here it's drawn. `Live` is the screen of one `server::Server`, `Servers` lists
-//! the running ones.
+//! server is doing; here it's drawn: a two-line summary over the log, or every panel (d). `Live`
+//! is the screen of one `server::Server` (a `ServerView`), `Servers` lists the running ones.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -9,13 +9,14 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::widgets::{Hit, List, Modal, bar, block, key, panel, wheel, wrapped};
+use super::view::ServerView;
+use super::widgets::{Hit, List, Modal, ScrollView, animate, bar, block, hms, key, panel, wrapped};
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
 use crate::common::*;
 use crate::dashboard::{Dashboard, LogLine, STEPS, Tone};
@@ -27,6 +28,7 @@ const SIDE_W: u16 = 34;
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn spin() -> char {
+    animate();
     ['◐', '◓', '◑', '◒'][(START.elapsed().as_millis() / 166 % 4) as usize]
 }
 
@@ -278,7 +280,7 @@ impl Dashboard {
         for (k, v) in &info.settings {
             kv(&mut t, k, v, st(FG));
         }
-        kv(&mut t, "uptime", &format!("{:02}:{:02}:{:02}", up / 3600, up % 3600 / 60, up % 60), st(FG));
+        kv(&mut t, "uptime", &hms(up), st(FG));
         sec(&mut t, tr!("state", "stato"));
         let spinning = self.exit_code.is_none() && self.url.is_none();
         let status = if spinning { format!("{} {}", spin(), self.status) } else { self.status.clone() };
@@ -295,7 +297,7 @@ impl Dashboard {
     }
 
     /// The line on top: how the server is, which one, where it answers; its counters on the right.
-    fn status_line(&self, w: u16) -> Line<'static> {
+    fn status_line(&self, w: u16, note: Option<Span<'static>>) -> Line<'static> {
         let (word, tone) = self.state();
         let color = tone_color(tone);
         let loading = self.exit_code.is_none() && self.url.is_none();
@@ -306,6 +308,7 @@ impl Dashboard {
             sp(self.info.alias.clone(), bold(WOOL)),
             sp(self.on_host(), bold(CYAN)),
         ];
+        left.extend(note);
         let address = self.url.clone().unwrap_or_else(|| self.info.endpoint.clone());
         if !address.is_empty() {
             left.push(sp(format!("   {address}"), st(DIM)));
@@ -323,7 +326,7 @@ impl Dashboard {
             right.push(sp(self.errors.to_string(), bold(ERR)));
         }
         right.push(sp("   uptime ", st(DIM)));
-        right.push(sp(format!("{:02}:{:02}:{:02}", up / 3600, up % 3600 / 60, up % 60), st(FG)));
+        right.push(sp(hms(up), st(FG)));
         let used: usize = left.iter().chain(&right).map(|s| len(&s.content)).sum();
         if used < w as usize {
             left.push(sp(" ".repeat(w as usize - used), st(FG)));
@@ -337,123 +340,160 @@ impl Dashboard {
         if self.info.host.is_empty() { String::new() } else { trf!(" on {}", " su {}", self.info.host) }
     }
 
-    /// Log view input shared by the dashboards: wheel over `area` (the log panel), PgUp/PgDn,
-    /// Home/End, p, f and the answer to the "search" prompt (the screen opens it on '/').
-    /// true = handled.
-    pub(crate) fn log_event(&mut self, ev: &Ev, area: Rect) -> bool {
-        let page = area.height.saturating_sub(2).max(1) as i32;
-        if let Some((d, p)) = wheel(ev) {
-            if area.contains(p) {
-                self.scroll(-d * 3);
-            }
-            return area.contains(p);
+    /// The compact view: what the panels say, in three lines (d shows them all).
+    fn summary(&self) -> Vec<Line<'static>> {
+        let (info, m) = (&self.info, &self.m);
+        let k = |s: &str| sp(format!("{s:<10}"), st(DIM));
+        let mut model = vec![k(tr!("model", "modello")), sp(fname(&info.model).to_string(), bold(FG))];
+        if !info.mmproj.is_empty() {
+            model.push(sp(format!(" + {}", fname(&info.mmproj)), st(FG)));
         }
-        if let Ev::Answer("search", Answer::Text(t)) = ev {
-            self.search = t.to_lowercase();
-            self.scroll = 0;
-            return true;
-        }
-        match key(ev) {
-            Some(KeyCode::PageUp) => self.scroll(page),
-            Some(KeyCode::PageDown) => self.scroll(-page),
-            Some(KeyCode::Home) => self.scroll(i32::MAX / 2),
-            Some(KeyCode::End) => self.follow(),
-            Some(KeyCode::Char('p')) => {
-                if self.paused {
-                    self.follow()
-                } else {
-                    self.paused = true
-                }
+        let version = info.version.split(" ·").next().unwrap_or("");
+        model.push(sp(format!("  ·  {} · {} · {version}", info.install, info.backend), st(DIM)));
+        let params: Vec<String> = info.settings.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        let params = Line::from(vec![k(tr!("parameters", "parametri")), sp(params.join(" · "), st(FG))]);
+        let never_ready = self.url.is_none() && m.health != "ok";
+        let third = if never_ready {
+            // still loading, or it never got there
+            let step = STEPS.get(self.done).map_or("", |s| pick(s.0));
+            let frac = self.done as f64 / STEPS.len() as f64;
+            let mut l = vec![k(tr!("startup", "avvio"))];
+            if self.exit_code.is_none() {
+                l.push(sp(format!("{} {step}  ", spin()), bold(WARN)));
+                l.extend(bar(frac, 16, LOAD));
+                l.push(sp(format!(" {}/{}", self.done, STEPS.len()), st(FG)));
+            } else {
+                l.push(sp(trf!("✖ failed: {step}", "✖ fallito: {step}"), bold(ERR)));
             }
-            Some(KeyCode::Char('f')) => {
-                self.only_warn = !self.only_warn;
-                self.scroll = 0;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    pub(crate) fn log_panel(&self, area: Rect) -> Paragraph<'static> {
-        let n = (area.height as usize).saturating_sub(2).max(1);
-        let shown: Vec<&LogLine> = self.lines.iter().filter(|l| self.shown(l)).collect();
-        let back = self.scroll.min(shown.len().saturating_sub(n));
-        let skip = shown.len().saturating_sub(n + back);
-        let lines: Vec<Line> = shown.iter().skip(skip).take(n).map(|l| log_line(l)).collect();
-        let rel = self.log_path.strip_prefix(&*BASE).unwrap_or(&self.log_path).display().to_string();
-        let empty = if self.lines.is_empty() {
-            "—"
+            Line::from(l)
         } else {
-            tr!("no lines match the filter", "nessuna riga corrisponde al filtro")
+            let busy = self.busy.len().max(m.slots.iter().filter(|s| s.busy).count());
+            let slots = self.n_slots.max(m.slots.len());
+            let mut l = vec![k("slot")];
+            l.extend(bar(busy as f64 / slots.max(1) as f64, 8, SLOT));
+            l.push(sp(format!(" {busy}/{slots}"), st(FG)));
+            let live = spark(&self.live);
+            let tail: String = live.chars().skip(live.chars().count().saturating_sub(12)).collect();
+            let now = self.live.back().copied().unwrap_or(0.0);
+            l.push(sp("  ·  gen ", st(DIM)));
+            l.push(sp(tail, st(SLOT)));
+            l.push(sp(format!(" {now:.1} tok/s"), bold(SLOT)));
+            if self.requests > 0 {
+                let last = trf!(
+                    "  ·  last pp {:.0} · tg {:.1}",
+                    "  ·  ultima pp {:.0} · tg {:.1}",
+                    self.last_pp,
+                    self.last_tg
+                );
+                l.push(sp(last, st(FG)));
+            }
+            let queued = m.prom.get("requests_deferred").copied().unwrap_or(0.0);
+            if queued > 0.0 {
+                l.push(sp(trf!("  ·  {queued:.0} queued", "  ·  {queued:.0} in coda"), bold(WARN)));
+            }
+            if let Some(v) = m.vram {
+                l.push(sp(format!("  ·  VRAM {v} MiB"), st(LOAD)));
+            } else if let Some(g) = m.gpus.first() {
+                l.push(sp(format!("  ·  GPU {}/{} MiB", g.used, g.total), st(LOAD)));
+            }
+            if self.warns > 0 {
+                l.push(sp(format!("  ·  ⚠ {}", self.warns), st(WARN)));
+            }
+            Line::from(l)
         };
-        let body = if lines.is_empty() { vec![Line::from(sp(empty, st(DIM)))] } else { lines };
-        let mut tags = String::new();
-        if self.only_warn {
-            tags += tr!("· warnings/errors only ", "· solo warning/errori ");
-        }
-        if !self.search.is_empty() {
-            tags += &format!("· “{}” ", self.search);
-        }
-        if self.paused {
-            tags += tr!("· ‖ paused ", "· ‖ pausa ");
-        }
-        if back > 0 {
-            tags += &trf!("· ↑ {back} lines ", "· ↑ {back} righe ");
-        }
-        let held = back > 0 || self.paused;
-        // what the colour of a line's source means, on the right of the border
-        let mut legend = vec![];
-        let labels = [
-            (SRV, "server"),
-            (SLOT, tr!("requests", "richieste")),
-            (LOAD, tr!("model", "modello")),
-            (SIDE, tr!("other", "altro")),
-        ];
-        for (color, label) in labels {
-            legend.push(sp(" ■ ", st(color)));
-            legend.push(sp(label, st(DIM)));
-        }
-        legend.push(sp(" ", st(DIM)));
-        let title = trf!(" server log · {rel} {tags}", " log del server · {rel} {tags}");
-        let mut blk = block(title.clone(), bold(FG), if held { CYAN } else { DIM });
-        let legend = Line::from(legend);
-        let room = (area.width as usize).saturating_sub(len(&title) + 4); // corners and a gap
-        if legend.width() <= room {
-            blk = blk.title(legend.right_aligned());
-        }
-        Paragraph::new(body).block(blk)
+        vec![Line::from(model), params, third]
     }
 
-    /// Draw into `area`; returns the log panel's rect (for wheel scrolling) and, with `split`,
-    /// the rect beside it (for the test prompt).
-    pub fn render(&self, f: &mut Frame, area: Rect, split: bool) -> (Rect, Rect) {
-        let side = self.sidebar();
+    /// Draw into `area` (with `details`, every panel; else the summary) and the log through `log`;
+    /// with `split`, returns the rect beside the log (for the test prompt).
+    pub(crate) fn render(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        view: (bool, bool, Option<Span<'static>>),
+        log: &mut ScrollView,
+    ) -> Rect {
+        let (split, details, note) = view;
+        let [status, body, log_area] = if details {
+            let body_h = self.sidebar().len() as u16 + 3; // + the blank row above
+            Layout::vertical([Constraint::Length(1), Constraint::Length(body_h), Constraint::Min(5)]).areas(area)
+        } else {
+            Layout::vertical([Constraint::Length(1), Constraint::Length(3), Constraint::Min(3)]).areas(area)
+        };
+        f.render_widget(Paragraph::new(self.status_line(status.width, note)), status);
+        if details {
+            let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
+            self.panels(f, body);
+        } else {
+            f.render_widget(Paragraph::new(self.summary()), body);
+        }
+        let [log_area, extra] = if split {
+            Layout::horizontal([Constraint::Fill(1); 2]).areas(log_area)
+        } else {
+            [log_area, Rect::default()]
+        };
+        log_panel(f, log_area, self, log);
+        extra
+    }
+
+    /// Every panel: the server on the left; startup, slots, speed and live metrics on the right.
+    fn panels(&self, f: &mut Frame, body: Rect) {
         let live = self.live_lines();
-        let body_h = side.len() as u16 + 2;
-        let [status, _, body, log] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(body_h),
-            Constraint::Min(5),
-        ])
-        .areas(area);
         let [left, right] = Layout::horizontal([Constraint::Length(SIDE_W), Constraint::Fill(1)]).areas(body);
         let bottom_h = live.len().max(3) as u16 + 2;
         let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Length(bottom_h)]).areas(right);
         let [start, slots] = Layout::horizontal([Constraint::Fill(1); 2]).areas(top);
         let [thr, met] = Layout::horizontal([Constraint::Fill(1); 2]).areas(bottom);
-        let [log, extra] =
-            if split { Layout::horizontal([Constraint::Fill(1); 2]).areas(log) } else { [log, Rect::default()] };
-        f.render_widget(Paragraph::new(self.status_line(status.width)), status);
-        f.render_widget(Paragraph::new(side).block(panel("server", FG)), left);
+        f.render_widget(Paragraph::new(self.sidebar()).block(panel("server", FG)), left);
         f.render_widget(self.startup(), start);
         f.render_widget(self.slots(), slots);
         f.render_widget(self.throughput(), thr);
         let border = if self.m.prom.is_empty() { DIM } else { CYAN };
         f.render_widget(Paragraph::new(live).block(block(" live · /metrics /slots ".into(), bold(CYAN), border)), met);
-        f.render_widget(self.log_panel(log), log);
-        (log, extra)
     }
+}
+
+/// A server's log in `area`: the lines that pass the dashboard's filters, where `view` is.
+pub(crate) fn log_panel(f: &mut Frame, area: Rect, d: &Dashboard, view: &mut ScrollView) {
+    let shown: Vec<&LogLine> = d.lines.iter().filter(|l| d.shown(l)).collect();
+    let inner = Rect {
+        x: area.x + 2,
+        y: area.y + 1,
+        width: area.width.saturating_sub(4),
+        height: area.height.saturating_sub(2),
+    };
+    let range = view.range(area, inner, shown.len());
+    let lines: Vec<Line> = shown[range].iter().map(|l| log_line(l)).collect();
+    let rel = d.log_path.strip_prefix(&*BASE).unwrap_or(&d.log_path).display().to_string();
+    let empty =
+        if d.lines.is_empty() { "—" } else { tr!("no lines match the filter", "nessuna riga corrisponde al filtro") };
+    let body = if lines.is_empty() { vec![Line::from(sp(empty, st(DIM)))] } else { lines };
+    let mut tags = String::new();
+    if d.only_warn {
+        tags += tr!("· warnings/errors only ", "· solo warning/errori ");
+    }
+    tags += &view.tags(shown.len());
+    // what the colour of a line's source means, on the right of the border
+    let mut legend = vec![];
+    let labels = [
+        (SRV, "server"),
+        (SLOT, tr!("requests", "richieste")),
+        (LOAD, tr!("model", "modello")),
+        (SIDE, tr!("other", "altro")),
+    ];
+    for (color, label) in labels {
+        legend.push(sp(" ■ ", st(color)));
+        legend.push(sp(label, st(DIM)));
+    }
+    legend.push(sp(" ", st(DIM)));
+    let title = trf!(" server log · {rel} {tags}", " log del server · {rel} {tags}");
+    let mut blk = block(title.clone(), bold(FG), if view.held() { CYAN } else { DIM });
+    let legend = Line::from(legend);
+    let room = (area.width as usize).saturating_sub(len(&title) + 4); // corners and a gap
+    if legend.width() <= room {
+        blk = blk.title(legend.right_aligned());
+    }
+    f.render_widget(Paragraph::new(body).block(blk), area);
 }
 
 // -- the screen of one server ----------------------------------------------------------------
@@ -518,13 +558,11 @@ impl Test {
     }
 }
 
-/// One server's dashboard. s / Ctrl+C = graceful stop (twice = kill); b = back, the server keeps
-/// running; Esc asks, stops and goes back; once it's down Esc goes back, m to the menu.
+/// One server's dashboard (see `ServerView` for the keys it shares with the router's); d shows
+/// every panel or the summary.
 pub struct Live {
-    id: u64,     // the server's Server::id
-    leave: bool, // go back as soon as the server is down
-    log_area: Rect,
-    test: Option<Test>,
+    view: ServerView,
+    details: bool,
 }
 
 impl Live {
@@ -532,29 +570,14 @@ impl Live {
     /// `ctx.servers`.
     pub fn start(ctx: &mut Ctx, launch: &Launch, rpc: Vec<RpcLink>) -> Result<Self, String> {
         let s = Server::start(launch, rpc)?;
-        let id = s.id;
+        let live = Self::of(&s);
         ctx.servers.push(s);
-        Ok(Self::attach(id))
+        Ok(live)
     }
 
-    /// The dashboard of a server already in `ctx.servers` (by `Server::id`).
-    pub fn attach(id: u64) -> Self {
-        Self { id, leave: false, log_area: Rect::default(), test: None }
+    pub fn of(s: &Server) -> Self {
+        Self { view: ServerView::new(s.id, s.dash.alias()), details: false }
     }
-
-    fn idx(&self, ctx: &Ctx) -> Option<usize> {
-        ctx.servers.iter().position(|s| s.id == self.id)
-    }
-
-    fn forget(&self, ctx: &mut Ctx) {
-        ctx.servers.retain(|s| s.id != self.id);
-    }
-}
-
-/// The "search the log" question of the dashboards ('/'), starting from the current filter.
-pub(crate) fn log_filter_prompt(current: &str) -> Modal {
-    let hint = tr!("text to look for (empty = everything)", "testo da cercare (vuoto = tutto)");
-    Modal::prompt(tr!("filter the log", "filtra il log"), hint, current)
 }
 
 /// Back from a running server's dashboard, leaving it running (b).
@@ -626,156 +649,93 @@ pub(crate) fn open(ctx: &mut Ctx, url: &str) {
 
 impl Screen for Live {
     fn title(&self) -> String {
-        "server".into()
+        if self.view.name.is_empty() { "server".into() } else { self.view.name.clone() }
     }
 
     fn keys(&self, ctx: &Ctx) -> Vec<Key> {
-        let Some(s) = self.idx(ctx).map(|i| &ctx.servers[i]) else { return vec![] };
-        let mut k = if s.running() {
-            vec![
-                (KeyCode::Char('s'), "s", if s.stops == 0 { tr!("stop", "ferma") } else { "kill" }),
-                (KeyCode::Char('b'), "b", "background"),
-                (KeyCode::Char('t'), "t", tr!("try", "prova")),
-                (KeyCode::Char('o'), "o", "browser"),
-                (KeyCode::Char('c'), "c", tr!("copy URL", "copia URL")),
-            ]
-        } else {
-            vec![(KeyCode::Esc, "esc", tr!("back", "indietro")), (KeyCode::Char('m'), "m", "menu")]
-        };
-        k.extend([
-            (KeyCode::Char('f'), "f", if s.dash.only_warn { tr!("all", "tutto") } else { "warning" }),
-            (KeyCode::Char('/'), "/", tr!("search", "cerca")),
-            (KeyCode::Char('p'), "p", if s.dash.paused { tr!("resume", "riprendi") } else { tr!("pause", "pausa") }),
-            (KeyCode::PageUp, tr!("pgup", "pgsu"), tr!("scroll", "scorri")),
-        ]);
-        if s.running() {
-            let esc = if self.test.is_some() {
-                tr!("close the try", "chiudi prova")
-            } else if s.host().is_some() {
-                tr!("back", "indietro") // it stays on its host
-            } else {
-                tr!("quit", "esci")
-            };
-            k.push((KeyCode::Esc, "esc", esc));
-        }
+        let d = if self.details { tr!("summary", "riassunto") } else { tr!("details", "dettagli") };
+        self.view.keys(ctx, vec![(KeyCode::Char('d'), "d", d)])
+    }
+
+    fn more_keys(&self, ctx: &Ctx) -> Vec<Key> {
+        let mut k = vec![(KeyCode::Up, "↑↓", tr!("scroll the log", "scorri il log"))];
+        k.extend(self.view.more_keys(ctx));
         k
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
-        let Some(i) = self.idx(ctx) else { return };
-        let (log, extra) = ctx.servers[i].dash.render(f, area, self.test.is_some());
-        self.log_area = log;
-        if let Some(t) = &self.test {
+        let Some(s) = self.view.server(ctx) else { return };
+        let view = (self.view.test.is_some(), self.details, quit_note(s));
+        let extra = s.dash.render(f, area, view, &mut self.view.log);
+        if let Some(t) = &self.view.test {
             t.draw(f, extra);
         }
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
-        let Some(i) = self.idx(ctx) else { return Act::Pop };
-        let running = ctx.servers[i].running();
-        let s = &mut ctx.servers[i];
-        if s.dash.log_event(ev, self.log_area) {
+        let Some(i) = self.view.idx(ctx) else { return Act::Pop };
+        if let Ev::Answer("prompt", Answer::Text(t)) = ev
+            && !t.is_empty()
+        {
+            self.view.test = Some(Test::start(&ctx.servers[i], "", t.clone()));
             return Act::None;
         }
-        let ctrl_c =
-            matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
-        match ev {
-            Ev::Answer("leave", Answer::Yes) => {
-                self.leave = true;
-                if s.stops == 0 {
-                    s.stop();
-                }
-                return Act::None;
-            }
-            Ev::Answer("prompt", Answer::Text(t)) if !t.is_empty() => {
-                self.test = Some(Test::start(s, "", t.clone()));
-                return Act::None;
-            }
-            Ev::Answer(..) => return Act::None,
-            _ if ctrl_c && running => {
-                s.stop();
-                return Act::None;
-            }
-            _ => {}
+        if let Some(a) = self.view.on(ev, ctx) {
+            return a;
         }
+        let running = ctx.servers[i].running();
         match key(ev) {
-            Some(KeyCode::Up) => s.dash.scroll(1),
-            Some(KeyCode::Down) => s.dash.scroll(-1),
-            Some(KeyCode::Char('/')) => {
-                let cur = s.dash.search.clone();
-                ctx.ask("search", log_filter_prompt(&cur));
-            }
-            Some(KeyCode::Char('s')) if running => s.stop(),
-            // a server on another computer: leaving its dashboard never stops it
-            Some(KeyCode::Char('b')) if running => return background(ctx, i),
-            Some(KeyCode::Esc | KeyCode::Char('q')) if running && self.test.is_none() && s.host().is_some() => {
-                return background(ctx, i);
-            }
             Some(KeyCode::Char('t')) if running => {
                 let hint = tr!("streamed answer beside the log", "risposta in streaming accanto al log");
                 ctx.ask("prompt", Modal::prompt(tr!("test prompt", "prompt di prova"), hint, ""))
             }
-            Some(KeyCode::Char('o')) if running => {
-                let url = s.base.clone();
-                open(ctx, &url);
-            }
-            Some(KeyCode::Char('c')) if running => {
-                let url = format!("{}/v1", s.base);
-                copy(ctx, &url);
-            }
-            Some(KeyCode::Esc) if self.test.is_some() => self.test = None,
-            Some(KeyCode::Esc | KeyCode::Char('q')) if running => {
-                ctx.ask(
-                    "leave",
-                    Modal::ask(tr!("stop the server and go back?", "fermo il server e torno indietro?"), true),
-                );
-            }
-            Some(KeyCode::Esc | KeyCode::Char('q')) => {
-                self.forget(ctx);
-                return Act::Pop;
-            }
-            Some(KeyCode::Char('m')) if !running => {
-                self.forget(ctx);
-                return Act::Home;
-            }
+            Some(KeyCode::Char('d')) => self.details = !self.details,
+            _ if matches!(ev, Ev::Answer(..)) => {}
             _ => return Act::Pass,
         }
         Act::None
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
-        if let Some(t) = self.test.as_mut() {
-            t.poll();
-        }
-        let Some(i) = self.idx(ctx) else { return Act::Pop };
-        if self.leave && !ctx.servers[i].running() {
-            self.forget(ctx);
-            return Act::Pop;
-        }
-        Act::None
+        self.view.tick(ctx)
     }
 }
 
 // -- running servers ----------------------------------------------------------------------------
 
 /// The dashboard of server `s` (already in `ctx.servers`): a router's, or a single model's.
-pub(crate) fn screen_of(s: &Server) -> Box<dyn Screen> {
-    if s.dash.is_router() {
-        Box::new(crate::tui::router::RouterLive::attach(s.id))
+/// What quitting Corral does to it, when that isn't "it stops" (the dashboards' top line).
+pub(crate) fn quit_note(s: &Server) -> Option<Span<'static>> {
+    if !s.running() || s.host().is_some() {
+        None // a host's server: the top line names the host
+    } else if s.keep {
+        Some(sp(tr!("   stays running on quit", "   resta attivo all'uscita"), st(WARN)))
+    } else if !s.stops_on_quit() {
+        Some(sp(tr!("   from another Corral", "   di un altro Corral"), st(CYAN)))
     } else {
-        Box::new(Live::attach(s.id))
+        None
     }
+}
+
+pub(crate) fn screen_of(s: &Server) -> Box<dyn Screen> {
+    if s.dash.is_router() { Box::new(crate::tui::router::RouterLive::of(s)) } else { Box::new(Live::of(s)) }
 }
 
 /// The servers Corral runs (or re-adopted): open the dashboard, stop, keep after exit.
 pub struct Servers {
     list: List,
+    target: u64, // the server the open stop question is about
 }
 
 impl Servers {
     pub fn new() -> Self {
-        Self { list: List::new(0) }
+        Self { list: List::new(0), target: 0 }
     }
+}
+
+/// Generated tokens per second now: a router's is the sum of its models'.
+pub(crate) fn gen_rate(s: &Server) -> f64 {
+    if s.dash.is_router() { s.dash.model_tps.values().sum() } else { s.dash.live.back().copied().unwrap_or(0.0) }
 }
 
 impl Screen for Servers {
@@ -783,24 +743,30 @@ impl Screen for Servers {
         tr!("running servers", "server attivi").into()
     }
 
-    fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
-        vec![
-            (KeyCode::Enter, tr!("enter", "invio"), "dashboard"),
-            (KeyCode::Char('s'), "s", tr!("stop", "ferma")),
-            (KeyCode::Char('l'), "l", tr!("keep running on quit", "lascia attivo all'uscita")),
-            (KeyCode::Char('x'), "x", tr!("clear the ended", "togli i terminati")),
-            (KeyCode::Esc, "esc", tr!("back", "indietro")),
-        ]
+    fn keys(&self, ctx: &Ctx) -> Vec<Key> {
+        let mut k = vec![];
+        if !ctx.servers.is_empty() {
+            k.extend([
+                (KeyCode::Enter, tr!("enter", "invio"), "dashboard"),
+                (KeyCode::Char('s'), "s", tr!("stop", "ferma")),
+                (KeyCode::Char('l'), "l", tr!("keep running on quit", "lascia attivo all'uscita")),
+            ]);
+        }
+        if ctx.servers.iter().any(|s| !s.running()) {
+            k.push((KeyCode::Char('x'), "x", tr!("clear the ended", "togli i terminati")));
+        }
+        k.push((KeyCode::Esc, "esc", tr!("back", "indietro")));
+        k
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         if ctx.servers.is_empty() {
-            let t = vec![
+            let mut t = vec![
                 Line::from(sp(tr!("no servers running", "nessun server in esecuzione"), st(WARN))),
                 Line::from(sp(
                     tr!(
-                        "start one from «start server»; in the dashboard b leaves it in the background",
-                        "avviane uno da «avvia server»; nella dashboard b lo lascia in background"
+                        "start one from «start server»; in the dashboard esc leaves it in the background",
+                        "avviane uno da «avvia server»; nella dashboard esc lo lascia in background"
                     ),
                     st(DIM),
                 )),
@@ -812,6 +778,10 @@ impl Screen for Servers {
                     st(DIM),
                 )),
             ];
+            if ctx.adopting() {
+                let msg = tr!("looking for the ones left running…", "cerco quelli rimasti attivi…");
+                t.insert(1, Line::from(sp(format!("{} {msg}", super::widgets::spinner()), st(LOAD))));
+            }
             f.render_widget(Paragraph::new(t), area);
             return;
         }
@@ -822,10 +792,13 @@ impl Screen for Servers {
                 let d = &s.dash;
                 let (state, tone) = d.state();
                 let color = tone_color(tone);
-                let up = d.uptime();
                 let on_exit = match s.host() {
                     Some(_) => sp(tr!("stays (it's on the host)", "resta (è sull'host)"), st(DIM)),
+                    None if !s.running() => sp("—", st(DIM)),
                     None if s.keep => sp(tr!("keeps running", "resta attivo"), bold(WARN)),
+                    None if !s.stops_on_quit() => {
+                        sp(tr!("stays (from another Corral)", "resta (di un altro Corral)"), st(CYAN))
+                    }
                     None if s.uses_rpc() => {
                         sp(tr!("stops (uses other hosts' GPUs)", "si ferma (usa GPU di altri host)"), st(DIM))
                     }
@@ -839,9 +812,9 @@ impl Screen for Servers {
                     ),
                     cell(d.endpoint().to_string()),
                     sp(state, bold(color)),
-                    cell(format!("{:02}:{:02}:{:02}", up / 3600, up % 3600 / 60, up % 60)),
+                    cell(hms(d.uptime())),
                     cell(d.requests.to_string()),
-                    cell(format!("{:.1}", d.live.back().copied().unwrap_or(0.0))),
+                    cell(format!("{:.1}", gen_rate(s))),
                     cell(s.pid.to_string()),
                     on_exit,
                 ]
@@ -862,6 +835,12 @@ impl Screen for Servers {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if let Ev::Answer("stop", Answer::Yes) = ev {
+            if let Some(s) = ctx.servers.iter_mut().find(|s| s.id == self.target) {
+                s.stop();
+            }
+            return Act::None;
+        }
         if let Some(Hit::Open(i)) = self.list.on(ev)
             && let Some(s) = ctx.servers.get(i)
         {
@@ -869,7 +848,16 @@ impl Screen for Servers {
         }
         let sel = self.list.sel;
         match key(ev) {
-            Some(KeyCode::Char('s')) if sel < ctx.servers.len() => ctx.servers[sel].stop(),
+            Some(KeyCode::Char('s')) if ctx.servers.get(sel).is_some_and(|s| s.running()) => {
+                let s = &ctx.servers[sel];
+                self.target = s.id;
+                let q = if s.stops == 0 {
+                    trf!("stop {}? (its models unload)", "fermo {}? (i suoi modelli si scaricano)", s.dash.alias())
+                } else {
+                    trf!("kill {}? (it isn't stopping)", "uccido {}? (non si sta fermando)", s.dash.alias())
+                };
+                ctx.ask("stop", Modal::ask(&q, false));
+            }
             Some(KeyCode::Char('l')) if sel < ctx.servers.len() && ctx.servers[sel].host().is_some() => {
                 ctx.toast(
                     tr!(

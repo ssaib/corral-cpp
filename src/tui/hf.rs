@@ -25,6 +25,9 @@ pub struct Search {
     results: Vec<(&'static str, Repo)>,
     list: List,
     shown: String, // what the results are for
+    /// the suggestions wait for the free VRAM read again (other servers may hold some now)
+    wait_hw: bool,
+    refreshed: bool,
 }
 
 impl Search {
@@ -37,15 +40,16 @@ impl Search {
             results: vec![],
             list: List::new(0),
             shown: String::new(),
+            wait_hw: false,
+            refreshed: false,
         }
     }
 
-    pub fn suggest(ctx: &Ctx) -> Self {
-        let (budget, ram) = (ctx.hw.budget(), ctx.hw.ram);
+    pub fn suggest(_ctx: &Ctx) -> Self {
         Self {
             suggest: true,
             typing: false,
-            task: Some(Task::once(move || hub::suggest(budget, ram))),
+            wait_hw: true,
             shown: tr!("the most downloaded that run here", "i più scaricati che girano qui").into(),
             ..Self::new()
         }
@@ -110,7 +114,7 @@ impl Screen for Search {
             ),
             st(DIM),
         ))];
-        if self.task.is_some() {
+        if self.task.is_some() || self.wait_hw {
             l.push(Line::from(sp(
                 format!("{} {}", spinner(), tr!("asking Hugging Face…", "interrogo Hugging Face…")),
                 st(LOAD),
@@ -190,6 +194,14 @@ impl Screen for Search {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.refreshed, true) {
+            ctx.refresh_devices(); // what fits: with the VRAM free now (B19)
+        }
+        if self.wait_hw && ctx.devices_known() {
+            self.wait_hw = false;
+            let (budget, ram) = (ctx.hw.budget(), ctx.hw.ram);
+            self.task = Some(Task::once(move || hub::suggest(budget, ram)));
+        }
         if let Some(t) = self.task.as_mut()
             && let Some(r) = t.poll().pop()
         {

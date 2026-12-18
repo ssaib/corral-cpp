@@ -10,17 +10,21 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::widgets::*;
-use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, config, hf};
+use super::{Act, Answer, Ctx, Ev, Key, Screen, Task, answer, config, hf};
 use crate::common::*;
 use crate::models::{self, Local, Update};
 use crate::preset;
 
 type Checked = Result<(String, Update), String>;
+/// The models found, and whether each has an mmproj next to it.
+type Found = (Vec<Local>, Vec<bool>);
 
 pub struct Models {
     list: List,
     rows: Vec<Local>,
     vision: Vec<bool>,
+    scan: Option<Task<Found>>, // the folders and caches being read (they can be slow, P6)
+    scanned: bool,             // rows holds a finished scan
     check: Option<Task<Checked>>,
     plan: Vec<PathBuf>, // files the pending delete removes
     repo: String,       // repo of the pending update
@@ -29,23 +33,40 @@ pub struct Models {
 
 impl Models {
     pub fn new(ctx: &Ctx) -> Self {
-        let rows = models::scan(&ctx.state);
-        let vision = rows.iter().map(|r| !preset::mmprojs_near(&r.path).is_empty()).collect();
-        let last = rows.iter().position(|r| Some(ps(&r.path)) == ctx.state.last_model);
-        let mut list = List::new(last.unwrap_or(0));
-        list.mark = last;
-        list.set_len(rows.len());
-        Self { list, rows, vision, check: None, plan: vec![], repo: String::new(), dir: 0 }
+        let mut s = Self {
+            list: List::new(0),
+            rows: vec![],
+            vision: vec![],
+            scan: None,
+            scanned: false,
+            check: None,
+            plan: vec![],
+            repo: String::new(),
+            dir: 0,
+        };
+        s.reload(ctx);
+        s
     }
 
+    /// Read the folders again, in the background; the rows shown stay until it's done.
     fn reload(&mut self, ctx: &Ctx) {
+        let state = ctx.state.clone();
+        self.scan = Some(Task::once(move || {
+            let rows = models::scan(&state);
+            let vision = rows.iter().map(|r| !preset::mmprojs_near(&r.path).is_empty()).collect();
+            (rows, vision)
+        }));
+    }
+
+    fn scanned(&mut self, (rows, vision): Found, ctx: &Ctx) {
         let sel = self.rows.get(self.list.sel).map(|r| r.path.clone());
-        let check = self.check.take();
-        *self = Self::new(ctx);
-        self.check = check;
-        if let Some(i) = sel.and_then(|p| self.rows.iter().position(|r| r.path == p)) {
-            self.list.sel = i;
-        }
+        let last = rows.iter().position(|r| Some(ps(&r.path)) == ctx.state.last_model);
+        (self.rows, self.vision, self.scanned) = (rows, vision, true);
+        self.list.set_len(self.rows.len());
+        self.list.mark = last;
+        // the one selected before, or (first time) the last used
+        let keep = sel.and_then(|p| self.rows.iter().position(|r| r.path == p));
+        self.list.sel = keep.or(last).unwrap_or(0).min(self.rows.len().saturating_sub(1));
     }
 
     fn selected(&self) -> Option<&Local> {
@@ -178,13 +199,21 @@ impl Screen for Models {
             (KeyCode::Char('u'), "u", tr!("updates", "aggiornamenti")),
             (KeyCode::Char('x'), "x", tr!("delete", "elimina")),
             (KeyCode::Char('f'), "f", tr!("folders", "cartelle")),
-            (KeyCode::Char('o'), "o", tr!("orphans", "orfani")),
+            (KeyCode::Char('X'), "X", tr!("orphans", "orfani")),
             (KeyCode::Char('c'), "c", tr!("search HF", "cerca su HF")),
             (KeyCode::Esc, "esc", tr!("back", "indietro")),
         ]
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
+        if !self.scanned {
+            let msg = tr!(
+                "looking for models in models/, your folders and the caches…",
+                "cerco i modelli in models/, nelle tue cartelle e nelle cache…"
+            );
+            f.render_widget(Paragraph::new(sp(format!("{} {msg}", spinner()), st(LOAD))), area);
+            return;
+        }
         if self.rows.is_empty() {
             let t = vec![
                 Line::from(sp(
@@ -253,8 +282,14 @@ impl Screen for Models {
                 };
                 let used =
                     ctx.state.last_used.get(&key).map_or(String::new(), |s| s.get(..16).unwrap_or(s).to_string());
+                // running here now (U4): where it answers
+                let up = config::running_copy(ctx, &r.path).map_or(String::new(), |s| {
+                    let port = s.dash.info.endpoint.rsplit(':').next().unwrap_or("");
+                    format!("● :{port}")
+                });
                 vec![
                     sp(fname(&key).to_string(), bold(FG)),
+                    sp(up, bold(OK)),
                     sp(r.source, st(if r.managed { SIDE } else { CYAN })),
                     sp(r.folder.clone(), st(DIM)),
                     cell(size(r.size)),
@@ -266,6 +301,7 @@ impl Screen for Models {
             .collect();
         let head = [
             tr!("model", "modello"),
+            tr!("running", "attivo"),
             tr!("source", "sorgente"),
             tr!("folder", "cartella"),
             tr!("size", "dimensione"),
@@ -308,7 +344,7 @@ impl Screen for Models {
             }
             Some(KeyCode::Char('x')) => self.ask_delete(ctx),
             Some(KeyCode::Char('f')) => self.ask_dirs(ctx),
-            Some(KeyCode::Char('o')) => {
+            Some(KeyCode::Char('X')) => {
                 let o = models::orphans(&ctx.state);
                 if o.is_empty() {
                     ctx.toast(tr!("no orphaned presets", "nessun preset orfano"), OK);
@@ -335,6 +371,9 @@ impl Screen for Models {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if let Some(found) = answer(&mut self.scan) {
+            self.scanned(found, ctx);
+        }
         if let Some(t) = self.check.as_mut()
             && let Some(r) = t.poll().pop()
         {
@@ -502,6 +541,10 @@ impl Screen for Presets {
     }
 
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        if let Ev::Answer(config::ALREADY, Answer::Pick(i)) = ev {
+            let p = preset::get_preset(&ctx.state, &self.model);
+            return config::on_already(ctx, *i, &self.model, &p);
+        }
         if let Ev::Answer(tag, a) = ev {
             self.answer(tag, a, ctx);
             return Act::None;
@@ -515,10 +558,7 @@ impl Screen for Presets {
             Some(KeyCode::Char('a')) => {
                 self.select(ctx);
                 let p = preset::get_preset(&ctx.state, &self.model);
-                match config::launch(ctx, &self.model, &p) {
-                    Ok(s) => return Act::Push(s),
-                    Err(e) => ctx.error(e),
-                }
+                return config::start(ctx, &self.model, &p);
             }
             Some(KeyCode::Char('n')) => {
                 let hint = tr!("a name, e.g. \"coding 32k\"", "nome, es. \"coding 32k\"");

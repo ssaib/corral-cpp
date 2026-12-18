@@ -34,6 +34,7 @@ pub struct Bench {
     error: String,
     rows: Vec<Record>,
     list: List,
+    warned: bool, // the first tick: a word on the other servers
 }
 
 impl Bench {
@@ -48,6 +49,7 @@ impl Bench {
             error: String::new(),
             rows: vec![],
             list: List::new(0),
+            warned: false,
         };
         b.reload();
         b.run();
@@ -164,6 +166,9 @@ impl Screen for Bench {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if !std::mem::replace(&mut self.warned, true) {
+            super::tune::warn_others(ctx);
+        }
         let Some(t) = self.task.as_mut() else { return Act::None };
         let (msgs, done) = (t.poll(), t.done);
         for m in msgs {

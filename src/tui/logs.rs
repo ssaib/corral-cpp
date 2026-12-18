@@ -10,10 +10,11 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::widgets::*;
-use super::{Act, Ctx, Ev, Key, Screen};
+use super::{Act, Ctx, Ev, Key, Screen, Task, answer};
 use crate::common::*;
 
 const TAIL: usize = 5000; // lines kept by the viewer
+const TAIL_BYTES: u64 = 2 << 20; // read from the end of the file: enough for TAIL lines
 
 fn ago(t: SystemTime) -> String {
     let s = SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs());
@@ -80,30 +81,33 @@ impl Screen for Logs {
     }
 }
 
-/// The last TAIL lines of a log, opened at the bottom; arrows / PgUp / PgDn / Home / End / wheel scroll.
+/// The end of a log (its last `TAIL` lines, read in the background: a log can be huge), opened
+/// at the bottom; the shared scrolling keys, / filters, r reads it again.
 pub struct Viewer {
     path: PathBuf,
-    lines: Vec<String>,
-    top: Option<usize>, // first line shown; None = follow the end
-    page: usize,
+    lines: Vec<(String, String)>, // (line, lowercase for the filter)
+    read: Option<Task<Vec<(String, String)>>>,
+    view: ScrollView,
 }
 
 impl Viewer {
     pub fn new(path: PathBuf) -> Self {
-        let text = std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let all: Vec<&str> = text.lines().collect();
-        let lines = all[all.len().saturating_sub(TAIL)..].iter().map(|l| l.to_string()).collect();
-        Self { path, lines, top: None, page: 1 }
+        let mut v = Self { path, lines: vec![], read: None, view: ScrollView::default() };
+        v.reload();
+        v
     }
 
-    fn max_top(&self) -> usize {
-        self.lines.len().saturating_sub(self.page)
+    fn reload(&mut self) {
+        let path = self.path.clone();
+        self.read = Some(Task::once(move || {
+            let text = crate::server::read_tail(&path, TAIL_BYTES);
+            let all: Vec<&str> = text.lines().collect();
+            all[all.len().saturating_sub(TAIL)..].iter().map(|l| (l.to_string(), l.to_lowercase())).collect()
+        }));
     }
 
-    fn scroll(&mut self, d: isize) {
-        let cur = self.top.unwrap_or(self.max_top()) as isize;
-        let t = (cur + d).clamp(0, self.max_top() as isize) as usize;
-        self.top = (t < self.max_top()).then_some(t);
+    fn shown(&self) -> Vec<&(String, String)> {
+        self.lines.iter().filter(|(_, low)| self.view.shows(low)).collect()
     }
 }
 
@@ -118,21 +122,25 @@ impl Screen for Viewer {
             (KeyCode::PageDown, tr!("pgdn", "pggiù"), tr!("page down", "pagina giù")),
             (KeyCode::Home, "home", tr!("top", "inizio")),
             (KeyCode::End, tr!("end", "fine"), tr!("bottom", "fine")),
+            (KeyCode::Char('/'), "/", tr!("filter", "filtra")),
+            (KeyCode::Char('r'), "r", tr!("read again", "rileggi")),
             (KeyCode::Esc, "esc", tr!("back", "indietro")),
         ]
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, _ctx: &Ctx) {
-        let blk = panel(&short(&ps(&self.path)), DIM);
+        let shown = self.shown();
+        let total = shown.len();
+        let mut title = short(&ps(&self.path));
+        if self.read.is_some() {
+            title = format!("{} {title}", spinner());
+        }
+        let blk = panel(&format!("{title} {}", self.view.tags(total)), DIM);
         let inner = blk.inner(area);
-        f.render_widget(blk, area);
-        self.page = inner.height.max(1) as usize;
-        let top = self.top.unwrap_or(self.max_top()).min(self.max_top());
-        let w = inner.width as usize;
-        let shown: Vec<Line> = self.lines[top..(top + self.page).min(self.lines.len())]
+        let w = inner.width.saturating_sub(1) as usize; // the scrollbar's column
+        let lines: Vec<Line> = shown
             .iter()
-            .map(|l| {
-                let low = l.to_lowercase();
+            .map(|(l, low)| {
                 let c = if low.contains("error") || low.contains("failed") {
                     ERR
                 } else if low.contains("warn") {
@@ -143,23 +151,27 @@ impl Screen for Viewer {
                 Line::from(sp(clip(l, w), st(c)))
             })
             .collect();
-        f.render_widget(Paragraph::new(shown), inner);
+        let range = self.view.range(area, inner, total);
+        f.render_widget(blk, area);
+        f.render_widget(Paragraph::new(lines[range].to_vec()), inner);
+        self.view.scrollbar(f, inner, total);
     }
 
-    fn on(&mut self, ev: &Ev, _ctx: &mut Ctx) -> Act {
-        if let Some((d, _)) = wheel(ev) {
-            self.scroll(d as isize * 3);
+    fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
+        let total = self.shown().len();
+        if self.view.on(ev, total, ctx) {
             return Act::None;
         }
-        let page = self.page as isize;
         match key(ev) {
-            Some(KeyCode::Up) => self.scroll(-1),
-            Some(KeyCode::Down) => self.scroll(1),
-            Some(KeyCode::PageUp) => self.scroll(-page),
-            Some(KeyCode::PageDown) => self.scroll(page),
-            Some(KeyCode::Home) => self.top = Some(0),
-            Some(KeyCode::End) => self.top = None,
+            Some(KeyCode::Char('r')) if self.read.is_none() => self.reload(),
             _ => return Act::Pass,
+        }
+        Act::None
+    }
+
+    fn tick(&mut self, _ctx: &mut Ctx) -> Act {
+        if let Some(lines) = answer(&mut self.read) {
+            self.lines = lines;
         }
         Act::None
     }
