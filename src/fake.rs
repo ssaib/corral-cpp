@@ -826,9 +826,23 @@ fn ssh(args: &[String]) -> i32 {
         println!("Windows {}", std::env::consts::ARCH);
         return 0;
     }
-    let status =
-        sh().arg("-c").arg(&command).env("HOME", dir.join("home")).env("CORRAL_FAKE_BASE", dir.join("data")).status();
+    let mut c = sh();
+    c.arg("-c").arg(&command).env("HOME", dir.join("home")).env("CORRAL_FAKE_BASE", dir.join("data"));
+    // cargo puts its target folders on a Windows test's PATH, and target/debug may hold a real
+    // corral.exe: a host "without Corral" would find it there
+    if let Some(path) = host_path() {
+        c.env("PATH", path);
+    }
+    let status = c.status();
     status.ok().and_then(|s| s.code()).unwrap_or(255)
+}
+
+/// This process's PATH without the cargo target folder the test binary runs from (None: no change).
+fn host_path() -> Option<std::ffi::OsString> {
+    let exe = std::env::current_exe().ok()?;
+    let target = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target"))?.to_path_buf();
+    let path = std::env::var_os("PATH")?;
+    std::env::join_paths(std::env::split_paths(&path).filter(|p| !p.starts_with(&target))).ok()
 }
 
 /// The host's shell: sh, on Windows Git's (where `uname` says Windows, see `ssh`), told to pass
