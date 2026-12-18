@@ -1,7 +1,8 @@
 //! The dashboard of a running llama-server: startup steps, slots, speeds, live metrics, a
 //! filterable coloured log and a test prompt. `Dashboard` (see `crate::dashboard`) is what the
 //! server is doing; here it's drawn: a two-line summary over the log, or every panel (d). `Live`
-//! is the screen of one `server::Server` (a `ServerView`), `Servers` lists the running ones.
+//! is the screen of one `server::Server` (a `ServerView`); the running ones are in the control room
+//! (`tui::control`, also `Servers` here).
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -16,7 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::view::ServerView;
-use super::widgets::{Hit, List, Modal, ScrollView, animate, bar, block, hms, key, panel, wrapped};
+use super::widgets::{Modal, ScrollView, animate, bar, block, hms, key, panel, wrapped};
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
 use crate::common::*;
 use crate::dashboard::{Dashboard, LogLine, STEPS, Tone};
@@ -32,7 +33,7 @@ fn spin() -> char {
     ['◐', '◓', '◑', '◒'][(START.elapsed().as_millis() / 166 % 4) as usize]
 }
 
-fn spark(vals: &VecDeque<f64>) -> String {
+pub(crate) fn spark(vals: &VecDeque<f64>) -> String {
     let top = vals.iter().copied().fold(0.0, f64::max);
     let top = if top > 0.0 { top } else { 1.0 };
     vals.iter().map(|v| ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][((v / top * 7.99) as usize).min(7)]).collect()
@@ -50,7 +51,7 @@ pub(crate) fn tone_color(tone: Tone) -> u32 {
 
 /// A log line as the log panel shows it: the clock, the actor in its colour, the message in the
 /// colour of its level.
-fn log_line(l: &LogLine) -> Line<'static> {
+pub(crate) fn log_line(l: &LogLine) -> Line<'static> {
     let style = match l.level {
         'W' => st(WARN),
         'E' => bold(ERR),
@@ -587,8 +588,8 @@ impl Live {
 /// Back from a running server's dashboard, leaving it running (b).
 pub(crate) fn background(ctx: &mut Ctx, i: usize) -> Act {
     let msg = trf!(
-        "{} keeps running: menu › running servers",
-        "{} resta attivo: menu › server attivi",
+        "{} keeps running: menu › control room",
+        "{} resta attivo: menu › sala controllo",
         ctx.servers[i].dash.alias()
     );
     ctx.toast(msg, OK);
@@ -705,9 +706,6 @@ impl Screen for Live {
     }
 }
 
-// -- running servers ----------------------------------------------------------------------------
-
-/// The dashboard of server `s` (already in `ctx.servers`): a router's, or a single model's.
 /// What quitting Corral does to it, when that isn't "it stops" (the dashboards' top line).
 pub(crate) fn quit_note(s: &Server) -> Option<Span<'static>> {
     if !s.running() || s.host().is_some() {
@@ -721,172 +719,10 @@ pub(crate) fn quit_note(s: &Server) -> Option<Span<'static>> {
     }
 }
 
+/// The dashboard of server `s` (already in `ctx.servers`): a router's, or a single model's.
 pub(crate) fn screen_of(s: &Server) -> Box<dyn Screen> {
     if s.dash.is_router() { Box::new(crate::tui::router::RouterLive::of(s)) } else { Box::new(Live::of(s)) }
 }
 
-/// The servers Corral runs (or re-adopted): open the dashboard, stop, keep after exit.
-pub struct Servers {
-    list: List,
-    target: u64, // the server the open stop question is about
-}
-
-impl Servers {
-    pub fn new() -> Self {
-        Self { list: List::new(0), target: 0 }
-    }
-}
-
-/// Generated tokens per second now: a router's is the sum of its models'.
-pub(crate) fn gen_rate(s: &Server) -> f64 {
-    if s.dash.is_router() { s.dash.model_tps.values().sum() } else { s.dash.live.back().copied().unwrap_or(0.0) }
-}
-
-impl Screen for Servers {
-    fn title(&self) -> String {
-        tr!("running servers", "server attivi").into()
-    }
-
-    fn keys(&self, ctx: &Ctx) -> Vec<Key> {
-        let mut k = vec![];
-        if !ctx.servers.is_empty() {
-            k.extend([
-                (KeyCode::Enter, tr!("enter", "invio"), "dashboard"),
-                (KeyCode::Char('s'), "s", tr!("stop", "ferma")),
-                (KeyCode::Char('l'), "l", tr!("keep running on quit", "lascia attivo all'uscita")),
-            ]);
-        }
-        if ctx.servers.iter().any(|s| !s.running()) {
-            k.push((KeyCode::Char('x'), "x", tr!("clear the ended", "togli i terminati")));
-        }
-        k.push((KeyCode::Esc, "esc", tr!("back", "indietro")));
-        k
-    }
-
-    fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
-        if ctx.servers.is_empty() {
-            let mut t = vec![
-                Line::from(sp(tr!("no servers running", "nessun server in esecuzione"), st(WARN))),
-                Line::from(sp(
-                    tr!(
-                        "start one from «start server»; in the dashboard esc leaves it in the background",
-                        "avviane uno da «avvia server»; nella dashboard esc lo lascia in background"
-                    ),
-                    st(DIM),
-                )),
-                Line::from(sp(
-                    tr!(
-                        "other computers' ones link in from «remote hosts»",
-                        "quelli di altri computer si collegano da «host remoti»"
-                    ),
-                    st(DIM),
-                )),
-            ];
-            if ctx.adopting() {
-                let msg = tr!("looking for the ones left running…", "cerco quelli rimasti attivi…");
-                t.insert(1, Line::from(sp(format!("{} {msg}", super::widgets::spinner()), st(LOAD))));
-            }
-            f.render_widget(Paragraph::new(t), area);
-            return;
-        }
-        let rows = ctx
-            .servers
-            .iter()
-            .map(|s| {
-                let d = &s.dash;
-                let (state, tone) = d.state();
-                let color = tone_color(tone);
-                let on_exit = match s.host() {
-                    Some(_) => sp(tr!("stays (it's on the host)", "resta (è sull'host)"), st(DIM)),
-                    None if !s.running() => sp("—", st(DIM)),
-                    None if s.keep => sp(tr!("keeps running", "resta attivo"), bold(WARN)),
-                    None if !s.stops_on_quit() => {
-                        sp(tr!("stays (from another Corral)", "resta (di un altro Corral)"), st(CYAN))
-                    }
-                    None if s.uses_rpc() => {
-                        sp(tr!("stops (uses other hosts' GPUs)", "si ferma (usa GPU di altri host)"), st(DIM))
-                    }
-                    None => sp(tr!("stops", "si ferma"), st(DIM)),
-                };
-                vec![
-                    sp(d.alias().to_string(), bold(FG)),
-                    sp(
-                        s.host().unwrap_or(tr!("local", "locale")).to_string(),
-                        st(if s.host().is_some() { CYAN } else { DIM }),
-                    ),
-                    cell(d.endpoint().to_string()),
-                    sp(state, bold(color)),
-                    cell(hms(d.uptime())),
-                    cell(d.requests.to_string()),
-                    cell(format!("{:.1}", gen_rate(s))),
-                    cell(s.pid.to_string()),
-                    on_exit,
-                ]
-            })
-            .collect();
-        let head = [
-            "alias",
-            "host",
-            "endpoint",
-            tr!("state", "stato"),
-            "uptime",
-            tr!("requests", "richieste"),
-            "gen tok/s",
-            "pid",
-            tr!("when Corral quits", "all'uscita di Corral"),
-        ];
-        self.list.draw(f, area, &head, rows, ctx);
-    }
-
-    fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act {
-        if let Ev::Answer("stop", Answer::Yes) = ev {
-            if let Some(s) = ctx.servers.iter_mut().find(|s| s.id == self.target) {
-                s.stop();
-            }
-            return Act::None;
-        }
-        if let Some(Hit::Open(i)) = self.list.on(ev)
-            && let Some(s) = ctx.servers.get(i)
-        {
-            return Act::Push(screen_of(s));
-        }
-        let sel = self.list.sel;
-        match key(ev) {
-            Some(KeyCode::Char('s')) if ctx.servers.get(sel).is_some_and(|s| s.running()) => {
-                let s = &ctx.servers[sel];
-                self.target = s.id;
-                let q = if s.stops == 0 {
-                    trf!("stop {}? (its models unload)", "fermo {}? (i suoi modelli si scaricano)", s.dash.alias())
-                } else {
-                    trf!("kill {}? (it isn't stopping)", "uccido {}? (non si sta fermando)", s.dash.alias())
-                };
-                ctx.ask("stop", Modal::ask(&q, false));
-            }
-            Some(KeyCode::Char('l')) if sel < ctx.servers.len() && ctx.servers[sel].host().is_some() => {
-                ctx.toast(
-                    tr!(
-                        "it's on another computer: quitting Corral only closes the tunnel",
-                        "è su un altro computer: uscire da Corral chiude solo il tunnel"
-                    ),
-                    OK,
-                );
-            }
-            Some(KeyCode::Char('l')) if sel < ctx.servers.len() && ctx.servers[sel].uses_rpc() => {
-                ctx.toast(
-                    tr!(
-                        "it uses other hosts' GPUs: the links end with Corral, and the server with them",
-                        "usa GPU di altri host: i collegamenti finiscono con Corral, e il server con loro"
-                    ),
-                    WARN,
-                );
-            }
-            Some(KeyCode::Char('l')) if sel < ctx.servers.len() => {
-                let s = &mut ctx.servers[sel];
-                s.set_keep(!s.keep);
-            }
-            Some(KeyCode::Char('x')) => ctx.servers.retain(|s| s.running()),
-            _ => return Act::Pass,
-        }
-        Act::None
-    }
-}
+/// The way in to the running servers (menu, header, `v`): the control room.
+pub use super::control::ControlRoom as Servers;

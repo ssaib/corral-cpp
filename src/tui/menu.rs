@@ -88,10 +88,10 @@ const GROUPS: [Group; 3] = [
             item(
                 'v',
                 "◉",
-                ["running servers", "server attivi"],
+                ["control room", "sala controllo"],
                 [
-                    "dashboard of the running servers: stop, keep running",
-                    "dashboard dei server in esecuzione: ferma, lascia attivo",
+                    "every running server and model: memory, actions, rules",
+                    "server e modelli attivi: memoria, azioni, regole",
                 ],
             ),
             item(
@@ -429,7 +429,7 @@ impl Screen for Menu {
             (KeyCode::Char('a'), "a", tr!("start", "avvia")),
             (KeyCode::Char('o'), "o", tr!("optimize", "ottimizza")),
             (KeyCode::Char('c'), "c", tr!("search", "cerca")),
-            (KeyCode::Char('v'), "v", tr!("running servers", "server attivi")),
+            (KeyCode::Char('v'), "v", tr!("control room", "sala controllo")),
             (KeyCode::Char('m'), "m", "multi"),
             (KeyCode::Char('i'), "i", tr!("installs", "installazioni")),
             (KeyCode::Char('q'), "q", tr!("quit", "esci")),

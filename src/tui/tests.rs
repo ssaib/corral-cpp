@@ -238,7 +238,7 @@ mod menu {
         crate::lang::ENGLISH_HERE.with(|english| english.set(true));
         let mut h = menu();
         let s = h.draw();
-        for text in ["start server", "running servers", "installs", "system", "MiB free", "enter", "quit"] {
+        for text in ["start server", "control room", "installs", "system", "MiB free", "enter", "quit"] {
             assert!(s.contains(text), "«{text}» missing:\n{s}");
         }
         for italian in ["avvia", "installazioni", "liberi", "invio", "esci"] {
@@ -254,7 +254,7 @@ mod menu {
             ('i', "installs"),
             ('h', "remote hosts"),
             ('n', "news"),
-            ('v', "running servers"),
+            ('v', "control room"),
             ('l', "logs"),
         ] {
             let mut h = menu();
@@ -270,7 +270,7 @@ mod menu {
     fn cards_hardware_and_counts() {
         let mut h = menu();
         let s = h.draw();
-        for title in ["avvia server", "ottimizza", "cerca su HF", "server attivi", "installazioni", "log"] {
+        for title in ["avvia server", "ottimizza", "cerca su HF", "sala controllo", "installazioni", "log"] {
             assert!(s.contains(title), "{title} missing:\n{s}");
         }
         for group in ["modelli", "server", "sistema", "hardware"] {
@@ -300,7 +300,7 @@ mod menu {
         assert_eq!(h.depth(), 2);
         h.right_click();
         assert_eq!(h.depth(), 1);
-        h.click_on("server attivi");
+        h.click_on("sala controllo");
         assert_eq!(h.depth(), 2);
         h.key(KeyCode::Char('q'));
         h.key(KeyCode::Char('x')); // no card: ignored
@@ -318,7 +318,7 @@ mod menu {
             ('i', "installazioni"),
             ('h', "host remoti"),
             ('n', "news"),
-            ('v', "server attivi"),
+            ('v', "sala controllo"),
             ('l', "log"),
         ] {
             let mut h = menu();
@@ -749,7 +749,7 @@ mod servers {
         // the list of the running servers
         h.app.apply(Act::Push(Box::new(Servers::new())));
         assert!(h.draw().contains("Served"));
-        h.key(KeyCode::Char('l')).key(KeyCode::Char('l')); // kept after exit, then not
+        h.key(KeyCode::Char('k')).key(KeyCode::Char('k')); // kept after exit, then not
         assert!(!h.app.ctx.servers[0].keep);
         h.key(KeyCode::Enter); // its dashboard again
         assert_eq!(h.depth(), 3);
@@ -816,6 +816,13 @@ mod multi_model {
         assert_eq!(h.title(), "squadra");
         h.key(KeyCode::Char('n'));
         assert!(h.modal_open());
+        // other tests' models share the folder: scroll until this one shows
+        for _ in 0..100 {
+            if h.find("Routed-Q4_K_M.gguf").is_some() {
+                break;
+            }
+            h.key(KeyCode::Down);
+        }
         h.click_on("Routed-Q4_K_M.gguf");
         if h.modal_open() {
             h.key(KeyCode::Enter); // a click on the row already selected (the first, if it sorts first) picks it
@@ -1746,7 +1753,7 @@ mod interface {
     use super::*;
     use crate::dashboard::Info;
     use crate::router::Status;
-    use crate::tui::dashboard::{Live, Servers, gen_rate};
+    use crate::tui::dashboard::{Live, Servers};
     use crate::tui::menu::Menu;
     use crate::tui::router::{Editor, RouterLive};
 
@@ -1780,6 +1787,24 @@ mod interface {
         let mut ctx = ctx();
         ctx.servers.push(s);
         Harness::new(screen, ctx)
+    }
+
+    #[test]
+    fn alerts_become_toasts_and_stay_in_the_control_room() {
+        use crate::fleet::alerts::{self, Kind};
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
+        let mut h = with_server(Box::new(crate::tui::control::ControlRoom::new()), sleeper("Allarme", "", true));
+        alerts::push("", "Allarme", "m1", Kind::Evicted { by: "m2".into() }, false);
+        alerts::push("", "Altrove", "m1", Kind::PinReloaded, false); // not one of these servers
+        alerts::push("", "Allarme", "", Kind::Crashed { code: 1, error: String::new() }, false); // told by the restart
+        h.tick();
+        let t = h.toasts();
+        assert!(t.iter().any(|t| t == "⚠ Allarme · m1: scaricato dal router per fare spazio a m2"), "{t:?}");
+        assert!(!t.iter().any(|t| t.contains("Altrove") || t.contains("si è fermato")), "{t:?}");
+        h.key(KeyCode::Char('!'));
+        let s = h.draw();
+        assert!(s.contains("avvisi") && s.contains("scaricato dal router per fare spazio a m2"), "{s}");
+        stop(&mut h);
     }
 
     #[test]
@@ -1850,7 +1875,7 @@ mod interface {
         let row = s.lines().next().unwrap();
         let col = row.find("1 server attivo").map(|b| row[..b].chars().count()).expect("the header's counter");
         h.click(col as u16, 0);
-        assert_eq!(h.title(), "server attivi");
+        assert_eq!(h.title(), "sala controllo");
         // the list: s asks first, esc keeps it
         h.key(KeyCode::Char('s'));
         assert!(h.modal_open() && h.draw().contains("fermo Sleepy?"), "{}", h.draw());
@@ -1860,7 +1885,7 @@ mod interface {
         h.key(KeyCode::Enter);
         assert_eq!(h.title(), "Sleepy");
         h.key(KeyCode::Char('v'));
-        assert_eq!(h.title(), "server attivi", "v: from a dashboard to the list");
+        assert_eq!(h.title(), "sala controllo", "v: from a dashboard to the control room");
         h.key(KeyCode::Esc);
         h.key(KeyCode::Char('s'));
         h.tick_until(|h| !h.app.ctx.servers[0].running());
@@ -1939,7 +1964,6 @@ mod interface {
         let idle = Status { id: "idle".into(), state: "unloaded".into(), ..Status::default() };
         s.dash.m.models = vec![busy, idle];
         s.dash.model_tps = [("busy".to_string(), 12.5), ("idle".to_string(), 0.5)].into();
-        assert_eq!(gen_rate(&s), 13.0, "a router's rate: its models' together");
         let live = RouterLive::of(&s);
         let mut h = with_server(Box::new(Menu::new()), s);
         h.app.apply(Act::Push(Box::new(live)));
@@ -2094,5 +2118,249 @@ mod interface {
         h.click_on("aider");
         assert!(h.draw().contains("aider"), "{}", h.draw());
         h.key(KeyCode::PageDown).key(KeyCode::Home).key(KeyCode::Tab);
+    }
+}
+
+/// The control room, with the fake router (alpha loaded, beta on request, gamma failed) and a
+/// single fake server.
+mod control_room {
+    use super::*;
+    use crate::fleet::planner::Verdict;
+    use crate::fleet::{self, Item, State as IState};
+    use crate::tui::control::{ControlRoom, Start};
+    use crate::{fake, preset, router, server};
+
+    /// A profile `name` whose models are the fake router's alpha and beta, on a free port.
+    fn profile(ctx: &mut Ctx, name: &str) {
+        let entry = |id: &str| router::Entry {
+            id: id.into(),
+            model: ps(&model(&format!("{id}-Q4_K_M.gguf"))),
+            preset: String::new(),
+            startup: false,
+        };
+        let mut prof = router::Profile { models: vec![entry("alpha"), entry("beta")], ..Default::default() };
+        prof.opts.insert("port".into(), free_port());
+        ctx.state.routers.insert(name.into(), prof);
+    }
+
+    fn start_router(ctx: &mut Ctx, name: &str) {
+        let launch = server::profile_launch(&ctx.state, &fake::install(), "b9999", name).unwrap();
+        ctx.servers.push(server::Server::start(&launch, vec![]).unwrap());
+    }
+
+    fn start_single(ctx: &mut Ctx, m: &std::path::Path) {
+        let launch = server::model_launch(&fake::install(), "b9999", m, &preset::get_preset(&ctx.state, m));
+        ctx.servers.push(server::Server::start(&launch, vec![]).unwrap());
+    }
+
+    /// The fleet's item whose key ends with `end` ("/alpha"), or that is named `end`.
+    fn item(h: &Harness, end: &str) -> Option<Item> {
+        ControlRoom::fleet(&h.app.ctx).items.into_iter().find(|i| i.key.ends_with(end) || i.name == end)
+    }
+
+    fn state_of(h: &Harness, end: &str) -> Option<IState> {
+        item(h, end).map(|i| i.state)
+    }
+
+    #[test]
+    fn tree_memory_details_actions_rules_and_dashboards() {
+        let _servers = fake::shared_servers(); // its servers start before the harness
+        let (mut ctx, m) = super::servers::served("Solo-Q4_K_M.gguf", "solo-cr");
+        profile(&mut ctx, "squadra-cr");
+        start_router(&mut ctx, "squadra-cr");
+        start_single(&mut ctx, &m);
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| {
+            state_of(h, "/alpha") == Some(IState::Ready)
+                && item(h, "/alpha").is_some_and(|i| i.vram().is_some())
+                && state_of(h, "solo-cr") == Some(IState::Ready)
+        });
+        // the tree, the memory map, the router's models under it
+        let s = h.draw();
+        for text in [
+            "sala controllo",
+            "memoria",
+            "RAM",
+            "squadra-cr (router)",
+            "├ alpha",
+            "├ beta",
+            "└ gamma",
+            "solo-cr",
+            "pronto",
+            "non caricato",
+            "fallito (1)",
+            "2.4G",
+            "regole",
+            "2 server",
+        ] {
+            assert!(s.contains(text), "«{text}» missing:\n{s}");
+        }
+        // alpha: its details, its own log lines, its slots read while it's selected
+        h.key(KeyCode::Down);
+        h.tick_until(|h| item(h, "/alpha").is_some_and(|i| !i.ctx.is_empty()));
+        let s = h.draw();
+        for text in
+            ["alpha · dettagli", "misurata da llama.cpp", "Q4_K - Medium", "solo questo modello", "print_timing", "/8k"]
+        {
+            assert!(s.contains(text), "«{text}» missing:\n{s}");
+        }
+        // 80 columns: still every part
+        (h.width, h.height) = (80, 24);
+        let s = h.draw();
+        for text in ["sala controllo", "memoria", "├ alpha", "solo-cr", "esc", "alpha · dettagli"] {
+            assert!(s.contains(text), "80 columns: «{text}» missing:\n{s}");
+        }
+        assert!(s.lines().all(|l| l.chars().count() <= 80));
+        (h.width, h.height) = (120, 36);
+        // its GPUs: written into its preset, shown in the tree
+        h.key(KeyCode::Char('g'));
+        assert!(h.modal_open() && h.draw().contains("Vulkan0"), "{}", h.draw());
+        h.key(KeyCode::Down).key(KeyCode::Enter);
+        let prof = h.app.ctx.state.routers["squadra-cr"].clone();
+        assert_eq!(router::model_gpu(&h.app.ctx.state, &prof, "alpha").unwrap().0, "Vulkan0", "{:?}", h.toasts());
+        assert!(h.draw().contains("Vulkan0"));
+        // unload asks when it's serving; then load, then restart
+        h.tick_until(|h| item(h, "/alpha").is_some_and(|i| i.processing == Some(1)));
+        h.key(KeyCode::Char('u'));
+        assert!(h.modal_open() && h.draw().contains("sta servendo 1 richieste"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| state_of(h, "/alpha") == Some(IState::Unloaded));
+        h.key(KeyCode::Char('l'));
+        h.tick_until(|h| state_of(h, "/alpha") == Some(IState::Ready));
+        h.tick_until(|h| h.app.stack.len() == 1 && h.toasts().iter().all(|t| !t.contains("caricamento avviato")));
+        h.key(KeyCode::Char('r'));
+        assert!(h.modal_open() && h.draw().contains("riavvio alpha"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| h.toasts().iter().any(|t| t.contains("alpha: lo riavvio")));
+        // beta's rules: pin (the router's supervisor loads it back at once), idle minutes
+        h.key(KeyCode::Down);
+        h.key(KeyCode::Char('i')).typed("15").key(KeyCode::Enter);
+        assert_eq!(h.app.ctx.state.routers["squadra-cr"].rules["beta"].ttl_min, Some(15), "{:?}", h.toasts());
+        h.key(KeyCode::Char('p'));
+        assert!(h.app.ctx.state.routers["squadra-cr"].rules["beta"].pin);
+        assert!(h.draw().contains("pin · 15m"), "{}", h.draw());
+        h.tick_until(|h| h.toasts().iter().any(|t| t.contains("squadra-cr · beta: fissato, lo ricarico")));
+        h.tick_until(|h| state_of(h, "/beta") == Some(IState::Ready));
+        // the alerts stay in their pane; the history has its own
+        h.key(KeyCode::Char('!'));
+        assert!(h.draw().contains("lo ricarico"), "{}", h.draw());
+        h.key(KeyCode::Char('!')).key(KeyCode::Char('h'));
+        assert!(h.draw().contains("storico · ultime 24 ore"), "{}", h.draw());
+        h.key(KeyCode::Char('h')).key(KeyCode::Char('h')).key(KeyCode::Char('h'));
+        // the single server (the last row): keep, copy, try, its dashboard and the next ones with [ ]
+        h.key(KeyCode::End);
+        h.key(KeyCode::Char('k'));
+        let solo = |h: &Harness| h.app.ctx.servers.iter().position(|s| s.dash.alias() == "solo-cr").unwrap();
+        assert!(h.app.ctx.servers[solo(&h)].keep);
+        h.key(KeyCode::Char('k'));
+        assert!(!h.app.ctx.servers[solo(&h)].keep);
+        h.key(KeyCode::Char('c'));
+        assert!(h.toasts().iter().any(|t| t.contains("copiato")));
+        h.key(KeyCode::Char('t')).typed("ciao").key(KeyCode::Enter);
+        h.tick_until(|h| h.draw().contains("modello finto"));
+        h.key(KeyCode::Esc);
+        assert_eq!(h.depth(), 1, "esc closes the try, not the room");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.title(), "solo-cr");
+        h.key(KeyCode::Char(']'));
+        assert_eq!((h.title().as_str(), h.depth()), ("squadra-cr · router", 2), "] replaces the dashboard");
+        h.key(KeyCode::Char(']'));
+        assert_eq!(h.title(), "solo-cr", "and goes round");
+        h.key(KeyCode::Char('['));
+        assert_eq!(h.title(), "squadra-cr · router");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.depth(), 1);
+        assert!(h.app.ctx.servers.iter().all(|s| s.running()), "nothing stopped");
+        // stop one, clear it, then stop all
+        h.key(KeyCode::End);
+        h.key(KeyCode::Char('s'));
+        assert!(h.modal_open() && h.draw().contains("fermo solo-cr?"), "{}", h.draw());
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| !h.app.ctx.servers[solo(h)].running());
+        h.key(KeyCode::Char('x'));
+        assert_eq!(h.app.ctx.servers.len(), 1);
+        h.key(KeyCode::Char('S'));
+        let s = h.draw();
+        assert!(h.modal_open() && s.contains("fermo tutti i 1 server?") && s.contains("squadra-cr"), "{s}");
+        h.key(KeyCode::Char('s'));
+        h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
+        stop_all(&mut h);
+    }
+
+    #[test]
+    fn start_another_model_when_it_fits() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Planned-Q4_K_M.gguf", "planned-cr");
+        // room for anything: the planner says it fits
+        ctx.hw.devs[0].total = 1 << 20;
+        ctx.hw.devs[0].free = 1 << 20;
+        ctx.state.last_model = Some(ps(&m)); // the picker starts on it
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx).sized(80, 24);
+        let s = h.draw();
+        assert!(s.contains("nessun server in esecuzione") && s.contains("0.0/1024.0 GiB"), "{s}");
+        h.key(KeyCode::Char('a'));
+        h.tick_until(|h| h.modal_open());
+        assert!(h.draw().contains("avvia · quale modello?"), "{}", h.draw());
+        h.key(KeyCode::Enter);
+        h.tick_until(|h| h.depth() == 2);
+        assert_eq!(h.title(), "planned-cr", "{:?}", h.toasts());
+        h.tick_until(|h| h.app.ctx.servers.first().is_some_and(|s| s.dash.m.health == "ok"));
+        stop_all(&mut h);
+    }
+
+    #[test]
+    fn the_planners_other_verdicts() {
+        let _servers = fake::shared_servers();
+        let (mut ctx, m) = super::servers::served("Roomy-Q4_K_M.gguf", "roomy-cr");
+        profile(&mut ctx, "spazio-cr");
+        start_router(&mut ctx, "spazio-cr");
+        let mut h = Harness::new(Box::new(ControlRoom::new()), ctx);
+        h.tick_until(|h| state_of(h, "/beta") == Some(IState::Unloaded));
+        let r = &h.app.ctx.servers[0];
+        router::load(&r.base, &r.api_key, "beta").unwrap();
+        h.tick_until(|h| state_of(h, "/beta") == Some(IState::Ready));
+        // fits after unloading beta: asked, beta unloaded, then the model starts
+        let beta = item(&h, "/beta").unwrap().key;
+        let start = Start { model: m.clone(), preset: crate::common::DEFAULT_PRESET.into() };
+        let room = ControlRoom::deciding(start, Verdict::AfterUnloading { unload: vec![beta] });
+        h.app.apply(Act::Push(Box::new(room)));
+        h.tick();
+        let s = h.draw();
+        assert!(h.modal_open() && s.contains("faccio spazio?") && s.contains("beta"), "{s}");
+        h.key(KeyCode::Enter); // yes is the default
+        h.tick_until(|h| h.depth() == 3);
+        assert_eq!(h.title(), "roomy-cr");
+        h.tick_until(|h| state_of(h, "/beta") == Some(IState::Unloaded));
+        h.key(KeyCode::Char('b')); // back to the room, it keeps running
+        // doesn't fit: the lighter preset
+        let lite = model("Lighter-Q4_K_M.gguf");
+        let mut p = preset::defaults(&lite);
+        p.insert("port".into(), free_port());
+        p.insert("alias".into(), "lighter-cr".into());
+        preset::put_named(&mut h.app.ctx.state, &lite, crate::common::DEFAULT_PRESET, &p);
+        preset::put_named(&mut h.app.ctx.state, &lite, "lite", &p);
+        let short = std::collections::BTreeMap::from([(fleet::Dev::Gpu(0), 1u64 << 30)]);
+        let start = Start { model: lite.clone(), preset: crate::common::DEFAULT_PRESET.into() };
+        let v = Verdict::NoRoom { short: short.clone(), lighter: Some(("lite".into(), vec![])) };
+        h.app.apply(Act::Push(Box::new(ControlRoom::deciding(start, v))));
+        h.tick();
+        let s = h.draw();
+        assert!(s.contains("memoria insufficiente") && s.contains("avvialo con «lite»"), "{s}");
+        assert!(s.contains("mancano GPU0 1.0 GiB"), "{s}");
+        h.key(KeyCode::Enter);
+        h.tick_until(|h| h.title() == "lighter-cr");
+        assert_eq!(preset::preset_name(&h.app.ctx.state, &lite), "lite", "started with the lighter one");
+        h.key(KeyCode::Char('b'));
+        // doesn't fit and nothing lighter: start it anyway, or cancel
+        let n = h.app.ctx.servers.len();
+        let start = Start { model: model("Heavy-Q4_K_M.gguf"), preset: crate::common::DEFAULT_PRESET.into() };
+        h.app.apply(Act::Push(Box::new(ControlRoom::deciding(start, Verdict::NoRoom { short, lighter: None }))));
+        h.tick();
+        let s = h.draw();
+        assert!(s.contains("avvialo lo stesso") && !s.contains("avvialo con"), "{s}");
+        let depth = h.depth();
+        h.key(KeyCode::End).key(KeyCode::Enter); // cancel
+        assert_eq!((h.depth(), h.app.ctx.servers.len()), (depth, n), "nothing started");
+        stop_all(&mut h);
     }
 }

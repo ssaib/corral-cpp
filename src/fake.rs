@@ -542,7 +542,19 @@ fn server(args: &[String]) -> i32 {
     };
     eprintln!("0.04.482.821 I srv    load_model: initializing, n_slots = 2, n_ctx_slot = 4096, kv_unified = 'true'");
     if router {
-        eprintln!("0.04.483.000 I srv  main: spawning server instance with name=alpha on port 40001");
+        // alpha's own server answers on the router's port: its /slots are the router's
+        eprintln!("0.04.483.000 I srv  main: spawning server instance with name=alpha on port {port}");
+        eprintln!("[{port}] 0.04.483.500 I srv    load_model: initializing, n_slots = 2, n_ctx_slot = 4096");
+        eprintln!(
+            "[{port}] 0.04.484.000 I slot print_timing: id  0 | task 1 | prompt eval time =      40.00 ms /    \
+             60 tokens (    0.67 ms per token,  1500.00 tokens per second)"
+        );
+        eprintln!(
+            "[{port}] 0.04.484.100 I slot print_timing: id  0 | task 1 |        eval time =     200.00 ms /     \
+             8 tokens (   25.00 ms per token,    40.00 tokens per second)"
+        );
+        let mut r = lock_router();
+        r.port = port.parse().unwrap_or(0);
     }
     eprintln!("0.04.486.940 I srv  llama_server: listening on http://{host}:{port}");
     let started = std::time::Instant::now();
@@ -589,7 +601,10 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
     let body = String::from_utf8_lossy(&body).to_string();
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
+    let asked_model = query.split('&').find_map(|kv| kv.strip_prefix("model=")).unwrap_or("").to_string();
     let send = |status: u16, kind: &str, text: String| {
         let head = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -616,22 +631,32 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
                 {"id":1,"n_ctx":4096,"is_processing":false}]"#
                 .into(),
         ),
-        ("GET", "/metrics") => send(
-            200,
-            "text/plain",
-            "# HELP llamacpp:prompt_tokens_total x\nllamacpp:prompt_tokens_total 1200\n\
-             llamacpp:tokens_predicted_total 340\nllamacpp:prompt_tokens_seconds 1500.5\n\
-             llamacpp:predicted_tokens_seconds 42.1\nllamacpp:requests_processing 1\n\
-             llamacpp:requests_deferred 0\nllamacpp:kv_cache_usage_ratio 0.25\n"
-                .into(),
-        ),
-        ("GET", "/models") if router => send(
-            200,
-            JSON,
-            r#"{"data":[{"id":"alpha","status":{"value":"loaded"}},{"id":"beta","status":{"value":"unloaded"}},
-                {"id":"gamma","status":{"value":"unloaded","failed":true,"exit_code":1}}]}"#
-                .into(),
-        ),
+        ("GET", "/metrics") => {
+            // a router's alpha serves a request; its other models are idle
+            let processing = u8::from(!router || asked_model == "alpha");
+            send(
+                200,
+                "text/plain",
+                format!(
+                    "# HELP llamacpp:prompt_tokens_total x\nllamacpp:prompt_tokens_total 1200\n\
+                     llamacpp:tokens_predicted_total 340\nllamacpp:prompt_tokens_seconds 1500.5\n\
+                     llamacpp:predicted_tokens_seconds 42.1\nllamacpp:requests_processing {processing}\n\
+                     llamacpp:requests_deferred 0\nllamacpp:kv_cache_usage_ratio 0.25\n"
+                ),
+            )
+        }
+        ("GET", "/models") if router => send(200, JSON, router_models()),
+        ("GET", "/models/sse") if router => router_events(&stream),
+        ("POST", "/models/load" | "/models/unload") if router => {
+            let id = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["model"].as_str().map(String::from));
+            let id = id.unwrap_or_default();
+            if !router_act(&id, path == "/models/load") {
+                return send(404, JSON, format!(r#"{{"error":{{"message":"model {id} not found"}}}}"#));
+            }
+            send(200, JSON, r#"{"success":true}"#.into())
+        }
         ("POST", "/models/load" | "/models/unload") => send(200, JSON, r#"{"success":true}"#.into()),
         ("GET", "/v1/models" | "/models") => send(200, JSON, format!(r#"{{"data":[{{"id":"{alias}"}}]}}"#)),
         ("GET", "/props") => {
@@ -683,6 +708,175 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
             r#"{"results":[{"index":1,"relevance_score":0.1},{"index":0,"relevance_score":0.9}]}"#.into(),
         ),
         _ => send(404, JSON, r#"{"error":{"message":"File Not Found"}}"#.into()),
+    }
+}
+
+// -- the fake router's models ------------------------------------------------------------------
+
+/// A model of the fake router: alpha loaded, beta on request, gamma failed to load.
+struct RouterModel {
+    id: &'static str,
+    state: &'static str,
+    failed: bool,
+    exit: Option<i64>,
+    /// bytes on the GPU once loaded (weights, KV cache, compute), as llama.cpp measures them
+    gpu: [u64; 3],
+}
+
+struct Router {
+    /// its own port: the loaded models answer there too (their /slots are the router's)
+    port: u16,
+    models: Vec<RouterModel>,
+    /// bumped on every change: the event streams send what changed
+    version: u64,
+}
+
+static ROUTER: Mutex<Router> = Mutex::new(Router { port: 0, models: Vec::new(), version: 0 });
+
+fn lock_router() -> std::sync::MutexGuard<'static, Router> {
+    let mut r = ROUTER.lock().unwrap_or_else(|e| e.into_inner());
+    if r.models.is_empty() {
+        const MIB: u64 = 1 << 20;
+        r.models = vec![
+            RouterModel {
+                id: "alpha",
+                state: "loaded",
+                failed: false,
+                exit: None,
+                gpu: [2048 * MIB, 256 * MIB, 128 * MIB],
+            },
+            RouterModel {
+                id: "beta",
+                state: "unloaded",
+                failed: false,
+                exit: None,
+                gpu: [1024 * MIB, 128 * MIB, 64 * MIB],
+            },
+            RouterModel {
+                id: "gamma",
+                state: "unloaded",
+                failed: true,
+                exit: Some(1),
+                gpu: [512 * MIB, 64 * MIB, 32 * MIB],
+            },
+        ];
+    }
+    r
+}
+
+/// One measurement in bytes, shaped like llama.cpp's (see router-memory-sample.json): the GPU,
+/// then the host and its buffer type.
+fn router_usage(m: &RouterModel, n_ctx: u64) -> serde_json::Value {
+    let [model, context, compute] = m.gpu;
+    serde_json::json!({"n_ctx": n_ctx, "devices": [
+        {"kind": "device", "name": "Vulkan0", "model": model, "context": context, "compute": compute,
+         "total": 12_878_610_432u64, "free": 11_961_565_184u64},
+        {"kind": "host", "name": "Host", "model": 95_705_856, "context": 0, "compute": 17_483_808},
+        {"kind": "buffer_type", "name": "CPU_REPACK", "model": 7_962_624, "context": 0, "compute": 0},
+    ]})
+}
+
+fn loaded_state(state: &str) -> bool {
+    matches!(state, "loaded" | "sleeping")
+}
+
+/// GET /models: each model's state, the arguments of its server (its --port once started), its
+/// metadata and its memory.
+fn router_models() -> String {
+    let r = lock_router();
+    let data: Vec<serde_json::Value> = r
+        .models
+        .iter()
+        .map(|m| {
+            let up = loaded_state(m.state) || m.state == "loading";
+            let port = if up { r.port.to_string() } else { "0".into() };
+            let file = format!("/fake/models/{}-Q4_K_M.gguf", m.id);
+            let mut status = serde_json::json!({"value": m.state, "args": ["llama-server", "--model", file, "--port", port]});
+            if m.failed {
+                status["failed"] = true.into();
+            }
+            if let Some(c) = m.exit {
+                status["exit_code"] = c.into();
+            }
+            let effective = if loaded_state(m.state) { router_usage(m, 4096) } else { serde_json::Value::Null };
+            serde_json::json!({
+                "id": m.id,
+                "status": status,
+                "meta": {"ftype": "Q4_K - Medium", "n_ctx": 4096, "n_ctx_train": 32768, "size": m.gpu[0]},
+                "memory": {"status": "measured", "min": router_usage(m, 2048), "max": router_usage(m, 4096), "effective": effective},
+            })
+        })
+        .collect();
+    serde_json::json!({ "data": data }).to_string()
+}
+
+/// POST /models/load (it loads in a moment) or /models/unload; false: no such model.
+fn router_act(id: &str, load: bool) -> bool {
+    let mut r = lock_router();
+    let Some(m) = r.models.iter_mut().find(|m| m.id == id) else { return false };
+    if load {
+        (m.state, m.failed, m.exit) = ("loading", false, None);
+        let id = id.to_string();
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(300));
+            let mut r = lock_router();
+            if let Some(m) = r.models.iter_mut().find(|m| m.id == id && m.state == "loading") {
+                m.state = "loaded";
+                r.version += 1;
+            }
+        });
+    } else {
+        (m.state, m.exit) = ("unloaded", None);
+    }
+    r.version += 1;
+    true
+}
+
+/// GET /models/sse: a status_change event for each model whose state changed, until the client
+/// goes (a keep-alive comment now and then finds out).
+fn router_events(stream: &TcpStream) {
+    let mut out = stream;
+    let head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if out.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let snapshot = || -> (u64, Vec<(String, String, bool)>) {
+        let r = lock_router();
+        (r.version, r.models.iter().map(|m| (m.id.to_string(), m.state.to_string(), m.failed)).collect())
+    };
+    let (mut seen, mut before) = snapshot();
+    let mut quiet = std::time::Instant::now();
+    loop {
+        thread::sleep(std::time::Duration::from_millis(50));
+        let (version, now) = snapshot();
+        let mut text = String::new();
+        if version != seen {
+            let r = lock_router();
+            for m in
+                r.models.iter().filter(|m| !before.iter().any(|b| b.0 == m.id && b.1 == m.state && b.2 == m.failed))
+            {
+                let mut data = serde_json::json!({"status": m.state});
+                if loaded_state(m.state) {
+                    data["memory"] = router_usage(m, 4096);
+                }
+                if let Some(c) = m.exit {
+                    data["exit_code"] = c.into();
+                }
+                let e = serde_json::json!({"model": m.id, "event": "status_change", "data": data});
+                text.push_str(&format!("data: {e}\n\n"));
+            }
+            (seen, before) = (version, now);
+        }
+        if text.is_empty() && quiet.elapsed() > std::time::Duration::from_secs(2) {
+            text.push_str(": keep-alive\n\n");
+        }
+        if !text.is_empty() {
+            quiet = std::time::Instant::now();
+            if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+                return; // the client went
+            }
+        }
     }
 }
 
