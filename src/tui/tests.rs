@@ -53,7 +53,6 @@ impl Harness {
     }
 
     /// For the test that holds run/ alone (`fake::all_servers`).
-    #[cfg(unix)]
     pub fn alone(screen: Box<dyn Screen>, ctx: Ctx) -> Self {
         let app = App::new(vec![screen], ctx);
         Self { app, width: 120, height: 36, _servers: None }
@@ -444,7 +443,6 @@ mod tune {
     }
 }
 
-#[cfg(unix)]
 mod installs {
     use super::*;
     use crate::fake;
@@ -453,6 +451,7 @@ mod installs {
     #[test]
     fn import_activate_update_and_remove() {
         let mut h = Harness::new(Box::new(Installs::new()), ctx());
+        let _turn = import_turn();
         h.key(KeyCode::Char('i'));
         assert!(h.modal_open());
         h.ctrl('u').typed(&ps(&fake::llama_cpp())).key(KeyCode::Enter);
@@ -652,25 +651,36 @@ mod local_models {
 }
 
 /// The tests that install the fake build b9999 (the same folder, removed and fetched again) take
-/// turns. Those tests need the fake llama.cpp, so they run on unix only: on Windows this, like
-/// `stop_all`, would be dead code, which clippy -D warnings refuses.
-#[cfg(unix)]
+/// turns.
 pub static RELEASE_B9999: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(unix)]
 pub fn release_turn() -> std::sync::MutexGuard<'static, ()> {
     RELEASE_B9999.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The tests that import the fake llama.cpp's folder take turns too: it's the same install for
+/// all of them, and each removes it at its end. Taken after the harness's hold on run/.
+pub fn import_turn() -> std::sync::MutexGuard<'static, ()> {
+    static IMPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    IMPORT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stop a server this process didn't start (`corral start`'s), and wait for it.
+pub fn stop_pid(pid: u32) {
+    // server::stop_pid is for the Unix tests only
+    #[cfg(unix)]
+    crate::server::stop_pid(pid, Duration::from_secs(5));
+    #[cfg(not(unix))]
+    crate::server::stop_pid_checked(pid, Duration::from_secs(5));
+}
+
 /// A port nobody listens on right now.
-#[cfg(unix)]
 pub fn free_port() -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port().to_string()
 }
 
 /// Stop what a test started, and wait for it: no fake server outlives its test.
-#[cfg(unix)]
 pub fn stop_all(h: &mut Harness) {
     for s in &mut h.app.ctx.servers {
         s.set_keep(false);
@@ -679,7 +689,6 @@ pub fn stop_all(h: &mut Harness) {
     h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
 }
 
-#[cfg(unix)]
 mod servers {
     use super::*;
     use crate::tui::config::Config;
@@ -787,7 +796,6 @@ mod servers {
     }
 }
 
-#[cfg(unix)]
 mod multi_model {
     use super::*;
     use crate::tui::router::Profiles;
@@ -804,7 +812,10 @@ mod multi_model {
         assert_eq!(h.title(), "squadra");
         h.key(KeyCode::Char('n'));
         assert!(h.modal_open());
-        h.click_on("Routed-Q4_K_M.gguf").key(KeyCode::Enter);
+        h.click_on("Routed-Q4_K_M.gguf");
+        if h.modal_open() {
+            h.key(KeyCode::Enter); // a click on the row already selected (the first, if it sorts first) picks it
+        }
         assert_eq!(h.app.ctx.state.routers["squadra"].models.len(), 1, "{}", h.draw());
         // the model's actions: its preset, its id, when it loads
         h.key(KeyCode::Home).key(KeyCode::Enter);
@@ -834,6 +845,9 @@ mod multi_model {
         h.tick_until(|h| h.app.ctx.servers.first().is_some_and(|s| s.dash.m.health == "ok"));
         h.tick_until(|h| h.draw().contains("beta"));
         h.key(KeyCode::Down).key(KeyCode::Enter); // load / unload a model
+        if h.modal_open() {
+            h.key(KeyCode::Char('s')); // the metrics came first: it's serving a request, unload anyway
+        }
         h.key(KeyCode::Char('t')).typed("ciao").key(KeyCode::Enter);
         h.tick_until(|h| h.draw().contains("modello finto"));
         h.key(KeyCode::Esc);
@@ -952,7 +966,6 @@ mod small_screens {
     }
 }
 
-#[cfg(unix)]
 mod with_fake_llama_cpp {
     use super::*;
     use crate::tui::config::Config;
@@ -1147,7 +1160,6 @@ mod with_fake_llama_cpp {
     }
 }
 
-#[cfg(unix)]
 mod commands {
     use std::process::ExitCode;
 
@@ -1165,7 +1177,7 @@ mod commands {
     impl Drop for StopCli {
         fn drop(&mut self) {
             for r in crate::server::running_now().into_iter().filter(|r| r.info.alias == "Cli") {
-                crate::server::stop_pid(r.pid, Duration::from_secs(5));
+                super::stop_pid(r.pid);
             }
         }
     }
@@ -1175,6 +1187,7 @@ mod commands {
         let _disk = fake::disk();
         let _servers = fake::shared_servers();
         let _stop = StopCli;
+        let _turn = import_turn();
         let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
         let m = model("Cli-Q4_K_M.gguf");
         let mut state = crate::common::State { install: Some(inst.name.clone()), ..Default::default() };
@@ -1211,7 +1224,6 @@ mod commands {
     }
 }
 
-#[cfg(unix)]
 mod remote_hosts {
     use super::*;
     use crate::tui::hosts::Hosts;
@@ -1327,7 +1339,6 @@ mod remote_hosts {
     }
 }
 
-#[cfg(unix)]
 mod more_flows {
     use super::*;
     use crate::tui::config::Config;
@@ -1490,6 +1501,7 @@ mod more_flows {
         assert!(matches!(models::check_update(&model).unwrap().1, models::Update::Changed(_)));
         let ctx = ctx();
         let mut h = Harness::new(Box::new(crate::tui::models::Models::new(&ctx)), ctx);
+        h.tick_until(|h| h.find("test/Update-GGUF").is_some()); // the list loads in the background
         h.select("test/Update-GGUF").key(KeyCode::Char('u'));
         h.tick_until(|h| h.modal_open());
         h.key(KeyCode::Char('s'));
@@ -1505,7 +1517,6 @@ mod more_flows {
     }
 }
 
-#[cfg(unix)]
 mod last_flows {
     use std::process::ExitCode;
 
@@ -1523,7 +1534,7 @@ mod last_flows {
     impl Drop for Stop {
         fn drop(&mut self) {
             for r in server::running_now().into_iter().filter(|r| self.0.contains(&r.info.alias.as_str())) {
-                server::stop_pid(r.pid, Duration::from_secs(5));
+                super::stop_pid(r.pid);
             }
         }
     }
@@ -1557,6 +1568,7 @@ mod last_flows {
         let _disk = fake::disk();
         let _servers = fake::shared_servers();
         let _stop = Stop(&["Fg", "crash-cli", "gruppo"]);
+        let _turn = import_turn();
         let inst = installs::import_dir(&fake::llama_cpp()).unwrap();
         let mut state = crate::common::State { install: Some(inst.name.clone()), ..Default::default() };
         let add = |state: &mut crate::common::State, name: &str, alias: &str, rpc: &str| {
@@ -1636,12 +1648,16 @@ mod last_flows {
     }
 
     /// Stop the adopted server: here (unlike a real next Corral) this process is its parent, so
-    /// once it ends it must be reaped, or it stays a zombie that looks alive.
+    /// once it ends it must be reaped, or it stays a zombie that looks alive (Unix: on Windows a
+    /// process that ended isn't alive, whoever holds it).
     fn stop_all_adopted(h: &mut Harness, pid: u32) {
         for s in &mut h.app.ctx.servers {
             s.set_keep(false);
             s.stop();
         }
+        #[cfg(not(unix))]
+        let _ = pid;
+        #[cfg(unix)]
         for _ in 0..200 {
             let reaped = unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
             if reaped == pid as i32 {
@@ -1652,16 +1668,19 @@ mod last_flows {
         h.tick_until(|h| h.app.ctx.servers.iter().all(|s| !s.running()));
     }
 
-    #[cfg(target_os = "linux")] // the old install is a Vulkan build: Linux has that variant
+    // the old install is a build of a variant this system's fake assets have: Linux's Vulkan,
+    // Windows' CPU
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn updating_a_release_and_a_source_install() {
         let _turn = super::release_turn();
         fake::serve_release();
+        let variant = if cfg!(windows) { "cpu" } else { "vulkan" };
         // an older release of the same variant, and a source build
         let old = installs::Install {
-            name: "rel-b9000-vulkan".into(),
+            name: format!("rel-b9000-{variant}"),
             kind: "release".into(),
-            backend: "vulkan".into(),
+            backend: variant.into(),
             bin_dir: ps(&fake::llama_cpp()),
             git_ref: Some("b9000".into()),
             flags: vec![],
@@ -1672,13 +1691,14 @@ mod last_flows {
         std::fs::write(dir.join("install.json"), serde_json::to_string(&old).unwrap()).unwrap();
         let mut h = Harness::new(Box::new(crate::tui::installs::Installs::new()), ctx());
         h.tick_until(|h| h.draw().contains("↑ b9999"));
-        h.select("rel-b9000-vulkan").key(KeyCode::Char('u'));
+        h.select(&old.name).key(KeyCode::Char('u'));
         assert!(h.modal_open(), "{:?}", h.toasts());
         h.key(KeyCode::Char('s'));
         assert_eq!(h.depth(), 2);
         h.tick_until(|h| h.depth() == 1);
-        assert!(h.toasts().iter().any(|t| t.contains("installata rel-b9999-vulkan")), "{:?}", h.toasts());
-        h.select("rel-b9000-vulkan").key(KeyCode::Char('x')).key(KeyCode::Char('s'));
+        let installed = format!("installata rel-b9999-{variant}");
+        assert!(h.toasts().iter().any(|t| t.contains(&installed)), "{:?}", h.toasts());
+        h.select(&old.name).key(KeyCode::Char('x')).key(KeyCode::Char('s'));
         assert!(!dir.exists());
         // a source install rebuilt at another ref (it fails at the fetch: no network in the tests)
         let src = installs::new_source("src-update-test", "cpu", "master", vec![]).unwrap();
@@ -1758,6 +1778,7 @@ mod interface {
 
     #[test]
     fn quitting_asks_about_the_servers_it_would_stop() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let mut h = with_server(Box::new(Menu::new()), sleeper("Quitter", "", false));
         h.ctrl('c');
         assert!(h.modal_open(), "a running server: quitting asks first");
@@ -1780,6 +1801,7 @@ mod interface {
 
     #[test]
     fn stop_them_and_quit() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let mut h = with_server(Box::new(Menu::new()), sleeper("Stopper", "", false));
         h.ctrl('c').key(KeyCode::Up).key(KeyCode::Enter); // the first row: stop them
         assert_eq!(h.depth(), 0);
@@ -1789,6 +1811,7 @@ mod interface {
 
     #[test]
     fn a_dashboard_never_stops_on_esc() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let s = sleeper("Sleepy", "/nonexistent/Sleepy-Q4_K_M.gguf", false);
         let live = Live::of(&s);
         let mut h = with_server(Box::new(Menu::new()), s);
@@ -1842,6 +1865,7 @@ mod interface {
 
     #[test]
     fn the_running_list_footer_and_an_empty_list() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let mut h = Harness::new(Box::new(Servers::new()), ctx());
         let s = h.draw();
         let footer = s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
@@ -1854,6 +1878,7 @@ mod interface {
 
     #[test]
     fn starting_a_model_that_already_runs_asks() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let m = model("Twice-Q4_K_M.gguf");
         let ctx0 = ctx();
         let config = crate::tui::config::Config::new(&ctx0, &m, None);
@@ -1879,6 +1904,7 @@ mod interface {
 
     #[test]
     fn a_change_to_a_running_preset_offers_a_restart() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let m = model("Change-Q4_K_M.gguf");
         let ctx0 = ctx();
         let config = crate::tui::config::Config::new(&ctx0, &m, None);
@@ -1896,6 +1922,7 @@ mod interface {
 
     #[test]
     fn the_router_dashboard_selects_and_asks_before_unloading_a_busy_model() {
+        let _servers = crate::fake::shared_servers(); // its sleeper starts before the harness
         let mut s = sleeper("squad", "", true);
         let busy = Status {
             id: "busy".into(),

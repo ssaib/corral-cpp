@@ -8,8 +8,8 @@
 //! What the script does with its file descriptors, done with handles: libtest's own "running 1
 //! test" goes to NUL, the tool's real output to a copy of this stdout whose number the child finds
 //! in CORRAL_FAKE_STDOUT (fd 3 on Unix). No exec on Windows: this process waits for the child and
-//! exits with its code, and a job object ends the child when this process is killed (Corral kills
-//! a server's whole tree anyway).
+//! exits with its code, and a job object ends the child (not what the child started) when this
+//! process is killed, as killing the exec'd process would (Corral kills a server's tree anyway).
 
 #[cfg(windows)]
 fn main() {
@@ -34,6 +34,7 @@ mod win {
     const HANDLE_FLAG_INHERIT: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
     #[repr(C)]
@@ -132,7 +133,8 @@ mod win {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             let mut limits = ExtendedLimits::default();
-            limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // the child alone: what it starts isn't in the job (a `corral start`'s server outlives it)
+            limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
             let size = std::mem::size_of::<ExtendedLimits>() as u32;
             let info = (&raw const limits).cast();
             if !job.is_null() && SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, info, size) != 0 {
