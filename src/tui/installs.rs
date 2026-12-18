@@ -383,12 +383,15 @@ impl Installs {
             ("remove", Answer::Yes) => {
                 if let Some(i) = self.pending.take() {
                     match inst::remove(&i) {
-                        Ok(()) => ctx.toast(trf!("deleted {}", "eliminata {}", i.name), OK),
+                        Ok(()) => {
+                            ctx.toast(trf!("deleted {}", "eliminata {}", i.name), OK);
+                            // only once it's gone: a delete that failed half-way leaves it the active one
+                            if ctx.state.install.as_ref() == Some(&i.name) {
+                                ctx.state.install = None;
+                                ctx.save();
+                            }
+                        }
                         Err(e) => ctx.error(e),
-                    }
-                    if ctx.state.install.as_ref() == Some(&i.name) {
-                        ctx.state.install = None;
-                        ctx.save();
                     }
                     ctx.reload_hw();
                     self.resume(ctx);
@@ -642,7 +645,8 @@ impl Screen for Installs {
             (Some("rebuild"), Some(i)) => self.ask_rebuild(ctx, i),
             _ => {}
         }
-        let Some((task, _, bar, checking)) = self.job.as_mut() else { return Act::None };
+        let Some((task, cancel, bar, checking)) = self.job.as_mut() else { return Act::None };
+        let cancelled = cancel.load(Ordering::Relaxed);
         let mut done = None;
         for m in task.poll() {
             match m {
@@ -657,6 +661,13 @@ impl Screen for Installs {
                 self.job = None;
                 super::notify(&trf!("updated to {}", "aggiornato a {}", i.name));
                 self.switch_to(ctx, &i.name, Some(version));
+            }
+            Some(Err(_)) if cancelled => {
+                self.job = None;
+                ctx.toast(
+                    tr!("update stopped: nothing changed", "aggiornamento interrotto: non è cambiato nulla"),
+                    WARN,
+                );
             }
             Some(Err(e)) => {
                 self.job = None;
@@ -964,7 +975,8 @@ impl Screen for ReleaseScreen {
                 }
             }
         }
-        let Some((task, _, bar)) = self.job.as_mut() else { return Act::None };
+        let Some((task, cancel, bar)) = self.job.as_mut() else { return Act::None };
+        let cancelled = cancel.load(Ordering::Relaxed);
         for m in task.poll() {
             match m {
                 Fetch::File(f) => *bar = Transfer::new(&f),
@@ -982,6 +994,11 @@ impl Screen for ReleaseScreen {
                     activate(ctx, &i);
                     self.job = None;
                     return Act::Pop;
+                }
+                Fetch::Done(Err(_)) if cancelled => {
+                    ctx.toast(tr!("install stopped", "installazione interrotta"), WARN);
+                    self.job = None;
+                    return Act::None;
                 }
                 Fetch::Done(Err(e)) => {
                     super::notify(tr!("llama.cpp install failed", "installazione di llama.cpp non riuscita"));
@@ -1294,7 +1311,9 @@ impl Screen for Build {
                 Act::Pop
             }
             Err(e) => {
-                super::notify(tr!("llama.cpp build failed", "build di llama.cpp non riuscita"));
+                if !self.cancel.load(Ordering::Relaxed) {
+                    super::notify(tr!("llama.cpp build failed", "build di llama.cpp non riuscita"));
+                }
                 if !self.is_update
                     && let Some(i) = &self.inst
                 {
@@ -1461,5 +1480,40 @@ mod tests {
         assert!(inst::downloading(name));
         assert!(!inst::downloading("../escape"), "only plain names");
         let _ = fs::remove_dir_all(staging);
+    }
+
+    /// R4-11: a delete that fails leaves the active install as it was.
+    #[test]
+    fn a_failed_delete_keeps_the_active_install() {
+        // registered under a name that is no folder name: `inst::remove` refuses it
+        let dir = crate::common::BASE.join("installs").join("r4-bad-name");
+        fs::create_dir_all(&dir).unwrap();
+        let i = Install { name: "r4/bad".into(), ..registered("r4-bad-name", "release", None) };
+        fs::write(dir.join("install.json"), serde_json::to_string(&i).unwrap()).unwrap();
+        let mut k = installs("r4/bad");
+        k.select("r4/bad").key(KeyCode::Char('x'));
+        assert!(k.modal_open(), "{}", k.draw());
+        k.key(KeyCode::Char('s'));
+        assert!(k.toasted("non valido"), "{:?}", k.toasts());
+        assert_eq!(k.ctx().state.install.as_deref(), Some("r4/bad"), "still the active one");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// R4-9: an update or an install the user stopped is no failure: no error, no notification.
+    #[test]
+    fn a_stopped_update_or_install_is_no_failure() {
+        let stopped = || Arc::new(AtomicBool::new(true));
+        let mut up = Installs::new();
+        up.started = true;
+        up.job = Some((Task::once(|| UpMsg::Done(Err("annullato".into()))), stopped(), Transfer::new(""), false));
+        let mut k = Kit::new(Box::new(up), ctx());
+        k.tick_until(|k| !k.app.ctx.toasts.is_empty());
+        assert!(k.toasted("aggiornamento interrotto") && !k.toasted("non riuscito"), "{:?}", k.toasts());
+        let mut rel = ReleaseScreen::new();
+        rel.load = None;
+        rel.job = Some((Task::once(|| Fetch::Done(Err("annullato".into()))), stopped(), Transfer::new("")));
+        let mut k = Kit::new(Box::new(rel), ctx());
+        k.tick_until(|k| !k.app.ctx.toasts.is_empty());
+        assert!(k.toasted("installazione interrotta") && !k.toasted("fallita"), "{:?}", k.toasts());
     }
 }

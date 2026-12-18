@@ -11,7 +11,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::dashboard::{self, copy};
+use super::dashboard;
 use super::widgets::*;
 use super::{Act, Answer, Ctx, Ev, Key, Screen, Task};
 use crate::common::*;
@@ -56,6 +56,9 @@ pub struct Config {
     specs: Option<Task<Vec<String>>>,              // the build's --spec-type values, being read
     spec_types: Option<Vec<String>>,               // … once read
     spec_rows: Vec<String>,                        // values offered by the open --spec-type chooser
+    loras: Option<Task<Vec<PathBuf>>>,             // the LoRA chooser's files, being found
+    /// the field (index in FIELDS) the open chooser is for: its answer may come after the cursor moved
+    asking: usize,
 }
 
 /// What the screen shows that is worked out from the preset (and asks the disk): made again
@@ -101,6 +104,8 @@ impl Config {
             specs: None,
             spec_types: None,
             spec_rows: vec![],
+            loras: None,
+            asking: 0,
         };
         c.table.list.set_len(c.rows().len());
         c
@@ -169,7 +174,13 @@ impl Config {
             ctx.error(e);
         }
         self.shown = None;
-        self.changed |= running_copy(ctx, &self.model).is_some();
+        self.changed |= self.running_this(ctx).is_some();
+    }
+
+    /// This model's server running here with the preset being edited (or one that didn't record its
+    /// preset: a restart runs the selected one, which is this): what `r` restarts to apply the edits.
+    fn running_this<'a>(&self, ctx: &'a Ctx) -> Option<&'a Server> {
+        running_copy(ctx, &self.model).filter(|s| s.preset().is_empty() || s.preset() == self.pname)
     }
 
     fn show(&self, ctx: &Ctx) -> Shown {
@@ -203,6 +214,7 @@ impl Config {
             return ctx.toast(msg, WARN);
         }
         let cur = self.preset[f.key].clone();
+        self.asking = i;
         if f.key == "spec_type" {
             return self.find_spec_types(ctx);
         }
@@ -212,10 +224,7 @@ impl Config {
                 .ask("list", choices_modal(pick(f.label), choices, &cur, tr!("(server default)", "(default server)"))),
             Choices::Mmproj => self.choose_file(ctx, pick(f.label), self.near.clone(), &cur),
             Choices::Model => self.find_drafts(ctx),
-            Choices::Lora => {
-                let loras = crate::models::all_paths(&ctx.state).into_iter().filter(|p| is_lora(p)).collect();
-                self.choose_file(ctx, pick(f.label), loras, &cur)
-            }
+            Choices::Lora => self.find_loras(ctx),
             Choices::Ot => {
                 let mut rows: Vec<_> = OT_PRESETS.iter().map(|(v, d)| vec![cell(pick(*d)), sp(*v, st(DIM))]).collect();
                 rows.push(vec![sp(tr!("none", "nessuno"), st(DIM)), cell("")]);
@@ -295,6 +304,17 @@ impl Config {
             let others = all.len() - found.len();
             (found, others)
         }));
+    }
+
+    /// The LoRA chooser first finds the LoRA files among the local models (in the background: the
+    /// folders and caches can be slow to walk).
+    fn find_loras(&mut self, ctx: &mut Ctx) {
+        if self.loras.is_some() {
+            return;
+        }
+        let state = ctx.state.clone();
+        self.loras =
+            Some(Task::once(move || crate::models::all_paths(&state).into_iter().filter(|p| is_lora(p)).collect()));
     }
 
     /// The models that can draft for this one (same tokenizer, much smaller), best first.
@@ -379,7 +399,9 @@ impl Config {
     }
 
     fn answer(&mut self, tag: &str, a: &Answer, ctx: &mut Ctx) {
-        let f = &FIELDS[self.field().unwrap_or(0)];
+        // the chooser's field, not the row under the cursor now: a chooser that reads the disk first
+        // (draft, LoRA) opens a moment later, and the cursor may have moved meanwhile
+        let f = &FIELDS[self.asking];
         let n_dev = ctx.hw.devs.len();
         let n_files = self.picks.len().max(1); // the "(none found)" row stands in for an empty list
         match (tag, a) {
@@ -452,12 +474,17 @@ impl Config {
                 self.set(ctx, "device", v);
             }
             ("defaults", Answer::Yes) => {
-                self.preset = self.defaults.clone();
+                // the API keys (handed out to clients), where it listens and the vision file stay
+                let mut p = self.defaults.clone();
+                for k in KEPT_BY_RESET {
+                    p.insert(k.into(), self.preset[k].clone());
+                }
+                self.preset = p;
                 self.store(ctx);
                 ctx.toast(tr!("preset back to the defaults", "preset riportato ai default"), OK);
             }
             ("restart", Answer::Yes) => {
-                if let Some(id) = running_copy(ctx, &self.model).map(|s| s.id) {
+                if let Some(id) = self.running_this(ctx).map(|s| s.id) {
                     match ctx.restart(id) {
                         Ok(()) => self.changed = false,
                         Err(e) => ctx.error(e),
@@ -594,9 +621,11 @@ impl Config {
                 ),
                 st(LOAD),
             )
-        } else if self.drafts.is_some() || self.specs.is_some() {
+        } else if self.drafts.is_some() || self.specs.is_some() || self.loras.is_some() {
             let what = if self.drafts.is_some() {
                 tr!("reading the local models' tokenizers…", "leggo i tokenizer dei modelli locali…")
+            } else if self.loras.is_some() {
+                tr!("looking for LoRA files in the model folders…", "cerco i file LoRA nelle cartelle modelli…")
             } else {
                 tr!("reading the build's speculative types…", "leggo i tipi speculative della build…")
             };
@@ -643,7 +672,7 @@ impl Screen for Config {
                 (KeyCode::Esc, "esc", tr!("cancel", "annulla")),
             ];
         }
-        let restart = self.changed && running_copy(ctx, &self.model).is_some();
+        let restart = self.changed && self.running_this(ctx).is_some();
         let mut k = vec![(KeyCode::Enter, tr!("enter", "invio"), tr!("edit", "modifica"))];
         if restart {
             k.push((KeyCode::Char('r'), "r", tr!("restart to apply", "riavvia per applicare")));
@@ -681,7 +710,7 @@ impl Screen for Config {
         let cmd_h = command_height(&cached.cmd, area.width, 6);
         let (help_title, mut help_lines) = self.help_panel();
         if self.changed
-            && let Some(s) = running_copy(ctx, &self.model)
+            && let Some(s) = self.running_this(ctx)
         {
             let msg = trf!(
                 "● {} is running with the old values: r restarts it to apply",
@@ -813,11 +842,12 @@ impl Screen for Config {
         }
         match key(ev) {
             Some(KeyCode::Char('a')) => start(ctx, &self.model, &self.preset),
-            Some(KeyCode::Char('r')) if running_copy(ctx, &self.model).is_some() => {
+            Some(KeyCode::Char('r')) if self.running_this(ctx).is_some() => {
                 let q = trf!(
-                    "restart {} with this preset? (requests in progress stop)",
-                    "riavvio {} con questo preset? (le richieste in corso si interrompono)",
-                    fname(&ps(&self.model))
+                    "restart {} with the preset {}? (requests in progress stop)",
+                    "riavvio {} col preset {}? (le richieste in corso si interrompono)",
+                    fname(&ps(&self.model)),
+                    self.pname
                 );
                 ctx.ask("restart", Modal::ask(&q, false));
                 Act::None
@@ -863,8 +893,10 @@ impl Screen for Config {
                 Act::None
             }
             Some(KeyCode::Char('d')) => {
-                let question =
-                    tr!("put every parameter back to its default?", "riporto tutti i parametri ai valori di default?");
+                let question = tr!(
+                    "put every parameter back to its default? (the API keys, host and mmproj stay)",
+                    "riporto tutti i parametri ai valori di default? (API key, host e mmproj restano)"
+                );
                 ctx.ask("defaults", Modal::ask(question, false));
                 Act::None
             }
@@ -888,6 +920,11 @@ impl Screen for Config {
         if let Some((found, others)) = super::answer(&mut self.drafts) {
             self.choose_draft(ctx, found, others);
         }
+        if let Some(loras) = super::answer(&mut self.loras) {
+            let f = &FIELDS[self.asking];
+            let cur = self.preset[f.key].clone();
+            self.choose_file(ctx, pick(f.label), loras, &cur);
+        }
         if let Some(types) = super::answer(&mut self.specs) {
             self.spec_types = Some(types.clone());
             self.choose_spec_type(ctx, &types);
@@ -904,6 +941,10 @@ impl Screen for Config {
         Act::None
     }
 }
+
+/// What "reset to defaults" leaves as it is: the API keys given to clients, where the server
+/// listens, the vision file found for the model.
+const KEPT_BY_RESET: [&str; 3] = ["api_key", "host", "mmproj"];
 
 /// This computer's running server of `model` (a single-model one).
 pub fn running_copy<'a>(ctx: &'a Ctx, model: &Path) -> Option<&'a Server> {
@@ -1118,11 +1159,19 @@ fn key_hint(k: &str) -> String {
     format!("{}••••••", k.chars().take(4).collect::<String>())
 }
 
-/// Copy a key; the toast that says so shows only its start.
+/// Copy a key (the system clipboard tool, else the terminal: as `dashboard::copy`); the toast that
+/// says so shows only its start, whatever its length.
 fn copy_key(ctx: &mut Ctx, key: &str) {
-    copy(ctx, key);
-    if let Some(t) = ctx.toasts.last_mut() {
-        t.msg = t.msg.replace(key, &key_hint(key));
+    let shown = key_hint(key);
+    // over ssh a clipboard tool would fill this machine's clipboard: the terminal reaches the user's
+    if !over_ssh() && server::clipboard(key) {
+        ctx.toast(trf!("✓ copied: {shown}", "✓ copiato: {shown}"), OK);
+    } else {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b]52;c;{}\x07", server::base64(key.as_bytes()));
+        let _ = out.flush();
+        ctx.toast(trf!("copied through the terminal (OSC 52): {shown}", "copiato via terminale (OSC 52): {shown}"), OK);
     }
 }
 
@@ -1366,6 +1415,7 @@ pub(crate) fn explain(f: &preset::Field) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::models::kit::Kit;
     use crate::tui::tests::{Harness, ctx};
 
     /// A GGUF with a tokenizer (gpt2 / qwen2, 3 tokens), then `padding` bytes.
@@ -1477,5 +1527,143 @@ mod tests {
         assert!(!spec_note("draft-simple", true).contains("nessun modello draft impostato"));
         assert!(spec_note("", true).contains("col modello draft"));
         assert_eq!(spec_note("future-kind", false), "");
+    }
+
+    /// A model of the test's own, outside the model folders (other tests' lists stay as they expect).
+    fn own_model(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("corral-r4-{tag}-{}", std::process::id()));
+        let m = dir.join("R4-Q4_K_M.gguf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&m, b"GGUF r4").unwrap();
+        m
+    }
+
+    /// R4-1: the draft chooser opens once the tokenizers are read; its answer goes to the draft
+    /// even when the cursor moved meanwhile.
+    #[test]
+    fn the_draft_chooser_sets_the_draft_wherever_the_cursor_went() {
+        let m = own_model("draft");
+        let c = ctx();
+        let mut k = Kit::new(Box::new(Config::new(&c, &m, None)), c);
+        k.select("modello draft").key(KeyCode::Enter);
+        k.key(KeyCode::Home); // the user moves while the tokenizers are read
+        k.tick_until(|k| k.modal_open());
+        k.key(KeyCode::Char('3')); // "path…"
+        k.ctrl('u').typed(&ps(&m)).key(KeyCode::Enter);
+        let p = preset::get_preset(&k.app.ctx.state, &m);
+        assert_eq!((p["alias"].as_str(), p["draft"].as_str()), ("R4", ps(&m).as_str()));
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// R4-12: the LoRA files are looked for in the background; the pick goes to the LoRA row.
+    #[test]
+    fn the_lora_chooser_reads_the_folders_in_the_background() {
+        let m = own_model("lora");
+        let c = ctx();
+        let mut k = Kit::new(Box::new(Config::new(&c, &m, None)), c);
+        k.key(KeyCode::Char('t')).select("adattatore LoRA").key(KeyCode::Enter);
+        assert!(!k.modal_open(), "no folder walk in on(): the chooser comes from tick");
+        k.key(KeyCode::Home);
+        k.tick_until(|k| k.modal_open());
+        assert!(k.draw().contains("adattatore LoRA"), "{}", k.draw());
+        let n = k.draw().lines().filter(|l| l.contains("percorso…")).count();
+        assert_eq!(n, 1);
+        k.key(KeyCode::End).key(KeyCode::Enter); // "path…"
+        k.ctrl('u').typed(&ps(&m)).key(KeyCode::Enter);
+        let p = preset::get_preset(&k.app.ctx.state, &m);
+        assert_eq!((p["alias"].as_str(), p["lora"].as_str()), ("R4", ps(&m).as_str()));
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// The editor of preset `edit` of a model running here with preset A (of A and B).
+    fn editing_while_a_runs(tag: &str, edit: &str) -> (Kit, PathBuf) {
+        let m = own_model(tag);
+        let mut c = ctx();
+        preset::add_preset(&mut c.state, &m, "A", Preset::new()).unwrap();
+        preset::add_preset(&mut c.state, &m, "B", Preset::new()).unwrap();
+        preset::select_preset(&mut c.state, &m, edit);
+        let mut info = crate::dashboard::Info { alias: format!("r4-{tag}"), model: ps(&m), ..Default::default() };
+        info.settings.push(("preset".into(), "A".into()));
+        c.servers.push(crate::tui::models::kit::sleeper(info));
+        let mut k = Kit::new(Box::new(Config::new(&c, &m, None)), c);
+        k.select("contesto").key(KeyCode::Enter).ctrl('u').typed("4096").key(KeyCode::Enter);
+        (k, m)
+    }
+
+    /// R4-2: editing preset B while the model runs with preset A: that server isn't B's, so no "r
+    /// restarts it to apply" (a restart would run A again).
+    #[test]
+    fn no_restart_to_apply_for_the_server_of_another_preset() {
+        let _servers = crate::fake::shared_servers();
+        let (mut k, m) = editing_while_a_runs("restart-b", "B");
+        let s = k.draw();
+        assert!(!s.contains("lo riavvia per applicarli"), "B's edits don't touch the server of A: {s}");
+        k.key(KeyCode::Char('r'));
+        assert!(!k.modal_open(), "{}", k.draw());
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// R4-2: editing the preset the server runs, r restarts it with that preset, and says which.
+    #[test]
+    fn restart_to_apply_runs_the_preset_edited() {
+        let _servers = crate::fake::shared_servers();
+        let (mut k, m) = editing_while_a_runs("restart-a", "A");
+        assert!(k.draw().contains("lo riavvia per applicarli"), "{}", k.draw());
+        k.key(KeyCode::Char('r'));
+        assert!(k.draw().contains("col preset A?"), "{}", k.draw());
+        k.key(KeyCode::Char('s'));
+        let ran: Vec<String> = k
+            .app
+            .ctx
+            .relaunch
+            .iter()
+            .map(|(_, r)| match r {
+                crate::tui::Relaunch::Model(_, p) => p.clone(),
+                crate::tui::Relaunch::Profile(n) => n.clone(),
+            })
+            .collect();
+        assert_eq!(ran, ["A"]);
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// R4-3: a long general key (`openssl rand -hex 32`) copied: the toast shows its start only.
+    #[test]
+    fn copying_a_long_key_shows_only_its_start() {
+        let m = own_model("longkey");
+        let mut c = ctx();
+        let key = "0123456789abcdef".repeat(4);
+        let mut p = preset::get_preset(&c.state, &m);
+        p.insert("api_key".into(), key.clone());
+        preset::put_preset(&mut c.state, &m, &p).unwrap();
+        let scope = KeyScope::Preset { model: m.clone(), name: "default".into() };
+        let mut k = Kit::new(Box::new(ApiKeys::new(scope)), c);
+        k.key(KeyCode::Home).key(KeyCode::Char('c'));
+        let t = k.toasts();
+        assert!(t.iter().any(|t| t.contains("0123••••••")), "{t:?}");
+        assert!(!t.iter().any(|t| t.contains(&key[..8])), "{t:?}");
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// R4-5: "reset to defaults" keeps the API keys, the host and the mmproj, and says so.
+    #[test]
+    fn reset_to_defaults_keeps_keys_host_and_mmproj() {
+        let m = own_model("reset");
+        let mut c = ctx();
+        let mut keys = Keys::default();
+        keys.add("phone").unwrap();
+        preset::set_keys(&mut c.state, &m, "default", &keys);
+        let mut p = preset::get_preset(&c.state, &m);
+        for (k, v) in [("host", "0.0.0.0"), ("mmproj", "/x/mmproj.gguf"), ("ctx", "4096")] {
+            p.insert(k.into(), v.into());
+        }
+        preset::put_preset(&mut c.state, &m, &p).unwrap();
+        let mut k = Kit::new(Box::new(Config::new(&c, &m, None)), c);
+        k.key(KeyCode::Char('d'));
+        assert!(k.draw().contains("API key, host e mmproj restano"), "{}", k.draw());
+        k.key(KeyCode::Char('s'));
+        let p = preset::get_preset(&k.app.ctx.state, &m);
+        assert_eq!(preset::keys_of(&k.app.ctx.state, &m, "default"), keys);
+        assert_eq!((p["host"].as_str(), p["mmproj"].as_str(), p["ctx"].as_str()), ("0.0.0.0", "/x/mmproj.gguf", "0"));
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
     }
 }

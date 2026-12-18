@@ -59,6 +59,9 @@ pub struct Tune {
     cards: Vec<Rect>,
     launch_after_save: bool,
     warned: bool, // the first tick: fresh VRAM figures, a word on the other servers
+    /// the command shown, and what it was made from (install, preset): made again only when they
+    /// change, since making it may write the preset's key file (no disk in draw)
+    shown: Option<(String, Preset, String)>,
 }
 
 impl Tune {
@@ -76,6 +79,7 @@ impl Tune {
             cards: vec![],
             launch_after_save: false,
             warned: false,
+            shown: None,
         };
         t.plan(ctx);
         t.run();
@@ -192,11 +196,22 @@ impl Tune {
         }
     }
 
-    fn command(&self, ctx: &Ctx) -> String {
+    /// The selected tier's command, its keys masked; made again only when the install or the
+    /// preset changes.
+    fn command(&mut self, ctx: &Ctx) -> String {
         let Some(i) = &ctx.hw.inst else { return "—".into() };
         let p = &self.rows[self.sel].preset;
+        if let Some((name, made_from, cmd)) = &self.shown
+            && *name == i.name
+            && made_from == p
+        {
+            return cmd.clone();
+        }
         let cmd = shell_join(&preset::build_cmd(&installs::server(i), &self.model, p, None));
-        masked(&cmd, &[p.get("api_key").map_or("", |k| k.as_str())])
+        let keys = preset::Keys::parse(p.get("api_key").map_or("", String::as_str));
+        let cmd = masked(&cmd, &keys.all());
+        self.shown = Some((i.name.clone(), p.clone(), cmd.clone()));
+        cmd
     }
 
     fn header(&self, ctx: &Ctx) -> Vec<Line<'static>> {
@@ -469,5 +484,34 @@ pub(crate) fn warn_others(ctx: &mut Ctx) {
             "⚠ {n} altri server attivi qui: usano VRAM e GPU, i risultati vengono più bassi"
         );
         ctx.toast(msg, WARN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::{Harness, ctx};
+
+    /// R4-6: the command is made once per preset, not at every frame: making it writes the preset's
+    /// key file, and draw doesn't touch the disk. The keys never show.
+    #[test]
+    fn the_command_is_not_made_again_at_every_frame() {
+        let dir = std::env::temp_dir().join(format!("corral-r4-tune-{}", std::process::id()));
+        let m = dir.join("R4Tune-Q4_K_M.gguf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&m, b"GGUF r4").unwrap();
+        let mut c = ctx();
+        let mut keys = preset::Keys::default();
+        keys.general.push("r4tunegeneralkey".into());
+        keys.add("r4phone").unwrap();
+        preset::set_keys(&mut c.state, &m, "default", &keys);
+        let path = preset::key_file(&keys, false).unwrap();
+        let mut h = Harness::new(Box::new(Tune::new(&c, &m)), c);
+        let screen = h.draw();
+        assert!(!screen.contains("r4tunegeneralkey") && !screen.contains(&keys.clients[0].1[..12]), "{screen}");
+        std::fs::remove_file(&path).unwrap();
+        h.draw();
+        assert!(!path.exists(), "the second frame wrote {} again", path.display());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

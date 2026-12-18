@@ -36,8 +36,9 @@ pub(crate) struct Room {
 /// is read again.
 type RoomKey = (Vec<u64>, u64, Vec<(u64, bool, Option<u64>)>);
 
-/// What a running server holds: its VRAM as measured (NVIDIA), else the size of its model files
-/// (a router: of the models it has loaded).
+/// The GPU memory a running server holds, which stopping it gives back: its VRAM as measured
+/// (NVIDIA), else the size of its model files when they are on a GPU (a router: of the models it
+/// has loaded on one). A server on the CPU holds none: stopping it frees RAM only.
 fn held_by(ctx: &Ctx, s: &Server) -> u64 {
     if let Some(mib) = s.dash.m.vram.filter(|&v| v > 0) {
         return mib << 20;
@@ -45,11 +46,46 @@ fn held_by(ctx: &Ctx, s: &Server) -> u64 {
     let size = |m: &str| if m.is_empty() { 0 } else { crate::preset::model_size(Path::new(m)) };
     let info = &s.dash.info;
     if !info.router {
-        return size(&info.model) + size(&info.mmproj);
+        // what it was started with; one adopted without its command: the model's preset
+        let on_gpu = match s.command() {
+            Some(cmd) => command_on_gpu(cmd),
+            None => preset_on_gpu(&crate::preset::get_preset(&ctx.state, Path::new(&info.model))),
+        };
+        return if on_gpu { size(&info.model) + size(&info.mmproj) } else { 0 };
     }
     let loaded = |id: &str| s.dash.m.models.iter().any(|m| m.id == id && m.state == "loaded");
     let entries = ctx.state.routers.get(&info.alias).map_or(&[][..], |p| &p.models);
-    entries.iter().filter(|e| loaded(&e.id)).map(|e| size(&e.model)).sum()
+    entries
+        .iter()
+        .filter(|e| loaded(&e.id) && preset_on_gpu(&crate::router::entry_preset(&ctx.state, e)))
+        .map(|e| size(&e.model))
+        .sum()
+}
+
+/// A preset that puts the model on a GPU: a device other than none, layers on the GPU other than 0.
+fn preset_on_gpu(p: &Preset) -> bool {
+    let get = |k: &str| p.get(k).map_or("", |v| v.trim());
+    get("device") != "none" && get("ngl") != "0"
+}
+
+/// A llama-server command line that puts the model on a GPU (see `preset_on_gpu`).
+fn command_on_gpu(cmd: &[String]) -> bool {
+    let value =
+        |flags: &[&str]| cmd.windows(2).rev().find(|w| flags.contains(&w[0].as_str())).map(|w| w[1].trim().to_string());
+    value(&["-dev", "--device"]).is_none_or(|d| d != "none")
+        && value(&["-ngl", "--n-gpu-layers", "--gpu-layers"]).is_none_or(|n| n != "0")
+}
+
+/// Whether the selected preset of a model at `path` lets llama.cpp spread it over all the GPUs
+/// (`hub::splittable`); a model with none saved runs on the defaults. No disk: the state only.
+pub(crate) fn splits(ctx: &Ctx, path: &Path) -> bool {
+    let named = ctx.state.presets.get(&ps(path));
+    named.and_then(|n| n.get(&crate::preset::preset_name(&ctx.state, path))).is_none_or(hub::splittable)
+}
+
+/// A model not downloaded yet: it will start on the defaults.
+pub(crate) fn new_model_splits() -> bool {
+    hub::splittable(&Preset::new())
 }
 
 impl Room {
@@ -60,6 +96,7 @@ impl Room {
             .iter()
             .filter(|s| s.running() && s.host().is_none())
             .map(|s| (s.dash.alias().to_string(), held_by(ctx, s)))
+            .filter(|(_, bytes)| *bytes > 0) // on the CPU: stopping it frees no VRAM
             .collect();
         Self { free: ctx.hw.devs.iter().map(|d| d.free << 20).collect(), ram: ctx.hw.ram, held }
     }
@@ -70,8 +107,15 @@ impl Room {
         (ctx.hw.devs.iter().map(|d| d.free).collect(), ctx.hw.ram, servers)
     }
 
+    /// The free VRAM of all the GPUs together (llama.cpp's default: the model spread over them).
     pub fn budget(&self) -> u64 {
-        hub::budget(&self.free, true)
+        self.budget_for(true)
+    }
+
+    /// The free VRAM a model gets: all the GPUs', or the roomiest one's (`split` false: a preset
+    /// pinned to one device).
+    pub fn budget_for(&self, split: bool) -> u64 {
+        hub::budget(&self.free, split)
     }
 
     fn held_total(&self) -> u64 {
@@ -83,10 +127,11 @@ impl Room {
         hub::too_big(need, self.budget() + self.held_total(), self.ram)
     }
 
-    /// Where a model needing `need` bytes runs now, next to what's running; when it fits on the
-    /// GPUs only once some servers stop, which (the fewest, the biggest first).
-    pub fn label(&self, need: u64) -> (String, u32) {
-        let (label, color) = hub::fits_now(need, &self.free, true, self.ram);
+    /// Where a model needing `need` bytes runs now, next to what's running (`split`: spread over
+    /// all the GPUs, see `splits`); when it fits on the GPUs only once some servers stop, which
+    /// (the fewest, the biggest first).
+    pub fn label(&self, need: u64, split: bool) -> (String, u32) {
+        let (label, color) = hub::fits_now(need, &self.free, split, self.ram);
         if color == OK || self.held.is_empty() {
             return (label.into(), color);
         }
@@ -96,7 +141,7 @@ impl Room {
         for (name, bytes) in held {
             freed += bytes;
             names.push(name);
-            if need <= self.budget() + freed {
+            if need <= self.budget_for(split) + freed {
                 let who = names.join(", ");
                 return (trf!("GPU after stopping {who}", "GPU fermando {who}"), SLOT);
             }
@@ -259,7 +304,8 @@ impl Screen for Search {
             .results
             .iter()
             .map(|(cat, m)| {
-                let (fit, color) = hub::repo_need(m).map_or(("?".to_string(), DIM), |n| room.label(n));
+                let (fit, color) =
+                    hub::repo_need(m).map_or(("?".to_string(), DIM), |n| room.label(n, new_model_splits()));
                 let mut row = if self.suggest { vec![sp(*cat, st(SLOT))] } else { vec![] };
                 row.extend([
                     sp(m.id.clone(), bold(FG)),
@@ -498,6 +544,7 @@ impl Screen for RepoScreen {
         let [info, table, dl] =
             Layout::vertical([Constraint::Length(2), Constraint::Fill(1), Constraint::Length(dl_h)]).areas(area);
         let room = &self.live.room;
+        let dest = hub::repo_dir(&self.repo);
         let mm_size = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
         let mut l = vec![Line::from(sp(
             trf!(
@@ -522,7 +569,8 @@ impl Screen for RepoScreen {
             .iter()
             .map(|q| {
                 let need = q.size + mm_size + OVERHEAD;
-                let (label, color) = room.label(need);
+                let split = q.files.first().is_none_or(|f| splits(ctx, &hub::local(&dest, &f.0)));
+                let (label, color) = room.label(need, split);
                 let parts = if q.files.len() > 1 { trf!("{} parts", "{} parti", q.files.len()) } else { String::new() };
                 vec![
                     sp(q.quant.clone(), bold(FG)),
@@ -628,7 +676,10 @@ impl Screen for RepoScreen {
             && ctx.devices_known()
         {
             let mm = self.mm_default.map_or(0, |i| rf.mmprojs[i].1);
-            let rec = hub::recommend_now(&rf.quants, &self.live.room.free, true, mm);
+            // a quant already here with a preset pinned to one GPU: the recommendation counts one
+            let dest = hub::repo_dir(&self.repo);
+            let split = rf.quants.iter().all(|q| q.files.first().is_none_or(|f| splits(ctx, &hub::local(&dest, &f.0))));
+            let rec = hub::recommend_now(&rf.quants, &self.live.room.free, split, mm);
             if !std::mem::replace(&mut self.marked, true) {
                 self.list = List::new(rec.unwrap_or(0));
             }
@@ -671,7 +722,7 @@ mod tests {
     use super::*;
     use crate::dashboard::Info;
     use crate::installs::Device;
-    use crate::tui::models::kit::{Kit, sleeper};
+    use crate::tui::models::kit::{Kit, sleeper, sleeper_with};
     use crate::tui::tests::{ctx, gpu};
 
     const GIB: u64 = 1 << 30;
@@ -688,15 +739,19 @@ mod tests {
     fn what_fits_next_to_the_running_models() {
         let r = room();
         assert_eq!(r.budget(), 12 * GIB, "llama.cpp splits a model over both GPUs");
-        assert_eq!(r.label(10 * GIB), ("GPU".to_string(), OK));
-        assert_eq!(r.label(15 * GIB), ("GPU fermando big".to_string(), SLOT), "the fewest servers, biggest first");
-        assert_eq!(r.label(21 * GIB), ("GPU fermando big, small".to_string(), SLOT));
-        assert_eq!(r.label(40 * GIB), ("troppo grande".to_string(), ERR), "not even with both stopped");
+        assert_eq!(r.label(10 * GIB, true), ("GPU".to_string(), OK));
+        assert_eq!(
+            r.label(15 * GIB, true),
+            ("GPU fermando big".to_string(), SLOT),
+            "the fewest servers, biggest first"
+        );
+        assert_eq!(r.label(21 * GIB, true), ("GPU fermando big, small".to_string(), SLOT));
+        assert_eq!(r.label(40 * GIB, true), ("troppo grande".to_string(), ERR), "not even with both stopped");
         assert!(r.too_big(40 * GIB) && !r.too_big(30 * GIB), "30 GiB runs on GPU+RAM once they stop");
         let s = r.summary();
         assert!(s.contains("VRAM libera 12.0 GiB su 2 GPU") && s.contains("accanto ai 2 modelli attivi qui"), "{s}");
         let alone = Room { held: vec![], ..room() };
-        assert_eq!(alone.label(15 * GIB), ("GPU+RAM".to_string(), WARN));
+        assert_eq!(alone.label(15 * GIB, true), ("GPU+RAM".to_string(), WARN));
         assert!(!alone.summary().contains("accanto"));
         assert_eq!(Room::default().summary(), "nessuna GPU · RAM disponibile 0 B");
     }
@@ -739,5 +794,48 @@ mod tests {
         }
         k.tick();
         assert!(!k.draw().contains("●"), "{}", k.draw());
+    }
+
+    /// R4-10: a server on the CPU (-ngl 0, or -dev none) holds no VRAM: stopping it isn't offered
+    /// as the way to fit a model on the GPUs.
+    #[test]
+    fn servers_on_the_cpu_free_no_vram() {
+        let _servers = crate::fake::shared_servers();
+        let mut c = ctx();
+        let m = crate::hub::models_dir().join("test__R4Cpu").join("R4Cpu-Q4_0.gguf");
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(&m, vec![7u8; 4096]).unwrap();
+        let info = |alias: &str| Info { alias: alias.into(), model: ps(&m), ..Info::default() };
+        let args = |more: &[&str]| {
+            let mut v = vec!["-m".to_string(), ps(&m)];
+            v.extend(more.iter().map(|s| s.to_string()));
+            v
+        };
+        c.servers.push(sleeper_with(info("r4-gpu"), &args(&[])));
+        c.servers.push(sleeper_with(info("r4-cpu"), &args(&["-ngl", "0"])));
+        c.servers.push(sleeper_with(info("r4-nodev"), &args(&["-dev", "none"])));
+        let room = Room::now(&c);
+        assert_eq!(room.held, [("r4-gpu".to_string(), 4096)], "only the one on a GPU");
+        assert!(command_on_gpu(&args(&["-ngl", "99"])) && !command_on_gpu(&args(&["--n-gpu-layers", "0"])));
+        let p = |k: &str, v: &str| Preset::from([(k.to_string(), v.to_string())]);
+        assert!(
+            preset_on_gpu(&Preset::new()) && !preset_on_gpu(&p("device", "none")) && !preset_on_gpu(&p("ngl", "0"))
+        );
+        let _ = std::fs::remove_dir_all(m.parent().unwrap());
+    }
+
+    /// R2-11: a model whose preset is pinned to one GPU is sized on that GPU, not on all of them.
+    #[test]
+    fn a_preset_pinned_to_one_gpu_is_sized_on_it() {
+        let mut c = ctx();
+        let m = crate::hub::models_dir().join("test__R4Pin").join("R4Pin-Q4_0.gguf");
+        assert!(splits(&c, &m), "nothing saved: the defaults spread it");
+        let mut p = crate::preset::get_preset(&c.state, &m);
+        p.insert("device".into(), "Vulkan1".into());
+        crate::preset::put_preset(&mut c.state, &m, &p).unwrap();
+        assert!(!splits(&c, &m), "pinned to Vulkan1");
+        let r = Room { held: vec![], ..room() };
+        assert_eq!(r.label(10 * GIB, true).0, "GPU", "12 GiB over both");
+        assert_eq!(r.label(10 * GIB, false).0, "GPU+RAM", "6 GiB on the one it's pinned to");
     }
 }

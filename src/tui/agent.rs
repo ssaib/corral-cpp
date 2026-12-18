@@ -31,15 +31,25 @@ struct Wizard {
 pub struct Agents {
     list: List,
     wiz: Option<Wizard>,
+    /// the local models being found for recipe `.0` (the folders and caches can be slow to walk)
+    scan: Option<(usize, Task<Vec<PathBuf>>)>,
 }
 
 impl Agents {
     pub fn new() -> Self {
-        Self { list: List::new(0), wiz: None }
+        Self { list: List::new(0), wiz: None, scan: None }
     }
 
-    fn start(&mut self, i: usize, ctx: &mut Ctx) {
-        let models = crate::models::all_paths(&ctx.state);
+    /// Recipe `i`: first the local models, found in the background; `found` goes on from there.
+    fn start(&mut self, i: usize, ctx: &Ctx) {
+        if self.scan.is_some() {
+            return;
+        }
+        let state = ctx.state.clone();
+        self.scan = Some((i, Task::once(move || crate::models::all_paths(&state))));
+    }
+
+    fn found(&mut self, i: usize, models: Vec<PathBuf>, ctx: &mut Ctx) {
         if models.is_empty() {
             return ctx.error(tr!(
                 "no local models: download one (menu › search HF)",
@@ -113,6 +123,10 @@ impl Agents {
             t.push(Line::from(vec![sp("• router     ", bold(WARN)), sp(o.join(" · "), st(DIM))]));
         }
         t.push(Line::default());
+        if self.scan.is_some() {
+            let msg = tr!("looking for the local models…", "cerco i modelli locali…");
+            t.push(Line::from(sp(format!("{} {msg}", spinner()), st(LOAD))));
+        }
         let made = ctx.state.routers.contains_key(r.key);
         t.push(Line::from(sp(
             if made {
@@ -210,6 +224,17 @@ impl Screen for Agents {
             _ => Act::Pass,
         }
     }
+
+    fn tick(&mut self, ctx: &mut Ctx) -> Act {
+        if let Some((i, task)) = self.scan.as_mut()
+            && let Some(models) = task.poll().pop()
+        {
+            let i = *i;
+            self.scan = None;
+            self.found(i, models, ctx);
+        }
+        Act::None
+    }
 }
 
 // -- export ----------------------------------------------------------------------------------------
@@ -222,6 +247,8 @@ pub struct Export {
     fmt: usize,
     texts: Vec<(String, String, String)>, // per format: file, where it goes, text
     lacking: Vec<bool>,                   // per format: the server wants a key and its client has none
+    /// the keys the texts were made with: never shown, even once the router has stopped or gone
+    secrets: Vec<String>,
     ids: Vec<String>,
     view: ScrollView, // the config shown: a document, opened at its top
     tabs: Zones<usize>,
@@ -249,6 +276,7 @@ impl Export {
             fmt: 0,
             texts: vec![],
             lacking: vec![],
+            secrets: vec![],
             ids: vec![],
             view: Self::document(),
             tabs: Zones::default(),
@@ -286,6 +314,9 @@ impl Export {
     fn target(&self, ctx: &Ctx) -> agent::Target {
         if let Some(s) = self.server.and_then(|id| ctx.servers.iter().find(|s| s.id == id)) {
             let models = s.served().to_vec();
+            // only the key Corral uses on that host is known here (watch's hello): every client gets
+            // it. Once the hello carries the remote profile's whole key list (an additive field kept
+            // by Server::remote), put that list in `key` and each format gets its client's own key.
             return agent::Target { name: self.name.clone(), base: s.base.clone(), key: s.api_key.clone(), models };
         }
         let prof = ctx.state.routers.get(&self.name).cloned().unwrap_or_default();
@@ -298,6 +329,10 @@ impl Export {
         self.ids = t.models.iter().map(|m| m.id.clone()).collect();
         self.texts = (0..FORMATS.len()).map(|i| agent::render(i, &t)).collect();
         self.lacking = (0..FORMATS.len()).map(|i| t.lacks_key(i)).collect();
+        self.secrets = preset::Keys::parse(&t.key).all().into_iter().map(String::from).collect();
+        if !t.key.trim().is_empty() {
+            self.secrets.push(t.key.clone());
+        }
     }
 
     fn test(&mut self, ctx: &mut Ctx) {
@@ -380,6 +415,8 @@ impl Screen for Export {
         let mut secrets: Vec<String> =
             here.map(|p| router::keys(p).all().into_iter().map(String::from).collect()).unwrap_or_default();
         secrets.extend(self.live(ctx).map(|s| s.api_key.clone()));
+        secrets.extend(self.secrets.iter().cloned());
+        secrets.sort_by_key(|k| std::cmp::Reverse(k.len())); // a key inside a longer value: the value first
         let mut shown = text.clone();
         for key in secrets.iter().filter(|k| !k.is_empty()) {
             shown = shown.replace(key, "•••");
@@ -402,6 +439,15 @@ impl Screen for Export {
                 trf!(
                     "⚠ no key for this client: add one named «{client}» (or a general one) in the profile's API keys",
                     "⚠ nessuna chiave per questo client: aggiungine una di nome «{client}» (o una generale) nelle API key del profilo"
+                ),
+                st(WARN),
+            )
+        } else if self.server.is_some() && !self.secrets.is_empty() {
+            // its host tells this computer only the key Corral uses there, not the clients' own ones
+            sp(
+                tr!(
+                    "⚠ a router of another computer: every format gets the key Corral uses there; its clients' own keys are exported on its host",
+                    "⚠ router di un altro computer: ogni formato riceve la chiave che Corral usa lì; le chiavi dei singoli client si esportano sul suo host"
                 ),
                 st(WARN),
             )
@@ -493,5 +539,74 @@ mod tests {
         h.key(KeyCode::Tab); // Qwen Code: none of its own, no general one
         let screen = h.draw();
         assert!(screen.contains("nessuna chiave per questo client") && screen.contains("«qwen-code»"), "{screen}");
+    }
+
+    /// A profile with client keys only (aider, open-webui), its router running here: each format
+    /// gets its own client's key, never Corral's own (R2-1), and no key shows on the screen.
+    #[test]
+    fn a_running_routers_exports_give_each_client_its_key() {
+        let _servers = crate::fake::shared_servers();
+        let mut c = ctx();
+        let mut prof = router::Profile::default();
+        let mut keys = preset::Keys::default();
+        let aider = keys.add("aider").unwrap();
+        let webui = keys.add("open-webui").unwrap();
+        router::set_keys(&mut prof, &keys);
+        c.state.routers.insert("r2keys".into(), prof);
+        let info = crate::dashboard::Info { alias: "r2keys".into(), router: true, ..Default::default() };
+        let mut s = crate::tui::models::kit::sleeper(info);
+        s.api_key = aider.clone(); // the key file's first line: what Corral itself uses
+        c.servers.push(s);
+        let e = Export::new(&c, "r2keys");
+        assert!(e.live(&c).is_some(), "the router runs");
+        let text = |i: usize| e.texts[i].2.clone();
+        assert!(text(4).contains(&webui) && !text(4).contains(&aider), "Open WebUI: {}", text(4));
+        assert!(text(7).contains(&aider) && !text(7).contains(&webui), "aider: {}", text(7));
+        let mut h = Harness::new(Box::new(e), c);
+        for _ in FORMATS {
+            let screen = h.draw();
+            assert!(!screen.contains(&aider[..12]) && !screen.contains(&webui[..12]), "{screen}");
+            h.key(KeyCode::Tab);
+        }
+    }
+
+    /// The configs of a router on another computer: its key never shows, even once it has stopped
+    /// (R4-4).
+    #[test]
+    fn a_remote_routers_key_stays_hidden_after_it_stops() {
+        let _servers = crate::fake::shared_servers();
+        let mut c = ctx();
+        let mut s = crate::tui::models::kit::sleeper(crate::dashboard::Info {
+            alias: "r4-remote".into(),
+            ..Default::default()
+        });
+        s.api_key = "SECRETSECRETSECRETSECRET".into();
+        let id = s.id;
+        c.servers.push(s);
+        let mut k = crate::tui::models::kit::Kit::new(Box::new(Export::remote(&c, id)), c);
+        k.key(KeyCode::Tab); // Qwen Code: its env has the key
+        assert!(!k.draw().contains("SECRETSECRET"), "{}", k.draw());
+        assert!(k.draw().contains("ogni formato riceve la chiave che Corral usa lì"), "{}", k.draw());
+        k.ctx().servers[0].stop();
+        k.tick_until(|k| !k.app.ctx.servers[0].running());
+        assert!(!k.draw().contains("SECRETSECRET"), "{}", k.draw());
+        k.ctx().servers.clear(); // gone from the list too
+        assert!(!k.draw().contains("SECRETSECRET"), "{}", k.draw());
+    }
+
+    /// R4-12: a recipe finds the local models in the background (no folder walk in on()), then
+    /// asks for the first role.
+    #[test]
+    fn a_recipe_finds_the_models_in_the_background() {
+        let dir = crate::hub::models_dir().join("test__R4Agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("R4Agents-Q4_0.gguf"), b"GGUF r4").unwrap();
+        let mut k = crate::tui::models::kit::Kit::new(Box::new(Agents::new()), ctx());
+        k.draw();
+        k.key(KeyCode::Enter);
+        assert!(!k.modal_open(), "the chooser comes from tick: {}", k.draw());
+        k.tick_until(|k| k.modal_open());
+        assert!(k.draw().contains("(1/"), "{}", k.draw());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

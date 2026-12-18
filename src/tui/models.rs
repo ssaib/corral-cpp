@@ -17,7 +17,8 @@ use crate::models::{self, Imported, Local, Update};
 use crate::server::Server;
 use crate::{preset, router};
 
-type Checked = Result<(String, Update), String>;
+/// The model checked, and what Hugging Face says of it.
+type Checked = (PathBuf, Result<(String, Update), String>);
 /// The models found, and whether each has an mmproj next to it.
 type Found = (Vec<Local>, Vec<bool>);
 
@@ -158,11 +159,13 @@ pub struct Models {
     scan: Option<Task<Found>>, // the folders and caches being read (they can be slow, P6)
     scanned: bool,             // rows holds a finished scan
     check: Option<Task<Checked>>,
-    plan: Vec<PathBuf>,      // files the pending delete removes
-    target: Option<PathBuf>, // the model of the pending delete / update
-    repo: String,            // repo of the pending update
-    dir: usize,              // extra folder pending removal
-    filter: String,          // `/`: words to look for in name, folder, quant, tags
+    plan: Vec<PathBuf>,        // files the pending delete removes
+    target: Option<PathBuf>,   // the model of the pending delete
+    updating: Option<PathBuf>, // the model of the pending update (the one checked)
+    tagging: Option<PathBuf>,  // the model whose tags are being typed
+    repo: String,              // repo of the pending update
+    dir: usize,                // extra folder pending removal
+    filter: String,            // `/`: words to look for in name, folder, quant, tags
     guard: Guard,
 }
 
@@ -177,6 +180,8 @@ impl Models {
             check: None,
             plan: vec![],
             target: None,
+            updating: None,
+            tagging: None,
             repo: String::new(),
             dir: 0,
             filter: String::new(),
@@ -275,7 +280,7 @@ impl Models {
 
     /// Open the repo to download the model again, unless a server holds the file now.
     fn update(&mut self, ctx: &mut Ctx) -> Act {
-        let Some(m) = self.target.clone() else { return Act::None };
+        let Some(m) = self.updating.clone() else { return Act::None };
         if !self.guard.free(ctx, fname(&ps(&m)), model_users(ctx, &m), "update") {
             return Act::None;
         }
@@ -310,7 +315,7 @@ impl Models {
                 }
             }
             ("tags", Answer::Text(t)) => {
-                if let Some(m) = self.target.take() {
+                if let Some(m) = self.tagging.take() {
                     models::set_tags(&mut ctx.state, &m, t);
                     ctx.save();
                 }
@@ -388,7 +393,7 @@ impl Models {
             "words of your own, with commas between them (empty = none); / finds them",
             "parole tue, separate da virgole (vuoto = nessuna); / le trova"
         );
-        self.target = Some(m);
+        self.tagging = Some(m);
         ctx.ask("tags", Modal::prompt(&title, hint, &now));
     }
 
@@ -613,8 +618,7 @@ impl Screen for Models {
                         );
                     } else {
                         let p = m.path.clone();
-                        self.target = Some(p.clone());
-                        self.check = Some(Task::once(move || models::check_update(&p)));
+                        self.check = Some(Task::once(move || (p.clone(), models::check_update(&p))));
                     }
                 }
             }
@@ -654,7 +658,7 @@ impl Screen for Models {
             _ => {}
         }
         if let Some(t) = self.check.as_mut()
-            && let Some(r) = t.poll().pop()
+            && let Some((checked, r)) = t.poll().pop()
         {
             self.check = None;
             match r {
@@ -677,6 +681,7 @@ impl Screen for Models {
                         st(FG),
                     )));
                     self.repo = repo.clone();
+                    self.updating = Some(checked);
                     ctx.ask(
                         "update",
                         Modal::confirm(&trf!("new version on {repo}", "nuova versione su {repo}"), body, true),
@@ -1250,5 +1255,38 @@ mod tests {
         import(&mut k, &plain);
         assert!(!k.modal_open() && k.toasted("importato \"plain\""), "{:?}", k.toasts());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// R4-8: an update check that ends after the tags of another model were asked (and given up):
+    /// the update is about the model checked, and so is its in-use guard.
+    #[test]
+    fn an_update_check_stays_with_the_model_checked() {
+        let _servers = crate::fake::shared_servers();
+        let a = model("test__R4Upd", "R4Upd-A-Q4_0.gguf");
+        let _b = model("test__R4Upd", "R4Upd-B-Q4_0.gguf");
+        let mut c = ctx();
+        c.servers.push(sleeper(Info { alias: "r4-upd".into(), model: ps(&a), ..Info::default() }));
+        let mut m = Models::new(&c);
+        // the check of A, answered when the test says so
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let checked = a.clone();
+        m.check = Some(Task::once(move || {
+            let _ = wait.recv();
+            (checked, Ok(("test/R4Upd".to_string(), Update::Changed(vec!["R4Upd-A-Q4_0.gguf".into()]))))
+        }));
+        let mut k = Kit::new(Box::new(m), c);
+        k.tick_until(|k| k.draw().contains("R4Upd-B"));
+        k.select("R4Upd-B").key(KeyCode::Char('t'));
+        assert!(k.modal_open());
+        k.key(KeyCode::Esc); // tags of B: given up
+        go.send(()).unwrap();
+        k.tick_until(|k| k.modal_open());
+        assert!(k.draw().contains("nuova versione su test/R4Upd"), "{}", k.draw());
+        k.key(KeyCode::Char('s'));
+        let s = k.draw();
+        assert!(s.contains("R4Upd-A-Q4_0.gguf è in uso") && s.contains("r4-upd"), "the guard is A's: {s}");
+        k.key(KeyCode::Char('n'));
+        assert!(a.exists());
+        let _ = fs::remove_dir_all(a.parent().unwrap());
     }
 }

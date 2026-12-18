@@ -164,7 +164,6 @@ pub fn budget(free: &[u64], split: bool) -> u64 {
 
 /// Whether a preset lets llama.cpp spread the model over several GPUs: no single device chosen,
 /// no split mode "none".
-#[allow(dead_code)] // API for the screens, not wired yet
 pub fn splittable(p: &Preset) -> bool {
     let device = p.get("device").map_or("", String::as_str);
     let extra = shell_split(p.get("extra").map_or("", String::as_str));
