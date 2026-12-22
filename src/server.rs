@@ -643,11 +643,20 @@ pub fn add_rpc(launch: &mut Launch, links: &[RpcLink], version: &str) -> Result<
 // -- processes ------------------------------------------------------------------------------------
 
 /// Own process group / hidden console: independent of the terminal and of the other servers.
+/// Unix: SIGINT back to its default, as an ignored signal survives exec: a Corral started with it
+/// ignored (a script's `corral … &`, a CI runner) would start servers deaf to a graceful stop.
 pub(crate) fn detach(c: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
+        // SAFETY: signal(2) is async-signal-safe, the only call between fork and exec
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     {
@@ -2630,6 +2639,35 @@ mod tests {
         let _ = server.kill();
         let _ = server.wait();
         let _ = fs::remove_file(&log);
+    }
+
+    /// A Corral that runs with SIGINT ignored (inherited, as from `corral … &` in a script) still
+    /// starts servers that a graceful stop ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_hears_sigint_even_if_corral_ignores_it() {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.args(["-c", "exec sleep 30"]);
+        // what the child would inherit from a Corral that ignores SIGINT; runs before detach's
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        detach(&mut c);
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        signal_stop(child.id(), false);
+        let t0 = Instant::now();
+        while matches!(child.try_wait(), Ok(None)) && t0.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = !matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended, "SIGINT stops it");
     }
 
     /// The quit stop of a server that isn't this process's child: its run file goes only once it
