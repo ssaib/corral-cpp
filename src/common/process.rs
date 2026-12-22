@@ -626,11 +626,13 @@ pub fn parse_lsof(text: &str) -> BTreeMap<u16, u32> {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    /// Zombies too (pbi_status SZOMB): for the BSD-info flavors the kernel looks among them only
+    /// when arg is 1; with 0 a zombie is ESRCH, and `zombie` would call an unreaped child alive.
     pub fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         let buffer = (&raw mut info).cast::<libc::c_void>();
-        let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, buffer, size) };
+        let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 1, buffer, size) };
         (read == size).then_some(info)
     }
 }
@@ -817,5 +819,22 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(marked[0].1 != 0, "the child itself was marked: {marked:?}");
         }
+    }
+
+    /// A child that ended but isn't reaped yet (a server the CLI started, killed in the same test
+    /// process) is a zombie: gone, even though its pid still answers kill(pid, 0).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreaped_child_is_gone() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let t0 = Instant::now();
+        while pid_alive(pid) && t0.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let alive = pid_alive(pid);
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "still a zombie: not reaped");
+        let _ = child.wait();
+        assert!(!alive, "a zombie is not alive");
     }
 }
