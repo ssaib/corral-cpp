@@ -16,8 +16,11 @@ pub static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
         if let Some(dir) = env::var_os("CORRAL_FAKE_BASE") {
             return PathBuf::from(dir);
         }
-        // tests never touch the real data: an empty folder of their own, one per test run
-        let dir = env::temp_dir().join(format!("corral-test-{}", std::process::id())).join("data");
+        // tests never touch the real data: an empty folder of their own, one per test run. Emptied
+        // first: Windows reuses pids, and a folder an older run left would bring its models along
+        let run = env::temp_dir().join(format!("corral-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&run);
+        let dir = run.join("data");
         let _ = fs::create_dir_all(&dir);
         return dir;
     }

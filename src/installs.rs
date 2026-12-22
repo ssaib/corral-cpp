@@ -56,10 +56,25 @@ pub struct Install {
 // -- registry -------------------------------------------------------------------
 
 pub fn all_installs() -> Vec<Install> {
-    let mut files: Vec<PathBuf> =
-        fs::read_dir(installs_dir()).into_iter().flatten().flatten().map(|e| e.path().join("install.json")).collect();
+    // .<name>.new / .<name>.old: an install being swapped in (see `install_release`)
+    let mut files: Vec<PathBuf> = fs::read_dir(installs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path().join("install.json"))
+        .collect();
     files.sort();
-    files.iter().filter_map(|f| serde_json::from_str(&fs::read_to_string(f).ok()?).ok()).collect()
+    let mut all: Vec<Install> =
+        files.iter().filter_map(|f| serde_json::from_str(&fs::read_to_string(f).ok()?).ok()).collect();
+    // registered before the backend could be told from the folder's libraries (a release folder
+    // imported has no CMakeCache): read them now
+    for i in all.iter_mut().filter(|i| i.backend == "?") {
+        if let Some(b) = backend_from_files(Path::new(&i.bin_dir)) {
+            i.backend = b;
+        }
+    }
+    all
 }
 
 pub fn active(state: &State) -> Option<Install> {
@@ -92,11 +107,14 @@ pub fn version(inst: &Install) -> String {
     let Ok(out) = capture(Command::new(server(inst)).arg("--version"), Duration::from_secs(20)) else {
         return tr!("won't start", "non avviabile").into();
     };
-    match RE_VER.captures(&(out.stdout + &out.stderr)) {
-        None => "?".into(),
-        Some(m) if &m[1] == "1" => m[2].to_string(), // shallow clone: build no. is 1
-        Some(m) => format!("b{} · {}", &m[1], &m[2]),
-    }
+    version_of(&(out.stdout + &out.stderr)).unwrap_or_else(|| "?".into())
+}
+
+/// The build in `--version`'s output ("version: 1.2.0-dev (build 13435, commit 0c93da0d7)"), as
+/// "b13435 · 0c93da0d7"; a shallow clone's build number is 1, so just the commit then.
+pub fn version_of(text: &str) -> Option<String> {
+    let m = RE_VER.captures(text)?;
+    Some(if &m[1] == "1" { m[2].to_string() } else { format!("b{} · {}", &m[1], &m[2]) })
 }
 
 pub struct Device {
@@ -229,6 +247,71 @@ pub fn prereqs(backend: &str) -> (bool, String) {
     }
 }
 
+/// The backend of a folder of llama.cpp's programs, from what it holds: a build's CMakeCache, the
+/// ggml backend libraries next to llama-server (a release), else what `--list-devices` lists (a
+/// build with its backend linked in). Blocking when it gets to running llama-server (~1 s).
+/// "?" = nothing tells.
+pub fn backend_of(bin_dir: &Path) -> String {
+    let cmake = backend_from_cmake(bin_dir);
+    if cmake != "?" {
+        return cmake;
+    }
+    if let Some(b) = backend_from_files(bin_dir) {
+        return b;
+    }
+    let exe = bin_dir.join(format!("llama-server{}", consts::EXE_SUFFIX));
+    match capture(Command::new(exe).arg("--list-devices"), Duration::from_secs(30)) {
+        Ok(out) if out.ok => backend_from_devices(&(out.stdout + &out.stderr)).unwrap_or_else(|| "?".into()),
+        _ => "?".into(),
+    }
+}
+
+/// GPU backends by the name of their library ("ggml-cuda.dll", "libggml-vulkan.so") and of their
+/// devices in `--list-devices` ("CUDA0", "ROCm0", "MTL0", …), most specific first.
+const GPU_BACKENDS: [(&str, &[&str], &[&str]); 8] = [
+    ("cuda", &["ggml-cuda"], &["CUDA"]),
+    ("hip", &["ggml-hip", "ggml-rocm"], &["ROCm", "HIP"]),
+    ("vulkan", &["ggml-vulkan"], &["Vulkan"]),
+    ("sycl", &["ggml-sycl"], &["SYCL"]),
+    ("metal", &["ggml-metal"], &["MTL", "Metal"]),
+    ("musa", &["ggml-musa"], &["MUSA"]),
+    ("cann", &["ggml-cann"], &["CANN"]),
+    ("opencl", &["ggml-opencl"], &["GPUOpenCL", "OpenCL"]),
+];
+
+/// The backend the ggml libraries in `bin_dir` tell: a GPU backend's library, else "cpu" when only
+/// ggml-cpu ones are there; None = no ggml library (linked in, or not a llama.cpp folder).
+pub fn backend_from_files(bin_dir: &Path) -> Option<String> {
+    let names: Vec<String> = fs::read_dir(bin_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .filter(|n| [".dll", ".so", ".dylib"].iter().any(|x| n.ends_with(x) || n.contains(&format!("{x}."))))
+        .map(|n| n.trim_start_matches("lib").to_string())
+        .collect();
+    let gpu = GPU_BACKENDS.iter().find(|(_, libs, _)| names.iter().any(|n| libs.iter().any(|l| n.starts_with(l))));
+    match gpu {
+        Some((b, _, _)) => Some(b.to_string()),
+        None => names.iter().any(|n| n.starts_with("ggml-cpu")).then(|| "cpu".into()),
+    }
+}
+
+/// The backend `--list-devices`' output tells: the kind of its first GPU, else "cpu" when it lists
+/// none; None = not that output.
+pub fn backend_from_devices(text: &str) -> Option<String> {
+    let devices: Vec<Device> = text.lines().filter_map(device_line).collect();
+    if devices.is_empty() {
+        return text.contains("Available devices").then(|| "cpu".into());
+    }
+    let first = &devices[0].name;
+    GPU_BACKENDS
+        .iter()
+        .find(|(_, _, devs)| devs.iter().any(|d| first.starts_with(d)))
+        .map(|(b, _, _)| b.to_string())
+        .or_else(|| Some("?".into()))
+}
+
 fn backend_from_cmake(bin_dir: &Path) -> String {
     // build/bin (Ninja/Make) or build/bin/Release (Visual Studio): CMakeCache.txt sits in build/
     let Some(cache) =
@@ -263,12 +346,28 @@ pub struct Asset {
     pub digest: Option<String>, // "sha256:<hex>"
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Release {
     pub tag_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub published_at: String,
     pub assets: Vec<Asset>,
+    /// the bNNNN builds are prereleases; the vX.Y.Z tags are the stable ones (no binaries)
+    #[serde(default = "yes")]
+    pub prerelease: bool,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub html_url: String,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub body: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// GitHub sends null for a release with no notes.
+fn null_is_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Option::<String>::deserialize(d).map(Option::unwrap_or_default)
 }
 
 #[derive(Clone)]
@@ -440,44 +539,96 @@ pub fn exists(name: &str) -> bool {
 /// Delete installs/<name> (a failed or cancelled install).
 pub fn discard(name: &str) {
     if is_plain_name(name) {
-        let _ = fs::remove_dir_all(installs_dir().join(name));
+        let _ = remove_dir_patient(&installs_dir().join(name));
     }
 }
 
-/// Download and unpack a release variant into installs/rel-<tag>-<variant>, replacing it.
-/// `on(file, progress)` reports progress; returning false cancels.
+/// Download and unpack a release variant into installs/rel-<tag>-<variant>. The files go to a
+/// folder next to it first: an install of the same name is replaced only once the new one is
+/// whole (and stays as it was if anything fails). `on(file, progress)` reports progress;
+/// returning false cancels.
 pub fn install_release(tag: &str, v: &Variant, on: &mut dyn FnMut(&str, Dl) -> bool) -> Result<Install, String> {
     let name = release_name(tag, &v.variant);
+    if !is_plain_name(&name) {
+        return Err(trf!("the name «{name}» can't be a folder name", "nome «{name}» non valido per una cartella"));
+    }
     let dest = installs_dir().join(&name);
-    discard(&name);
-    let bin = dest.join("bin");
+    let staging = installs_dir().join(format!(".{name}.new"));
+    let _ = fs::remove_dir_all(&staging);
+    let new_bin = staging.join("bin");
     let mut fetch = || -> Result<(), String> {
-        fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&new_bin).map_err(|e| e.to_string())?;
         for a in &v.assets {
-            let arc = dest.join(&a.name);
+            let arc = staging.join(&a.name);
             let sha = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"));
             download(get(&a.browser_download_url), &arc, a.size, sha, &mut |p| on(&a.name, p))
                 .map_err(|e| e.to_string())?;
-            extract(&arc, &bin)?;
+            extract(&arc, &new_bin)?;
             let _ = fs::remove_file(&arc);
         }
         Ok(())
     };
     if let Err(e) = fetch() {
-        discard(&name);
+        let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
     let inst = Install {
-        name,
+        name: name.clone(),
         kind: "release".into(),
         backend: v.variant.split('-').next().unwrap_or("cpu").into(),
-        bin_dir: ps(&bin),
+        bin_dir: ps(&dest.join("bin")),
         git_ref: Some(tag.into()),
         flags: vec![],
         src_dir: None,
     };
-    save(&inst)?;
+    fs::write(staging.join("install.json"), serde_json::to_string_pretty(&inst).unwrap_or_default())
+        .map_err(|e| trf!("can't save {}: {e}", "impossibile salvare {}: {e}", staging.display()))?;
+    if let Err(e) = swap_in(&staging, &dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     Ok(inst)
+}
+
+/// Put the folder `new` in place of `dest`: the old one is moved aside, the new one moved in, the
+/// old one deleted; if the new one can't go in, the old one comes back.
+fn swap_in(new: &Path, dest: &Path) -> Result<(), String> {
+    let old = dest.with_file_name(format!(".{}.old", fname(&ps(dest))));
+    let _ = fs::remove_dir_all(&old);
+    let had = dest.exists();
+    if had && let Err(e) = rename_patient(dest, &old) {
+        return Err(trf!(
+            "{} is in use (a server of this install is running?): stop it and retry ({e})",
+            "{} è in uso (c'è un server di questa installazione attivo?): fermalo e riprova ({e})",
+            dest.display()
+        ));
+    }
+    if let Err(e) = rename_patient(new, dest) {
+        if had {
+            let _ = rename_patient(&old, dest);
+        }
+        return Err(trf!(
+            "can't move the new install in place: {e}",
+            "impossibile mettere a posto la nuova installazione: {e}"
+        ));
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// A running server uses `inst`: the program of one of `running_cmds` (each a command line,
+/// program first) is in the install's folders. Deleting or reinstalling it now would fail (Windows)
+/// or pull the files from under the server.
+pub fn in_use(inst: &Install, running_cmds: &[Vec<String>]) -> bool {
+    let dirs: Vec<PathBuf> = [PathBuf::from(&inst.bin_dir), install_dir(inst)]
+        .iter()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| path_key(d))
+        .collect();
+    running_cmds.iter().filter_map(|c| c.first()).any(|prog| {
+        let prog = path_key(Path::new(prog));
+        dirs.iter().any(|d| prog.starts_with(d))
+    })
 }
 
 // -- source build ---------------------------------------------------------------------
@@ -591,11 +742,17 @@ pub fn build(inst: &mut Install, cancel: &AtomicBool, on: &mut dyn FnMut(Progres
 pub fn import_dir(path: &Path) -> Result<Install, String> {
     let bin =
         find_server(path).ok_or_else(|| trf!("no llama-server in {}", "nessun llama-server in {}", path.display()))?;
-    let name = format!("ext-{}", path.file_name().map_or("llama.cpp".into(), |n| n.to_string_lossy()));
+    let base = format!("ext-{}", path.file_name().map_or("llama.cpp".into(), |n| n.to_string_lossy()));
+    // the same folder again keeps its name; another folder with the same name gets base-2, -3, …
+    let all = all_installs();
+    let mine =
+        |n: &str| all.iter().find(|i| i.name == n).is_none_or(|i| path_key(Path::new(&i.bin_dir)) == path_key(&bin));
+    let name =
+        std::iter::once(base.clone()).chain((2..).map(|k| format!("{base}-{k}"))).find(|n| mine(n)).unwrap_or(base);
     let inst = Install {
         name,
         kind: "external".into(),
-        backend: backend_from_cmake(&bin),
+        backend: backend_of(&bin),
         bin_dir: ps(&bin),
         git_ref: None,
         flags: vec![],
@@ -615,9 +772,177 @@ pub fn remove(inst: &Install) -> Result<(), String> {
         ));
     }
     let d = installs_dir().join(&inst.name);
-    fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))
+    remove_dir_patient(&d).map_err(|e| format!("{}: {e}", d.display()))
 }
 
 pub fn install_dir(inst: &Install) -> PathBuf {
     installs_dir().join(&inst.name)
+}
+
+// -- updates ------------------------------------------------------------------------------------------
+
+/// The newest bNNNN release newer than release install `inst` with a build of its variant for this
+/// platform (`os`, `arch` as in `platform`). Tags that aren't bNNNN (the vX.Y.Z ones, which carry
+/// no binaries) never count.
+pub fn update_for(inst: &Install, rels: &[Release], os: &str, arch: &str) -> Option<(String, Variant)> {
+    let variant = release_variant(inst).filter(|_| inst.kind == "release")?;
+    let current = inst.git_ref.as_deref().and_then(tag_no)?;
+    let mut newer: Vec<&Release> = rels.iter().filter(|r| tag_no(&r.tag_name).is_some_and(|n| n > current)).collect();
+    newer.sort_by_key(|r| std::cmp::Reverse(tag_no(&r.tag_name)));
+    newer.into_iter().find_map(|r| {
+        let v = release_variants(r, None, os, arch).into_iter().find(|v| v.variant == variant)?;
+        Some((r.tag_name.clone(), v))
+    })
+}
+
+/// A newer build of the active install's variant, from GitHub (blocking). None = up to date, or the
+/// active install isn't a release.
+pub fn check_update(state: &State) -> Result<Option<(String, Variant)>, String> {
+    let Some(inst) = active(state) else { return Ok(None) };
+    let Some((os, arch)) = platform() else { return Ok(None) };
+    if inst.kind != "release" {
+        return Ok(None);
+    }
+    Ok(update_for(&inst, &releases()?, os, arch))
+}
+
+/// A quick check that an install works: `llama-server --version` exits 0 and names its build.
+/// Ok = the version as `version` shows it.
+pub fn verify(inst: &Install) -> Result<String, String> {
+    let out = capture(Command::new(server(inst)).arg("--version"), Duration::from_secs(20))?;
+    let text = out.stdout + &out.stderr;
+    match version_of(&text) {
+        Some(v) if out.ok => Ok(v),
+        _ => {
+            let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+            Err(trf!(
+                "llama-server --version failed: {}",
+                "llama-server --version non riuscito: {}",
+                clip(last.trim(), 120)
+            ))
+        }
+    }
+}
+
+/// Install the newer build of the active install's variant as a new install (the active one is not
+/// touched) and verify it; a build that doesn't start is removed again. Blocking. None = nothing
+/// newer. Switching to it is `activate`'s job.
+#[allow(dead_code)] // the screen checks first and then calls `install_verified` itself
+pub fn update(state: &State, on: &mut dyn FnMut(&str, Dl) -> bool) -> Result<Option<Install>, String> {
+    let Some((tag, v)) = check_update(state)? else { return Ok(None) };
+    install_verified(&tag, &v, on, &mut || {}).map(|(inst, _)| Some(inst))
+}
+
+/// `install_release`, then `verify` (`checking` is called in between): a build that doesn't start
+/// is removed again. Ok = the install and its version. Blocking.
+pub fn install_verified(
+    tag: &str,
+    v: &Variant,
+    on: &mut dyn FnMut(&str, Dl) -> bool,
+    checking: &mut dyn FnMut(),
+) -> Result<(Install, String), String> {
+    let inst = install_release(tag, v, on)?;
+    checking();
+    match verify(&inst) {
+        Ok(version) => Ok((inst, version)),
+        Err(e) => {
+            discard(&inst.name);
+            Err(e)
+        }
+    }
+}
+
+/// How long a download leaves its staging folder untouched at most while it's alive.
+const STAGING_QUIET: Duration = Duration::from_secs(120);
+
+/// Some Corral (this one or another) is downloading release install `name` right now: its staging
+/// folder is there and was written to lately (one left by a crash goes quiet).
+pub fn downloading(name: &str) -> bool {
+    if !is_plain_name(name) {
+        return false;
+    }
+    let staging = installs_dir().join(format!(".{name}.new"));
+    let fresh = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a < STAGING_QUIET)
+    };
+    let inside = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let mut all = vec![staging.clone()];
+    for p in inside(&staging) {
+        all.extend(inside(&p));
+        all.push(p);
+    }
+    all.iter().any(|p| fresh(p))
+}
+
+/// The installs that were active before, oldest first (installs/history.json).
+fn history_file() -> PathBuf {
+    // the tests run in parallel threads over one data folder: each thread its own history
+    #[cfg(test)]
+    let name = format!("history-{:?}.json", std::thread::current().id()).replace(['(', ')'], "");
+    #[cfg(not(test))]
+    let name = "history.json";
+    installs_dir().join(name)
+}
+
+/// Where `history` is kept (this thread's file in the tests).
+#[cfg(test)]
+pub fn history_path() -> PathBuf {
+    history_file()
+}
+
+pub fn history() -> Vec<String> {
+    fs::read_to_string(history_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_history(h: &[String]) -> Result<(), String> {
+    let _ = fs::create_dir_all(installs_dir());
+    fs::write(history_file(), serde_json::to_string_pretty(h).unwrap_or_default())
+        .map_err(|e| trf!("can't save {}: {e}", "impossibile salvare {}: {e}", history_file().display()))
+}
+
+/// Make `name` the active install (saves the state), remembering the one it replaces so that
+/// `rollback` can go back to it.
+pub fn activate(state: &mut State, name: &str) -> Result<(), String> {
+    if !all_installs().iter().any(|i| i.name == name) {
+        return Err(trf!("no install named «{name}»", "nessuna installazione «{name}»"));
+    }
+    if let Some(prev) = active(state).map(|i| i.name).filter(|p| p != name) {
+        let mut h = history();
+        h.retain(|n| *n != prev && n != name);
+        h.push(prev);
+        let keep = h.len().saturating_sub(20);
+        save_history(&h[keep..])?;
+    }
+    state.install = Some(name.into());
+    save_state(state)
+}
+
+/// The install `rollback` goes back to: the last one replaced that is still there.
+pub fn previous(state: &State) -> Option<Install> {
+    let all = all_installs();
+    let current = active(state).map(|i| i.name);
+    history()
+        .iter()
+        .rev()
+        .filter(|n| Some(*n) != current.as_ref())
+        .find_map(|n| all.iter().find(|i| i.name == *n).cloned())
+}
+
+/// Go back to the install that was active before this one (saves the state); a second rollback
+/// goes one further back. The newer install stays (to delete, or to activate again).
+pub fn rollback(state: &mut State) -> Result<Install, String> {
+    let prev = previous(state)
+        .ok_or(tr!("no earlier install to go back to", "nessuna installazione precedente a cui tornare"))?;
+    let mut h = history();
+    if let Some(i) = h.iter().rposition(|n| *n == prev.name) {
+        h.truncate(i);
+    }
+    save_history(&h)?;
+    state.install = Some(prev.name.clone());
+    save_state(state)?;
+    Ok(prev)
 }

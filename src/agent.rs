@@ -236,6 +236,7 @@ pub struct Target {
     pub name: String,
     /// http://host:port
     pub base: String,
+    /// the API key setting: a key, or the general and the clients' keys (see `preset::Keys`)
     pub key: String,
     pub models: Vec<Served>,
 }
@@ -247,8 +248,28 @@ impl Target {
     fn usage(&self, u: &str) -> Option<&Served> {
         self.models.iter().find(|m| m.usage == u)
     }
+    /// The general key (the first one), or `none`.
     fn key_or(&self, none: &str) -> String {
-        if self.key.is_empty() { none.into() } else { self.key.clone() }
+        preset::Keys::parse(&self.key).general.first().cloned().unwrap_or_else(|| none.into())
+    }
+
+    /// The key export format `i` gets: its client's own key (a client key named after it), else
+    /// the general one ("" = none).
+    pub fn client_key(&self, i: usize) -> String {
+        let keys = preset::Keys::parse(&self.key);
+        let own = CLIENTS.get(i).and_then(|names| names.iter().find_map(|n| keys.of_client(n)));
+        own.or(keys.general.first().map(String::as_str)).unwrap_or_default().to_string()
+    }
+
+    /// The server asks for keys, and neither format `i`'s client nor everyone has one.
+    pub fn lacks_key(&self, i: usize) -> bool {
+        !self.key.trim().is_empty() && self.client_key(i).is_empty()
+    }
+
+    /// The same target as format `i`'s client sees it: with its key alone.
+    fn for_client(&self, i: usize) -> Target {
+        let (name, base, models) = (self.name.clone(), self.base.clone(), self.models.clone());
+        Target { name, base, key: self.client_key(i), models }
     }
 }
 
@@ -264,6 +285,7 @@ pub fn target(state: &State, name: &str, prof: &Profile, base: Option<&str>) -> 
             let p = router::entry_preset(state, e);
             let from_file = || preset::gguf_info(Path::new(&e.model)).map(|g| u64::from(g.ctx)).filter(|&c| c > 0);
             let ctx = p["ctx"].parse::<u64>().ok().filter(|&c| c > 0).or_else(from_file).unwrap_or(32768);
+            let ctx = slot_ctx(&p, ctx);
             Served {
                 id: e.id.clone(),
                 file: fname(&e.model).to_string(),
@@ -276,12 +298,43 @@ pub fn target(state: &State, name: &str, prof: &Profile, base: Option<&str>) -> 
     Target { name: name.into(), base, key: o["api_key"].clone(), models }
 }
 
-pub const FORMATS: [Text; 4] =
-    [["OpenCode", "OpenCode"], ["Qwen Code", "Qwen Code"], ["Python", "Python"], ["variables", "variabili"]];
+/// The context one request gets: with several slots and a KV cache that isn't unified, each slot
+/// has its share of `ctx`. llama-server unifies it itself when the slots are left on auto (-1).
+pub fn slot_ctx(p: &Preset, ctx: u64) -> u64 {
+    let np = p.get("np").and_then(|n| n.parse::<i64>().ok()).unwrap_or(-1);
+    let extra = shell_split(p.get("extra").map_or("", String::as_str));
+    let unified = extra.iter().any(|w| w == "-kvu" || w == "--kv-unified");
+    if np > 1 && !unified { ctx / np as u64 } else { ctx }
+}
+
+pub const FORMATS: [Text; 8] = [
+    ["OpenCode", "OpenCode"],
+    ["Qwen Code", "Qwen Code"],
+    ["Python", "Python"],
+    ["variables", "variabili"],
+    ["Open WebUI", "Open WebUI"],
+    ["Continue", "Continue"],
+    ["Cline / Roo", "Cline / Roo"],
+    ["aider", "aider"],
+];
 const KEY_VAR: &str = "CORRAL_API_KEY";
+
+/// The client names of each export format whose own key it uses (see `Target::client_key`):
+/// the first one is the name a new key gets.
+pub const CLIENTS: [&[&str]; 8] = [
+    &["opencode"],
+    &["qwen-code", "qwen"],
+    &["python"],
+    &["shell", "env", "variables", "variabili"],
+    &["open-webui"],
+    &["continue"],
+    &["cline", "roo", "cline-roo"],
+    &["aider"],
+];
 
 /// Export format `i` of `t`: (file name, where it goes, text).
 pub fn render(i: usize, t: &Target) -> (String, String, String) {
+    let t = &t.for_client(i);
     match i {
         0 => ("opencode.json".into(), opencode_where(), opencode(t)),
         1 => {
@@ -299,15 +352,47 @@ pub fn render(i: usize, t: &Target) -> (String, String, String) {
             tr!("a script to adapt: pip install openai …", "uno script da adattare: pip install openai …").into(),
             python(t),
         ),
-        _ => {
+        3 => {
             let file = if cfg!(windows) { "corral.ps1" } else { "corral.env" };
             let how = if cfg!(windows) {
                 tr!("in PowerShell: . .\\corral.ps1", "in PowerShell: . .\\corral.ps1")
             } else {
                 tr!("in the shell: source corral.env", "nella shell: source corral.env")
             };
-            (file.into(), how.into(), env_vars(t))
+            (file.into(), how.into(), env_script(t, cfg!(windows)))
         }
+        4 => (
+            "openwebui.env".into(),
+            tr!(
+                "docker run --env-file openwebui.env … (read at the first start only)",
+                "docker run --env-file openwebui.env … (letto solo al primo avvio)"
+            )
+            .into(),
+            open_webui(t),
+        ),
+        5 => (
+            "config.yaml".into(),
+            tr!(
+                "~/.continue/config.yaml (merge the models into yours if you have one)",
+                "~/.continue/config.yaml (unisci i modelli ai tuoi se il file c'è già)"
+            )
+            .into(),
+            continue_yaml(t),
+        ),
+        6 => (
+            "cline-roo.txt".into(),
+            tr!(
+                "the values to enter in the extension's settings",
+                "i valori da inserire nelle impostazioni dell'estensione"
+            )
+            .into(),
+            cline(t),
+        ),
+        _ => (
+            ".aider.conf.yml".into(),
+            tr!("in your home or in the repository", "nella tua home o nel repository").into(),
+            aider(t),
+        ),
     }
 }
 
@@ -338,8 +423,11 @@ fn opencode(t: &Target) -> String {
         "settings": { "baseURL": format!("{}/v1", t.base) },
         "models": models,
     });
-    if !t.key.is_empty() {
-        provider["env"] = json!([KEY_VAR]);
+    // the client's own key, in the file as Continue's and aider's get theirs: an environment
+    // variable (`env`) would need setting by hand, and no other export sets it
+    let key = t.key_or("");
+    if !key.is_empty() {
+        provider["settings"]["apiKey"] = key.into();
     }
     let mut v = json!({ "$schema": "https://opencode.ai/config.json", "providers": { "corral": provider } });
     if let Some(m) = t.chat().first() {
@@ -534,7 +622,37 @@ fn python(t: &Target) -> String {
     s
 }
 
-fn env_vars(t: &Target) -> String {
+/// `s` in POSIX single quotes: everything literal; a ' closes the quotes, is escaped, reopens them.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` in PowerShell single quotes: everything literal; a quote is doubled (PowerShell also takes
+/// the typographic single quotes as quotes).
+pub fn ps_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// One line of a comment: a name with a line break in it would end the comment and run the rest.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// A YAML (and JSON) double-quoted scalar.
+fn yaml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+/// The environment variables of the OpenAI SDKs, as a PowerShell (`windows`) or POSIX shell script.
+pub fn env_script(t: &Target, windows: bool) -> String {
     let model = t.chat().first().map_or(String::new(), |m| m.id.clone());
     let list: Vec<String> = t.models.iter().map(|m| format!("{} ({}, ctx {})", m.id, m.usage, m.ctx)).collect();
     let vars = [
@@ -545,12 +663,107 @@ fn env_vars(t: &Target) -> String {
     let mut s = trf!(
         "# Corral · profile \"{}\" · models: {}\n",
         "# Corral · profilo \"{}\" · modelli: {}\n",
-        t.name,
-        list.join(", ")
+        one_line(&t.name),
+        one_line(&list.join(", "))
     );
     for (k, v) in vars {
-        let line = if cfg!(windows) { format!("$env:{k} = \"{v}\"\n") } else { format!("export {k}=\"{v}\"\n") };
+        let line =
+            if windows { format!("$env:{k} = {}\n", ps_quote(&v)) } else { format!("export {k}={}\n", sh_quote(&v)) };
         s += &line;
+    }
+    s
+}
+
+/// Open WebUI's OpenAI connection as a docker env file (values taken literally, no quotes).
+fn open_webui(t: &Target) -> String {
+    let mut s = trf!(
+        "# Open WebUI · Corral profile \"{}\"\n# read at the first start only: later, Admin settings → Connections\n\
+         # from inside a container 127.0.0.1 is the container itself: use host.docker.internal\n",
+        "# Open WebUI · profilo Corral \"{}\"\n# letto solo al primo avvio: poi, Impostazioni admin → Connessioni\n\
+         # da dentro un container 127.0.0.1 è il container stesso: usa host.docker.internal\n",
+        one_line(&t.name)
+    );
+    s += "ENABLE_OPENAI_API=true\n";
+    s += &format!("OPENAI_API_BASE_URL={}/v1\n", one_line(&t.base));
+    s += &format!("OPENAI_API_KEY={}\n", one_line(&t.key_or("not-needed")));
+    s
+}
+
+/// Continue's config.yaml: the chat models (tools; images for vision ones) and the embedder.
+fn continue_yaml(t: &Target) -> String {
+    let mut s = format!(
+        "# Continue · {}\nname: {}\nversion: 1.0.0\nschema: v1\nmodels:\n",
+        one_line(&t.name),
+        yaml_str(&format!("Corral {}", t.name))
+    );
+    let base = yaml_str(&format!("{}/v1", t.base));
+    let key = yaml_str(&t.key_or("not-needed"));
+    let entry = |m: &Served, roles: &[&str]| {
+        let mut e = format!(
+            "  - name: {}\n    provider: openai\n    model: {}\n    apiBase: {base}\n    apiKey: {key}\n    roles:\n",
+            yaml_str(&format!("{} · Corral {}", m.id, t.name)),
+            yaml_str(&m.id)
+        );
+        for r in roles {
+            e += &format!("      - {r}\n");
+        }
+        if m.usage == "chat" {
+            e += "    capabilities:\n      - tool_use\n";
+            if m.vision {
+                e += "      - image_input\n";
+            }
+            e += &format!("    defaultCompletionOptions:\n      contextLength: {}\n", m.ctx);
+        }
+        e
+    };
+    for m in t.chat() {
+        s += &entry(m, &["chat", "edit", "apply"]);
+    }
+    if let Some(e) = t.usage("embedding") {
+        s += &entry(e, &["embed"]);
+    }
+    s
+}
+
+/// Cline and Roo Code keep their provider in the extension's settings: what to type there.
+fn cline(t: &Target) -> String {
+    let mut s = trf!(
+        "Cline / Roo Code · Corral profile \"{}\"\nSettings → API Provider: OpenAI Compatible\n\n",
+        "Cline / Roo Code · profilo Corral \"{}\"\nImpostazioni → API Provider: OpenAI Compatible\n\n",
+        one_line(&t.name)
+    );
+    let rows = |m: &Served| {
+        let images = if m.vision { tr!("yes", "sì") } else { "no" };
+        [
+            ("Base URL", format!("{}/v1", t.base)),
+            ("API Key", t.key_or("not-needed")),
+            ("Model ID", m.id.clone()),
+            ("Context Window Size", m.ctx.to_string()),
+            ("Supports Images", images.to_string()),
+        ]
+    };
+    for (i, m) in t.chat().iter().enumerate() {
+        if i > 0 {
+            s += tr!("\n# or, another model of the profile:\n", "\n# oppure, un altro modello del profilo:\n");
+        }
+        for (k, v) in rows(m) {
+            s += &format!("{k:<20} {}\n", one_line(&v));
+        }
+    }
+    s
+}
+
+/// aider's .aider.conf.yml: the first chat model as the main one, a second one as the weak model.
+fn aider(t: &Target) -> String {
+    let chat = t.chat();
+    let mut s = trf!("# aider · Corral profile \"{}\"\n", "# aider · profilo Corral \"{}\"\n", one_line(&t.name));
+    s += &format!("openai-api-base: {}\n", yaml_str(&format!("{}/v1", t.base)));
+    s += &format!("openai-api-key: {}\n", yaml_str(&t.key_or("not-needed")));
+    if let Some(m) = chat.first() {
+        s += &format!("model: {}\n", yaml_str(&format!("openai/{}", m.id)));
+    }
+    if let Some(m) = chat.get(1) {
+        s += &format!("weak-model: {}\n", yaml_str(&format!("openai/{}", m.id)));
     }
     s
 }
@@ -651,5 +864,50 @@ fn test_rerank(base: &str, key: &str, id: &str) -> Result<String, String> {
             "il documento giusto non è in cima: è un modello reranker? (uso = rerank)"
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GEN: &str = "Abcdefghij0123456789Abcdefghij0123456789";
+
+    fn target(key: &str) -> Target {
+        let models = vec![Served { id: "m".into(), ctx: 4096, usage: "chat".into(), ..Served::default() }];
+        Target { name: "p".into(), base: "http://127.0.0.1:8080".into(), key: key.into(), models }
+    }
+
+    #[test]
+    fn each_client_gets_its_own_key_else_the_general_one() {
+        let t = target(&format!("main,second,aider={GEN},Open WebUI=Zz{GEN}"));
+        assert_eq!(t.client_key(7), GEN, "aider");
+        assert_eq!(t.client_key(4), format!("Zz{GEN}"), "open-webui, by a looser spelling");
+        assert_eq!(t.client_key(5), "main", "continue: no key of its own");
+        let (_, _, aider) = render(7, &t);
+        assert!(aider.contains(GEN) && !aider.contains("main"), "{aider}");
+        let (_, _, owui) = render(4, &t);
+        assert!(owui.contains(&format!("OPENAI_API_KEY=Zz{GEN}")), "{owui}");
+        let (_, _, cont) = render(5, &t);
+        assert!(cont.contains("apiKey: \"main\"") && !cont.contains("second"), "one key, not the list: {cont}");
+        assert!(!t.lacks_key(5));
+        // clients only: one without a key of its own can't get in
+        let t = target(&format!("aider={GEN}"));
+        assert!(t.lacks_key(5) && !t.lacks_key(7));
+        assert!(render(5, &t).2.contains("not-needed"));
+        assert!(!target("").lacks_key(5), "no keys at all: any client gets in");
+    }
+
+    /// OpenCode gets its own key in opencode.json, where OpenCode reads a provider's key
+    /// (`settings.apiKey`); before, it named a variable no export set (R2-6).
+    #[test]
+    fn opencode_gets_its_own_key() {
+        let (_, _, oc) = render(0, &target(&format!("main,opencode={GEN}")));
+        let v: Value = serde_json::from_str(&oc).unwrap();
+        assert_eq!(v["providers"]["corral"]["settings"]["apiKey"], GEN, "{oc}");
+        assert!(!oc.contains("main"), "its own key, not the general one");
+        let (_, _, oc) = render(0, &target("main"));
+        let v: Value = serde_json::from_str(&oc).unwrap();
+        assert_eq!(v["providers"]["corral"]["settings"]["apiKey"], "main", "no key of its own: the general one");
     }
 }

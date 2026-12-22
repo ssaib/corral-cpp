@@ -13,10 +13,14 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    agent_with(proxy, Duration::from_secs(60))
+}
+
+fn agent_with(proxy: Option<ureq::Proxy>, read: Duration) -> ureq::Agent {
     let b = ureq::AgentBuilder::new()
         .user_agent("corral")
         .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
+        .timeout_read(read)
         .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
         .try_proxy_from_env(false);
     match proxy {
@@ -28,6 +32,13 @@ fn agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
 
 /// Direct agent, never proxied: for the local server (127.0.0.1 / localhost).
 pub static HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| agent(None));
+
+/// How long a streamed answer may stay silent: a router loading a big model, or several answers
+/// sharing one CPU over a long prompt, can send nothing for minutes before the first token.
+pub const STREAM_SILENCE: Duration = Duration::from_secs(30 * 60);
+
+/// `HTTP` for streamed answers (the arena, the speculative benchmark): see `STREAM_SILENCE`.
+pub static HTTP_STREAM: LazyLock<ureq::Agent> = LazyLock::new(|| agent_with(None, STREAM_SILENCE));
 
 /// Internet agents for http:// and https:// URLs, each through its proxy from the environment
 /// when there is one.
@@ -123,7 +134,30 @@ pub fn download(
     let ranged =
         if have > 0 { req.clone().set("Range", &format!("bytes={have}-")).set("If-Range", &etag) } else { req.clone() };
     let resp = match ranged.call() {
-        Err(ureq::Error::Status(416, _)) => {
+        Err(ureq::Error::Status(416, r)) => {
+            // the part is already whole (a rename that failed last time): check it and move it in
+            let total = r.header("Content-Range").and_then(|v| v.strip_prefix("bytes */")?.trim().parse::<u64>().ok());
+            if total == Some(have) {
+                let mut hash = Sha256::new();
+                let mut f = File::open(&part)?;
+                let mut buf = vec![0; 1 << 20];
+                let mut seen = 0;
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                    seen += n as u64;
+                    if !on(Dl::Verify(seen, have)) {
+                        return Err(cancelled().into());
+                    }
+                }
+                drop(f);
+                if sha256.is_none_or(|w| w.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))) {
+                    return finish(&part, dest, &etag_file).map_err(Into::into);
+                }
+            }
             fs::remove_file(&part)?;
             let _ = fs::remove_file(&etag_file);
             return download(req, dest, expected, sha256, on);
@@ -191,18 +225,190 @@ pub fn download(
         );
     }
     drop(f);
-    let _ = fs::remove_file(&etag_file);
     let got = format!("{:x}", hash.finalize());
     if let Some(want) = sha256
         && !want.eq_ignore_ascii_case(&got)
     {
         fs::remove_file(&part)?;
+        let _ = fs::remove_file(&etag_file);
         return Err(io::Error::other(tr!(
             "corrupt file (different sha256), deleted: try again",
             "file corrotto (sha256 diverso), cancellato: riprova"
         ))
         .into());
     }
-    fs::rename(&part, dest)?;
+    finish(&part, dest, &etag_file).map_err(Into::into)
+}
+
+/// Move a verified part over `dest`; its ETag goes only once that worked. When `dest` can't be
+/// replaced (on Windows: a model a running server has open) the part and its ETag stay, so the
+/// next try only checks them instead of downloading again.
+fn finish(part: &Path, dest: &Path, etag_file: &Path) -> io::Result<()> {
+    if let Err(e) = rename_patient(part, dest) {
+        return Err(io::Error::new(
+            e.kind(),
+            trf!(
+                "can't replace {}: the model is in use by a running server: stop it and retry ({e})",
+                "impossibile sostituire {}: il modello è in uso da un server attivo: fermalo e riprova ({e})",
+                fname(&ps(dest))
+            ),
+        ));
+    }
+    let _ = fs::remove_file(etag_file);
     Ok(())
+}
+
+/// `fs::rename`, which on Windows tries again for about two seconds when access is denied: an
+/// antivirus scanning a file just written holds it for a moment. A file a server keeps open still
+/// fails, only later.
+pub fn rename_patient(from: &Path, to: &Path) -> io::Result<()> {
+    patient(|| fs::rename(from, to))
+}
+
+/// `fs::remove_dir_all`, as patient as `rename_patient`: an exe that has just exited stays locked
+/// for a moment on Windows.
+pub fn remove_dir_patient(dir: &Path) -> io::Result<()> {
+    patient(|| fs::remove_dir_all(dir))
+}
+
+fn patient(f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let waits: &[u64] = if cfg!(windows) { &[50, 100, 200, 400, 800] } else { &[] };
+    retry_denied(f, waits)
+}
+
+/// `f`, tried again after each of `waits_ms` while it fails with "access denied".
+pub fn retry_denied(mut f: impl FnMut() -> io::Result<()>, waits_ms: &[u64]) -> io::Result<()> {
+    let mut waits = waits_ms.iter();
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match waits.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
+            r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// "access denied" (a file of an exe that just exited, still locked on Windows) is tried again
+    /// after each wait; any other error, or no waits left, is the answer.
+    #[test]
+    fn removing_retries_access_denied_only() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(()) }
+            },
+            &[1, 1, 1],
+        );
+        assert!(r.is_ok() && calls == 3, "{r:?} after {calls}");
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                Err(Error::from(ErrorKind::NotFound))
+            },
+            &[1, 1],
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::NotFound, 1));
+        let mut calls = 0;
+        let r = retry_denied(
+            || {
+                calls += 1;
+                Err(Error::from(ErrorKind::PermissionDenied))
+            },
+            &[1, 1],
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::PermissionDenied, 3));
+    }
+
+    /// Serves `body` with ETag "v1", Range honoured only when If-Range matches; a range past the
+    /// end answers 416 with Content-Range "bytes */len", like Hugging Face's CDN.
+    fn serve(body: &'static str) -> String {
+        let srv = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/f", srv.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in srv.incoming().flatten() {
+                let (mut req, mut b) = (Vec::new(), [0; 1]);
+                while !req.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).to_lowercase();
+                let from = req
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next()?.parse::<usize>().ok())
+                    .filter(|_| req.contains("if-range: \"v1\""));
+                let head = |code: &str, extra: &str, len: usize| {
+                    format!("HTTP/1.1 {code}\r\nETag: \"v1\"\r\n{extra}Content-Length: {len}\r\n\r\n")
+                };
+                let out = match from {
+                    Some(n) if n >= body.len() => {
+                        head("416 Range Not Satisfiable", &format!("Content-Range: bytes */{}\r\n", body.len()), 0)
+                    }
+                    Some(n) => head("206 Partial", "", body.len() - n) + &body[n..],
+                    None => head("200 OK", "", body.len()) + body,
+                };
+                let _ = c.write_all(out.as_bytes());
+            }
+        });
+        url
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = env::temp_dir().join(format!("corral-http-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const SHA: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"; // "hello world"
+
+    #[test]
+    fn a_failed_rename_keeps_the_part_and_its_etag() {
+        let url = serve("hello world");
+        let dir = tmp("rename");
+        let (dest, part, etag) = (dir.join("m.gguf"), dir.join("m.gguf.part"), dir.join("m.gguf.part.etag"));
+        // a destination that can't be replaced (here a non-empty folder; on Windows also a model
+        // a running server has mapped)
+        fs::create_dir_all(dest.join("busy")).unwrap();
+        let err = download(ureq::get(&url), &dest, 0, Some(SHA), &mut |_| true).unwrap_err().to_string();
+        assert!(err.contains("in uso") || err.contains("in use"), "{err}");
+        assert!(part.is_file() && etag.is_file(), "the downloaded data stays for the next try");
+        // once the file is free the next try finishes from the part: no second download
+        fs::remove_dir_all(&dest).unwrap();
+        let mut got = 0;
+        download(ureq::get(&url), &dest, 0, Some(SHA), &mut |p| {
+            if let Dl::Get(n, _) = p {
+                got = got.max(n);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "hello world");
+        assert!(!part.exists() && !etag.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_complete_part_with_a_bad_hash_starts_over() {
+        let url = serve("hello world");
+        let dir = tmp("bad416");
+        let (dest, part, etag) = (dir.join("m"), dir.join("m.part"), dir.join("m.part.etag"));
+        fs::write(&part, "HELLO WORLD").unwrap(); // full length, wrong bytes
+        fs::write(&etag, "\"v1\"").unwrap();
+        download(ureq::get(&url), &dest, 0, Some(SHA), &mut |_| true).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "hello world");
+        assert!(!part.exists() && !etag.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

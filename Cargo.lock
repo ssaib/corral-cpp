@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "corral"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "ratatui",
@@ -187,6 +187,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

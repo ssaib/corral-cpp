@@ -1,11 +1,15 @@
 //! Reusable pieces for screens: selectable `List`, `TextInput`, `Modal`, click `Zones`,
-//! panels and bars. Widgets remember where they were drawn, so mouse hit-testing is
+//! `ScrollView` (scrolling text), `OptionTable` (inline option editing), the model picker, the
+//! command panel, panels and bars. Widgets remember where they were drawn, so mouse hit-testing is
 //! `widget.on(&ev)` with no extra bookkeeping in the screen.
 
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -56,9 +60,28 @@ pub fn bar(frac: f64, width: usize, color: u32) -> [Span<'static>; 2] {
     [sp("━".repeat(n), st(color)), sp("━".repeat(width - n), st(LINE))]
 }
 
+/// Something on screen moves (a spinner, a stream, the splash): the loop draws the next frame soon.
+static ANIMATED: AtomicBool = AtomicBool::new(false);
+
+/// Called while drawing something that moves by itself.
+pub fn animate() {
+    ANIMATED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the frame just drawn had something moving (and forget it for the next one).
+pub fn animated() -> bool {
+    ANIMATED.swap(false, Ordering::Relaxed)
+}
+
 pub fn spinner() -> char {
+    animate();
     let t = super::START.elapsed().as_millis() / 80;
     ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][(t % 10) as usize]
+}
+
+/// Seconds as HH:MM:SS (uptimes, ETAs).
+pub fn hms(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 /// Rows `lines` take once wrapped at `w` columns (word wrap can need a little more).
@@ -94,10 +117,24 @@ pub fn wheel(ev: &Ev) -> Option<(i32, Position)> {
     }
 }
 
-/// Plain key press (no Ctrl/Alt).
+/// Ctrl+C (not Ctrl+Alt+C: on Windows that is AltGr, see `typed`).
+pub fn is_ctrl_c(ev: &Ev) -> bool {
+    matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+        && !k.modifiers.contains(KeyModifiers::ALT))
+}
+
+/// A key without Ctrl/Alt, or a character typed with AltGr: on Windows AltGr arrives as Ctrl+Alt,
+/// and it is how an Italian keyboard types `[ ] @ # { }`. Ctrl+letter alone stays a shortcut.
+fn typed(k: &KeyEvent) -> bool {
+    let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    !k.modifiers.intersects(ctrl_alt)
+        || k.modifiers.contains(ctrl_alt) && matches!(k.code, KeyCode::Char(c) if !c.is_control())
+}
+
+/// Plain key press (no Ctrl/Alt; AltGr characters count as plain).
 pub fn key(ev: &Ev) -> Option<KeyCode> {
     match ev {
-        Ev::Key(k) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(k.code),
+        Ev::Key(k) if typed(k) => Some(k.code),
         _ => None,
     }
 }
@@ -123,13 +160,17 @@ impl<T: Clone> Zones<T> {
     }
 }
 
-/// A row of buttons drawn left to right from `at`; returns the rects (for `Zones`).
+/// A row of buttons drawn left to right from `at` (on to the next row of `at` when they don't
+/// fit); returns the rects (for `Zones`).
 pub fn buttons(f: &mut Frame, at: Rect, items: &[(&str, bool)], color: u32, ctx: &Ctx) -> Vec<Rect> {
-    let mut x = at.x;
+    let (mut x, mut y) = (at.x, at.y);
     let mut out = vec![];
     for (label, focused) in items {
         let w = len(label) as u16 + 4;
-        let r = Rect::new(x, at.y, w.min(at.right().saturating_sub(x)), 1);
+        if x > at.x && x + w > at.right() && y + 1 < at.bottom() {
+            (x, y) = (at.x, y + 1);
+        }
+        let r = Rect::new(x, y, w.min(at.right().saturating_sub(x)), 1);
         let style = if *focused && no_colors() {
             bold(FG).add_modifier(Modifier::REVERSED)
         } else if *focused {
@@ -192,7 +233,7 @@ impl Transfer {
             vec![
                 sp(format!("{} / {}", size(self.done), size(self.total)), st(OK)),
                 sp(format!("  ·  {}/s", size(speed as u64)), st(SRV)),
-                sp(format!("  ·  {}:{:02}:{:02}", eta / 3600, eta / 60 % 60, eta % 60), st(CYAN)),
+                sp(format!("  ·  {}", hms(eta)), st(CYAN)),
             ]
         };
         vec![Line::from(sp(format!("↓ {}", self.label), bold(FG))), Line::default(), Line::from(b), Line::from(status)]
@@ -210,12 +251,15 @@ pub enum Hit {
 
 /// Numbered, selectable table: arrows/PgUp/PgDn/Home/End, Enter, digits for quick picks,
 /// wheel, click (first click selects, a click on the selected row opens; `single_click`
-/// opens at once). Rows are passed to `draw` each frame, so the list never goes stale.
+/// opens at once; `enter_only`: only Enter opens, digits and clicks just select, for rows whose
+/// action shouldn't happen by accident). Rows are passed to `draw` each frame, so the list never
+/// goes stale.
 #[derive(Default)]
 pub struct List {
     pub sel: usize,
     pub mark: Option<usize>, // row shown with ● (active install, last model, recommended quant)
     pub single_click: bool,
+    pub enter_only: bool,
     len: usize,
     offset: usize,
     area: Rect,     // whole widget, from the last draw
@@ -259,7 +303,7 @@ impl List {
     pub fn on(&mut self, ev: &Ev) -> Option<Hit> {
         if let Some(p) = click(ev) {
             let i = self.row_at(p)?;
-            if self.single_click || i == self.sel {
+            if !self.enter_only && (self.single_click || i == self.sel) {
                 self.sel = i;
                 return Some(Hit::Open(i));
             }
@@ -304,7 +348,9 @@ impl List {
         self.sel = n - 1;
         if n * 10 > self.len {
             self.digits.clear();
-            return Some(Hit::Open(n - 1));
+            if !self.enter_only {
+                return Some(Hit::Open(n - 1));
+            }
         }
         Some(Hit::Moved)
     }
@@ -449,7 +495,7 @@ impl TextInput {
         }
         let Ev::Key(k) = ev else { return None };
         let n = self.value.chars().count();
-        if k.modifiers.contains(KeyModifiers::CONTROL) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && !typed(k) {
             return match k.code {
                 KeyCode::Char('u') => {
                     self.value.clear();
@@ -561,6 +607,17 @@ impl Modal {
         Self::new(title, SLOT, vec![], Kind::Choose(List::new(sel), head, rows))
     }
 
+    /// Text above the buttons or the choices.
+    pub fn with_body(mut self, body: Vec<Line<'static>>) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub fn with_color(mut self, color: u32) -> Self {
+        self.color = color;
+        self
+    }
+
     /// Some = closed with that answer.
     pub fn on(&mut self, ev: &Ev) -> Option<Answer> {
         if let Some(p) = click(ev)
@@ -653,4 +710,280 @@ impl Modal {
             }
         }
     }
+}
+
+// -- ScrollView ------------------------------------------------------------------------------
+
+/// Scrolling text the screen owns the lines of: it follows the end until scrolled back (or
+/// paused). PgUp/PgDn/Home/End, the wheel over it, ↑↓ when `arrows`, space pauses, and with
+/// `filterable` / asks for a text filter (the answer comes back as `Ev::Answer("filter", ..)`:
+/// pass it to `on` too). `total` is always the count of the lines that pass the filter.
+pub struct ScrollView {
+    pub back: usize, // lines back from the end (0 = at the end)
+    pub paused: bool,
+    pub filter: String, // lowercase; "" = every line
+    pub arrows: bool,
+    pub filterable: bool,
+    area: Rect, // the whole widget, from the last draw (the wheel)
+    page: usize,
+}
+
+impl Default for ScrollView {
+    fn default() -> Self {
+        Self {
+            back: 0,
+            paused: false,
+            filter: String::new(),
+            arrows: true,
+            filterable: true,
+            area: Rect::default(),
+            page: 1,
+        }
+    }
+}
+
+/// The "filter" question of the scrolling views ('/'), starting from the current filter.
+pub fn filter_prompt(current: &str) -> Modal {
+    let hint = tr!("text to look for (empty = everything)", "testo da cercare (vuoto = tutto)");
+    Modal::prompt(tr!("filter", "filtra"), hint, current)
+}
+
+impl ScrollView {
+    /// Opened at the first line, not following the end (a document rather than a log).
+    pub fn at_top(mut self) -> Self {
+        self.top();
+        self
+    }
+
+    pub fn top(&mut self) {
+        self.back = usize::MAX / 2; // clamped when drawn
+    }
+
+    /// Back to the end, following it.
+    pub fn follow(&mut self) {
+        (self.back, self.paused) = (0, false);
+    }
+
+    /// Not following the end: new lines don't move the view.
+    pub fn held(&self) -> bool {
+        self.back > 0 || self.paused
+    }
+
+    /// Does `text` pass the filter? (`text` lowercase)
+    pub fn shows(&self, text: &str) -> bool {
+        self.filter.is_empty() || text.contains(&self.filter)
+    }
+
+    fn most(&self, total: usize) -> usize {
+        total.saturating_sub(self.page)
+    }
+
+    /// `d` lines back in time (negative = towards the end).
+    pub fn by(&mut self, d: isize, total: usize) {
+        let back = self.back.min(self.most(total)) as isize;
+        self.back = (back + d).clamp(0, self.most(total) as isize) as usize;
+    }
+
+    /// true = it was a scrolling event (handled).
+    pub fn on(&mut self, ev: &Ev, total: usize, ctx: &mut Ctx) -> bool {
+        if let Some((d, p)) = wheel(ev) {
+            if self.area.contains(p) {
+                self.by(-d as isize * 3, total);
+            }
+            return self.area.contains(p);
+        }
+        if let Ev::Answer("filter", a) = ev {
+            if let Answer::Text(t) = a {
+                self.filter = t.to_lowercase();
+                self.back = 0;
+            }
+            return true;
+        }
+        let page = self.page.max(1) as isize;
+        match key(ev) {
+            Some(KeyCode::Up) if self.arrows => self.by(1, total),
+            Some(KeyCode::Down) if self.arrows => self.by(-1, total),
+            Some(KeyCode::PageUp) => self.by(page, total),
+            Some(KeyCode::PageDown) => self.by(-page, total),
+            Some(KeyCode::Home) => self.back = self.most(total),
+            Some(KeyCode::End) => self.follow(),
+            Some(KeyCode::Char(' ')) if self.paused => self.follow(),
+            Some(KeyCode::Char(' ')) => self.paused = true,
+            Some(KeyCode::Char('/')) if self.filterable => ctx.ask("filter", filter_prompt(&self.filter)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Where it is drawn (`area`: the whole widget, `inner`: the rows): the lines to show, of the
+    /// `total` that pass the filter.
+    pub fn range(&mut self, area: Rect, inner: Rect, total: usize) -> Range<usize> {
+        self.area = area;
+        self.page = inner.height.max(1) as usize;
+        self.back = self.back.min(self.most(total));
+        let end = total - self.back;
+        end.saturating_sub(self.page)..end
+    }
+
+    /// What the title says about the view: the filter, the pause, how far back.
+    pub fn tags(&self, total: usize) -> String {
+        let mut tags = String::new();
+        if !self.filter.is_empty() {
+            tags += &format!("· “{}” ", self.filter);
+        }
+        if self.paused {
+            tags += tr!("· ‖ paused ", "· ‖ pausa ");
+        }
+        let back = self.back.min(self.most(total));
+        if back > 0 {
+            tags += &trf!("· ↑ {back} lines ", "· ↑ {back} righe ");
+        }
+        tags
+    }
+
+    /// A scrollbar on the right of `inner` when the lines don't fit.
+    pub fn scrollbar(&self, f: &mut Frame, inner: Rect, total: usize) {
+        if total <= self.page || inner.height == 0 {
+            return;
+        }
+        let pos = self.most(total) - self.back.min(self.most(total));
+        let mut s = ScrollbarState::new(self.most(total)).position(pos);
+        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(st(LINE))
+            .thumb_style(st(DIM));
+        f.render_stateful_widget(sb, inner, &mut s);
+    }
+}
+
+// -- OptionTable -------------------------------------------------------------------------------
+
+/// What an `OptionTable` did with an event.
+pub enum Opt {
+    /// the value typed in the cell (Enter): the screen checks it, then `done()`
+    Submit(String),
+    /// Enter / click on a row: the screen edits it (`edit_text`, or a chooser)
+    Open(usize),
+    /// consumed (selection moved, a key typed, the edit cancelled)
+    Done,
+    /// a key the editor doesn't use (Ctrl+C): the defaults apply
+    Pass,
+}
+
+/// A table of options edited in place: the value column becomes a text field (Enter confirms,
+/// Esc cancels, a click elsewhere ends it), or the screen opens a chooser for the row.
+#[derive(Default)]
+pub struct OptionTable {
+    pub list: List,
+    pub editing: Option<TextInput>,
+}
+
+impl OptionTable {
+    pub fn edit_text(&mut self, cur: &str) {
+        self.editing = Some(TextInput::new(cur));
+    }
+
+    pub fn done(&mut self) {
+        self.editing = None;
+    }
+
+    /// None = not an event of the table.
+    pub fn on(&mut self, ev: &Ev) -> Option<Opt> {
+        if let Some(input) = self.editing.as_mut() {
+            match input.on(ev) {
+                Some(Edit::Submit) => return Some(Opt::Submit(input.value.clone())),
+                Some(Edit::Cancel) => {
+                    self.editing = None;
+                    return Some(Opt::Done);
+                }
+                Some(Edit::Changed) => return Some(Opt::Done),
+                // a click elsewhere ends the edit, and goes on to what it clicked
+                None if click(ev).is_some() => self.editing = None,
+                None if matches!(ev, Ev::Key(_)) => return Some(Opt::Pass),
+                None => return Some(Opt::Done),
+            }
+        }
+        match self.list.on(ev)? {
+            Hit::Open(i) => Some(Opt::Open(i)),
+            Hit::Moved => Some(Opt::Done),
+        }
+    }
+
+    /// The table; the text field over the value column (the third) of the row being edited.
+    pub fn draw(&mut self, f: &mut Frame, area: Rect, head: &[&str], rows: Vec<Vec<Span<'static>>>, ctx: &Ctx) {
+        self.list.draw(f, area, head, rows, ctx);
+        if let Some(input) = self.editing.as_mut()
+            && let Some(r) = self.list.cell_rect(self.list.sel, 2)
+        {
+            input.draw(f, r, true);
+        }
+    }
+
+    /// The line under the table while a value is typed; `default` is what "-" puts back.
+    pub fn hint(default: &str) -> Span<'static> {
+        let def = if default.is_empty() { tr!("none", "nessuno") } else { default };
+        sp(
+            trf!(
+                "✎ enter confirms · esc cancels · ctrl+u clears · - = {def}",
+                "✎ invio conferma · esc annulla · ctrl+u svuota · - = {def}"
+            ),
+            st(CYAN),
+        )
+    }
+}
+
+/// A value typed for an option: "-" puts back `default`, the rest is trimmed.
+pub fn typed_value(v: &str, default: &str) -> String {
+    if v == "-" { default.to_string() } else { v.trim().to_string() }
+}
+
+/// The chooser of an option with a fixed list of `values` ("" shown as `empty`), on the current one.
+pub fn choices_modal(title: &str, values: &[&str], cur: &str, empty: &str) -> Modal {
+    let rows = values.iter().map(|v| vec![cell(if v.is_empty() { empty } else { v })]).collect();
+    let sel = values.iter().position(|v| *v == cur).unwrap_or(0);
+    Modal::choose(title, &[tr!("value", "valore")], rows, sel)
+}
+
+// -- model picker --------------------------------------------------------------------------------
+
+/// A model offered by a chooser: its file, size, and a note (where it is, why it fits).
+pub type Choice = (PathBuf, u64, Span<'static>);
+
+/// The rows of a model chooser: file name, size, note.
+pub fn model_rows(items: &[Choice]) -> Vec<Vec<Span<'static>>> {
+    items
+        .iter()
+        .map(|(p, n, note)| vec![cell(fname(&ps(p)).to_string()), sp(size(*n), st(DIM)), note.clone()])
+        .collect()
+}
+
+/// "Which model?": the answer is `Answer::Pick(i)` of `items`. `note` heads the third column.
+pub fn model_picker(title: &str, note: &str, items: &[Choice], sel: usize) -> Modal {
+    Modal::choose(title, &[tr!("model", "modello"), tr!("size", "dimensione"), note], model_rows(items), sel)
+}
+
+// -- the command panel ---------------------------------------------------------------------------
+
+/// A command line as the panel shows it: the secrets masked, the home folder as ~.
+pub fn masked(cmd: &str, secrets: &[&str]) -> String {
+    let mut out = cmd.to_string();
+    for s in secrets.iter().filter(|s| !s.is_empty()) {
+        out = out.replace(*s, "•••");
+    }
+    short(&out)
+}
+
+/// Rows the command panel needs at `width` (at most `most` rows of text), borders included.
+pub fn command_height(text: &str, width: u16, most: u16) -> u16 {
+    let n = wrapped(&[Line::from(text)], width.saturating_sub(4));
+    n.min(most) + 2 + u16::from(n > 1) // word wrap can take one line more than the estimate
+}
+
+/// The command a screen would run, in its panel.
+pub fn command_panel(f: &mut Frame, area: Rect, title: &str, text: &str) {
+    let p = Paragraph::new(sp(text.to_string(), st(LOAD))).wrap(Wrap { trim: false }).block(panel(title, DIM));
+    f.render_widget(p, area);
 }

@@ -9,12 +9,19 @@
 //!    - `draw(f, area, ctx)`: render into `area` (between header and footer). Widgets remember
 //!      where they were drawn, so mouse hit-testing is just `widget.on(&ev)` later;
 //!    - `on(ev, ctx)`: key presses, mouse events and modal answers. Return `Act::Pass` for what
-//!      you don't handle: Esc / q / right click then go back, Ctrl+C quits;
-//!    - `tick(ctx)`: every frame (~12/s) while on top: poll your `Task`s here;
+//!      you don't handle: Esc / q / right click then go back, ? shows the keys, Ctrl+C quits;
+//!    - `more_keys(ctx)`: keys the footer has no room for, listed by the ? window;
+//!    - `tick(ctx)`: every frame while on top: poll your `Task`s here (`answer(&mut task)` for a
+//!      one-shot one). Frames come every ~80 ms while a spinner is drawn or a `Task` runs, every
+//!      ~300 ms otherwise, and right after every key or click;
 //!    - `resume(ctx)`: back on top after the screen above closed (reload what it may have changed).
 //! 2. Open it from another screen: `Act::Push(Box::new(MyScreen::new(..)))`.
-//! 3. Never block in draw/on/tick: HTTP, processes and downloads go in
-//!    `Task::spawn(move |tx| …)`, sending progress through `tx`; drain it with `task.poll()`.
+//! 3. Never block in draw/on/tick, and don't touch the disk in draw: keep what it shows in the
+//!    screen and refresh it in `resume` or when it changes. HTTP, processes, downloads and folder
+//!    scans go in `Task::spawn(move |tx| …)`, sending progress through `tx`; drain it with
+//!    `task.poll()`.
+//!    A screen that wants a router to read a model's slots says so in `tick` with
+//!    `ctx.watch(..)`: only the screen on top ticks, so the reading stops on every way out.
 //! 4. Questions: `ctx.ask("tag", Modal::confirm(..))`; the answer arrives in `on()` as
 //!    `Ev::Answer("tag", Answer::…)`. Notices: `ctx.toast(..)`, `ctx.error(..)`.
 //! 5. Logic stays outside `tui` (installs, hub, preset, server, dashboard, bench, tune…), with no
@@ -23,11 +30,39 @@
 //!
 //! The terminal is restored on every exit path: normal return, error, and panic (hook below;
 //! screens are dropped while unwinding, so the dashboard still stops its server).
+//!
+//! # Keys
+//!
+//! A letter means the same on every screen that has that action (in the main menu the letters
+//! open its cards):
+//! - enter: open, or the row's main action · esc, q, right click: back, never stopping or deleting
+//!   anything · Ctrl+C: quit, from every screen (first it asks, when servers of this computer would
+//!   stop: the dashboards too, where s stops the server) · ? (F1 where ? explains a parameter): the
+//!   keys of the screen;
+//! - a start · s stop (a second s kills) · r restart, again, refresh (rename in the lists of named
+//!   things) · x remove or delete · n new · e export (in the control room: edit the preset or the
+//!   profile) · c copy · o open outside Corral (the browser, a host's own Corral; in the preset
+//!   editor and the menu: optimize) · p presets, a profile (in the control room: pin a router's
+//!   model) · v the control room · m memory estimate (menu from a dashboard that ended) ·
+//!   d details (in the editors: reset to defaults) · f warnings only · / filter · space pause ·
+//!   t try (in the arena: its options);
+//! - the menu's letters: a start server · o optimize · c search HF · s suggested · r arena ·
+//!   v control room · m multi-model · g agents · h remote hosts · l logs · n news · i installs;
+//! - the control room: enter a server's dashboard · l / u load / unload a router's model · r
+//!   restart · s stop · S stop all · a start another model (the planner) · k keep running on quit
+//!   · c copy the URL · t try · e edit · p pin · i idle minutes · g GPUs · h history · ! alerts;
+//! - [ ] on a server's dashboard (single or router): the previous / next running server's
+//!   dashboard in its place, nothing stops; in the control room: the previous / next server;
+//! - ↑↓ move the selection of a list; in a view with no list (a server's log, a log file) they
+//!   scroll the text. PgUp/PgDn/Home/End and the wheel over a log always scroll the log.
 
 pub mod agent;
+pub mod arena;
 pub mod bench;
 pub mod config;
+pub mod control;
 pub mod dashboard;
+pub mod disk;
 pub mod hf;
 pub mod hosts;
 pub mod installs;
@@ -40,11 +75,14 @@ pub mod splash;
 #[cfg(test)]
 pub mod tests;
 pub mod tune;
+pub mod view;
 pub mod widgets;
 
 use std::io::{self, stdout};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,6 +100,7 @@ use ratatui::{Frame, Terminal};
 
 use crate::common::*;
 use crate::installs::{self as inst, Device, Install};
+use crate::server::Server;
 use widgets::*;
 
 pub static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -130,6 +169,10 @@ pub trait Screen {
     fn keys(&self, _ctx: &Ctx) -> Vec<Key> {
         vec![]
     }
+    /// Keys the footer leaves out, for the ? window (which lists `keys` too).
+    fn more_keys(&self, _ctx: &Ctx) -> Vec<Key> {
+        vec![]
+    }
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx);
     fn on(&mut self, ev: &Ev, ctx: &mut Ctx) -> Act;
     fn tick(&mut self, _ctx: &mut Ctx) -> Act {
@@ -144,6 +187,21 @@ pub trait Screen {
 
 // -- background work ---------------------------------------------------------------------
 
+/// Task threads running now: while there are some, frames come often (their messages show soon).
+static TASKS: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        TASKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub fn tasks_running() -> bool {
+    TASKS.load(Ordering::Relaxed) > 0
+}
+
 /// A thread sending messages to the UI; `poll()` drains them without blocking.
 pub struct Task<M> {
     rx: Receiver<M>,
@@ -153,7 +211,11 @@ pub struct Task<M> {
 impl<M: Send + 'static> Task<M> {
     pub fn spawn(f: impl FnOnce(Sender<M>) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || f(tx));
+        TASKS.fetch_add(1, Ordering::Relaxed);
+        thread::spawn(move || {
+            let _running = Running; // counted down even if `f` panics
+            f(tx)
+        });
         Self { rx, done: false }
     }
 
@@ -183,6 +245,16 @@ impl<M: Send + 'static> Task<M> {
         }
         out
     }
+}
+
+/// The answer of a one-shot task once it's there; the task is then over (None again).
+pub fn answer<T: Send + 'static>(task: &mut Option<Task<T>>) -> Option<T> {
+    let t = task.as_mut()?;
+    let out = t.poll().pop();
+    if out.is_some() || t.done {
+        *task = None;
+    }
+    out
 }
 
 /// Messages of a download task: next file, progress, end.
@@ -236,7 +308,33 @@ fn hw_task(state: &State) -> Task<HwMsg> {
         let _ = tx.send(HwMsg::Ram(ram_available()));
         let _ = tx.send(HwMsg::Version(inst.as_ref().map_or("—".into(), inst::version)));
         let _ = tx.send(HwMsg::Devs(inst.as_ref().map_or(vec![], inst::devices)));
+        // llama-server --help (up to 20 s on a cold cache): read here, not when a screen needs it
+        if let Some(i) = &inst {
+            crate::preset::supported_flags(&inst::server(i));
+        }
     })
+}
+
+/// The port a restart keeps: the one the server `had`, when it had moved off its preset's port
+/// `want` (taken at its start and still taken) and is free again. Otherwise the restart would take
+/// the first free port from `want`, maybe a lower one, and the programs using it would lose it.
+fn kept_port(host: &str, want: &str, had: Option<u16>) -> Option<u16> {
+    let (want, had) = (want.parse::<u16>().ok()?, had?);
+    if had <= want || had > want.saturating_add(200) {
+        return None;
+    }
+    let taken: Vec<u16> =
+        crate::server::running_now().iter().filter_map(|r| r.base.rsplit(':').next()?.parse().ok()).collect();
+    let free = |p| crate::server::pick_port(host, p, &taken) == Some(p);
+    (!free(want) && free(had)).then_some(had)
+}
+
+/// What a restart starts again (see `Ctx::restart`).
+#[derive(Clone)]
+enum Relaunch {
+    /// the model with the preset it ran ("" = not recorded: the selected one)
+    Model(PathBuf, String),
+    Profile(String),
 }
 
 struct Toast {
@@ -253,25 +351,44 @@ pub struct Ctx {
     modal: Option<(&'static str, Modal)>,
     toasts: Vec<Toast>,
     hw_task: Option<Task<HwMsg>>,
+    devs_task: Option<Task<(Vec<Device>, u64)>>,
+    /// detect the hardware when asked (false in tests: their facts are made up)
+    detect: bool,
+    /// the servers left running by an earlier Corral, being looked for
+    adopting: Option<Task<Vec<Server>>>,
+    /// when to look in run/ again for servers started meanwhile (the CLI, a service); None = never
+    rescan: Option<Instant>,
+    /// servers stopped to start again (see `restart`)
+    relaunch: Vec<(u64, Relaunch)>,
     /// llama-server processes (dropping one stops it, unless it's kept running after exit)
-    pub servers: Vec<crate::server::Server>,
+    pub servers: Vec<Server>,
     /// a program to give the terminal to, until it ends (a host's Corral over ssh -t)
     pub foreground: Option<Command>,
+    /// the last alert shown as a toast (`fleet::alerts`)
+    alert_seq: u64,
+    /// the servers (id, pid) the routers' rules were handed to: a new one gets them too
+    ruled: Vec<(u64, u32)>,
+    /// (server id, model id) whose slots the screen on top wants read, said again at every tick
+    watch_wanted: Option<(u64, String)>,
+    /// (server id, its pid, model id) the routers were told to read the slots of
+    watching: Option<(u64, u32, String)>,
+    /// (alias, host) of the servers whose crash `restart_crashed` told in this turn
+    crash_told: Vec<(String, String)>,
 }
 
 impl Ctx {
     pub fn new(state: State) -> Self {
         let mut c = Self::bare(state);
+        c.detect = true;
         c.reload_hw();
-        c.servers = crate::server::adopt();
-        if !c.servers.is_empty() {
-            let n = c.servers.len();
-            let msg = trf!(
-                "{n} servers still running, picked up again: menu › running servers",
-                "{n} server ancora attivi ripresi: menu › server attivi"
-            );
-            c.toast(msg, OK);
-        }
+        // each run file may cost a /health timeout: not before the first frame
+        c.rescan = Some(Instant::now() + RESCAN);
+        c.adopting = Some(Task::spawn(|tx| {
+            if let Err(unread) = tx.send(crate::server::adopt()) {
+                // Corral quit meanwhile: dropping them would stop servers it never showed
+                std::mem::forget(unread.0);
+            }
+        }));
         c
     }
 
@@ -284,9 +401,57 @@ impl Ctx {
             modal: None,
             toasts: vec![],
             hw_task: None,
+            devs_task: None,
+            detect: false,
+            adopting: None,
+            rescan: None,
+            relaunch: vec![],
             servers: vec![],
             foreground: None,
+            // what was noticed before this Corral's screens existed isn't news
+            alert_seq: crate::fleet::alerts::since(0).last().map_or(0, |a| a.seq),
+            ruled: vec![],
+            watch_wanted: None,
+            watching: None,
+            crash_told: vec![],
         }
+    }
+
+    /// The adoption of the servers an earlier Corral left running is still under way.
+    pub fn adopting(&self) -> bool {
+        self.adopting.is_some()
+    }
+
+    /// The servers of this computer running now, but `but` (a server's id).
+    pub fn others_running(&self, but: Option<u64>) -> usize {
+        self.servers.iter().filter(|s| s.running() && s.host().is_none() && Some(s.id) != but).count()
+    }
+
+    /// The screen on top wants router server `id` to read the slots of `model` (None: of none).
+    /// Call it at every `tick`: what no screen on top asks for stops (see `apply_watch`).
+    pub fn watch(&mut self, want: Option<(u64, String)>) {
+        self.watch_wanted = want;
+    }
+
+    /// Tell the routers what the screen on top asked for in its tick (and forget the ask).
+    fn apply_watch(&mut self) {
+        let want = self.watch_wanted.take();
+        let pid_of = |c: &Ctx, id: u64| c.servers.iter().find(|s| s.id == id).map(|s| s.pid);
+        let now = want.as_ref().and_then(|(id, m)| Some((*id, pid_of(self, *id)?, m.clone())));
+        if now == self.watching {
+            return;
+        }
+        if let Some((id, pid, _)) = self.watching.take()
+            && let Some(s) = self.servers.iter().find(|s| s.id == id && s.pid == pid)
+        {
+            s.watch_model(None);
+        }
+        if let Some((id, pid, model)) = &now
+            && let Some(s) = self.servers.iter().find(|s| s.id == *id && s.pid == *pid)
+        {
+            s.watch_model(Some(model.clone()));
+        }
+        self.watching = now;
     }
 
     pub fn set_mouse(&mut self, p: Option<Position>) {
@@ -318,6 +483,7 @@ impl Ctx {
         for i in 0..self.servers.len() {
             let Some(restart) = self.servers[i].restart() else { continue };
             let s = &self.servers[i];
+            self.crash_told.push((s.dash.alias().to_string(), s.host().unwrap_or("").to_string()));
             let code = s.dash.exit_code.unwrap_or(-1);
             let what = trf!("{} stopped (code {code})", "{} si è fermato (codice {code})", s.dash.alias());
             let error = last_error(s.log_path());
@@ -347,10 +513,173 @@ impl Ctx {
         }
     }
 
+    /// A server adopted, started or restarted (a new pid): every router gets its profile's rules,
+    /// so pins and idle unloads work without the control room open.
+    fn hand_rules(&mut self) {
+        let now: Vec<(u64, u32)> = self.servers.iter().map(|s| (s.id, s.pid)).collect();
+        if now != self.ruled {
+            crate::fleet::apply_rules(&mut self.servers, &self.state);
+            self.ruled = now;
+        }
+    }
+
+    /// Each new alert about one of these servers as a toast, in its tone. A crash of a server
+    /// started here is told by `restart_crashed` already (one adopted from run/ isn't: told here).
+    fn show_alerts(&mut self) {
+        use crate::fleet::alerts::{self, Kind};
+        let crash_told = std::mem::take(&mut self.crash_told);
+        let new = alerts::since(self.alert_seq);
+        let Some(last) = new.last() else { return };
+        self.alert_seq = last.seq;
+        for a in new {
+            let ours = self.servers.iter().any(|s| s.dash.alias() == a.server && s.host().unwrap_or("") == a.host);
+            let told = a.model.is_empty()
+                && matches!(a.kind, Kind::Crashed { .. } | Kind::GaveUp { .. })
+                && crash_told.iter().any(|(alias, host)| *alias == a.server && *host == a.host);
+            if !ours || told {
+                continue;
+            }
+            let tone = a.tone();
+            let mark = match tone {
+                crate::dashboard::Tone::Bad => "✖ ",
+                crate::dashboard::Tone::Warning => "⚠ ",
+                _ => "",
+            };
+            if tone == crate::dashboard::Tone::Bad {
+                notify(&a.text());
+            }
+            self.toast(format!("{mark}{}", a.text()), dashboard::tone_color(tone));
+        }
+    }
+
     /// Re-detect install/version/GPUs in the background (values stay until replaced).
     pub fn reload_hw(&mut self) {
         self.hw.step = 0;
         self.hw_task = Some(hw_task(&self.state));
+    }
+
+    /// Free VRAM and RAM change while servers run: read them again in the background (the
+    /// screens that size models call it when they open). No-op without detection (tests).
+    /// No detection of the hardware under way: `hw` is as fresh as it gets.
+    pub fn devices_known(&self) -> bool {
+        self.hw_task.is_none() && self.devs_task.is_none()
+    }
+
+    pub fn refresh_devices(&mut self) {
+        if !self.detect || self.hw_task.is_some() || self.devs_task.is_some() {
+            return;
+        }
+        let Some(i) = self.hw.inst.clone() else { return };
+        self.devs_task = Some(Task::once(move || (inst::devices(&i), ram_available())));
+    }
+
+    /// Stop server `id` and start it again with the preset it ran (or its profile) as saved now: what applies
+    /// a change. The new process takes the same id, so the screens showing it follow it.
+    pub fn restart(&mut self, id: u64) -> Result<(), String> {
+        let Some(s) = self.servers.iter_mut().find(|s| s.id == id) else { return Ok(()) };
+        if s.host().is_some() {
+            return Err(tr!(
+                "it runs on another computer: restart it there",
+                "gira su un altro computer: riavvialo lì"
+            )
+            .into());
+        }
+        if s.uses_rpc() {
+            return Err(tr!(
+                "it uses other hosts' GPUs: stop it, then start it from its preset",
+                "usa GPU di altri host: fermalo, poi avvialo dal suo preset"
+            )
+            .into());
+        }
+        let what = if s.dash.is_router() {
+            Relaunch::Profile(s.dash.alias().to_string())
+        } else {
+            Relaunch::Model(PathBuf::from(&s.dash.info.model), s.preset().to_string())
+        };
+        let alias = s.dash.alias().to_string();
+        if s.running() {
+            s.stop();
+        }
+        self.relaunch.retain(|(r, _)| *r != id);
+        self.relaunch.push((id, what));
+        self.toast(trf!("restarting {alias}…", "riavvio {alias}…"), OK);
+        Ok(())
+    }
+
+    /// The restarts whose old process has ended: start them.
+    fn relaunch_ready(&mut self) {
+        let up = |c: &Ctx, id: u64| c.servers.iter().any(|s| s.id == id && s.running());
+        let (ready, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.relaunch).into_iter().partition(|(id, _)| !up(self, *id));
+        self.relaunch = waiting;
+        for (id, what) in ready {
+            if let Err(e) = self.relaunch_one(id, &what) {
+                self.error(trf!("can't restart it: {e}", "impossibile riavviarlo: {e}"));
+            }
+        }
+    }
+
+    fn relaunch_one(&mut self, id: u64, what: &Relaunch) -> Result<(), String> {
+        let inst = self
+            .hw
+            .inst
+            .clone()
+            .ok_or(tr!("no active llama.cpp install", "nessuna installazione di llama.cpp attiva"))?;
+        // the port it had: kept when it had moved off its preset's port (see `kept_port`)
+        let had = self
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.dash.info.endpoint.rsplit(':').next()?.parse().ok());
+        let launch = match what {
+            Relaunch::Model(m, recorded) => {
+                // the preset it ran, as saved now (the selected one if that's gone or wasn't recorded)
+                let names = crate::preset::preset_names(&self.state, m);
+                let name = match names.contains(recorded) {
+                    true => recorded.clone(),
+                    false => crate::preset::preset_name(&self.state, m),
+                };
+                let mut p = crate::preset::get_named(&self.state, m, &name);
+                if let Some(port) = kept_port(&p["host"], &p["port"], had) {
+                    p.insert("port".into(), port.to_string());
+                }
+                if !crate::preset::rpc_hosts(&p).is_empty() {
+                    return Err(tr!(
+                        "the preset now uses other hosts' GPUs: start it from the preset",
+                        "ora il preset usa GPU di altri host: avvialo dal preset"
+                    )
+                    .into());
+                }
+                let mut launch = crate::server::model_launch(&inst, &self.hw.version, m, &p);
+                crate::server::name_preset(&mut launch, &name);
+                launch
+            }
+            Relaunch::Profile(name) => {
+                let mut state = self.state.clone();
+                if let Some(prof) = state.routers.get_mut(name) {
+                    let o = crate::router::opts(prof);
+                    if let Some(port) = kept_port(&o["host"], &o["port"], had) {
+                        prof.opts.insert("port".into(), port.to_string());
+                    }
+                }
+                crate::server::profile_launch(&state, &inst, &self.hw.version, name)?
+            }
+        };
+        for note in &launch.notes {
+            self.toast(format!("⚠ {note}"), WARN);
+        }
+        let mut fresh = Server::start(&launch, vec![])?;
+        fresh.id = id;
+        match self.servers.iter().position(|s| s.id == id) {
+            Some(i) => {
+                if self.servers[i].keep {
+                    fresh.set_keep(true);
+                }
+                self.servers[i] = fresh;
+            }
+            None => self.servers.push(fresh),
+        }
+        Ok(())
     }
 
     pub fn hovered(&self, r: Rect) -> bool {
@@ -358,10 +687,40 @@ impl Ctx {
     }
 
     fn pump(&mut self) {
+        if let Some(found) = answer(&mut self.adopting)
+            && !found.is_empty()
+        {
+            let n = found.len();
+            let msg = trf!(
+                "{n} servers still running, picked up again: menu › control room",
+                "{n} server ancora attivi ripresi: menu › sala controllo"
+            );
+            self.toast(msg, OK);
+            self.servers.extend(found);
+        }
+        if self.adopting.is_none() && self.rescan.is_some_and(|t| t <= Instant::now()) {
+            self.rescan = Some(Instant::now() + RESCAN);
+            let found = crate::server::adopt_new(&self.servers); // reads run/ only: quick
+            for s in &found {
+                let msg = trf!(
+                    "{} started outside Corral: menu › control room",
+                    "{} avviato fuori da Corral: menu › sala controllo",
+                    s.dash.alias()
+                );
+                self.toast(msg, OK);
+            }
+            self.servers.extend(found);
+        }
         for s in &mut self.servers {
             s.pump();
         }
         self.restart_crashed();
+        self.relaunch_ready();
+        self.hand_rules();
+        self.show_alerts();
+        if let Some((devs, ram)) = answer(&mut self.devs_task) {
+            (self.hw.devs, self.hw.ram) = (devs, ram);
+        }
         self.toasts.retain(|t| t.until > Instant::now());
         let Some(t) = self.hw_task.as_mut() else { return };
         for m in t.poll() {
@@ -410,11 +769,7 @@ pub fn run(state: State, problem: Option<String>, yes: bool) -> io::Result<()> {
     let mut term = enter()?;
     // SIGTERM/SIGHUP/console close: the quit thread stops the servers (their own guards), then this
     let _quit = on_quit(leave);
-    let mut app = App {
-        stack: vec![Box::new(menu::Menu::new()), Box::new(splash::Splash::new(yes))],
-        ctx: Ctx::new(state),
-        footer: Zones::default(),
-    };
+    let mut app = App::new(vec![Box::new(menu::Menu::new()), Box::new(splash::Splash::new(yes))], Ctx::new(state));
     if let Some(p) = problem {
         app.ctx.error(p);
     }
@@ -426,31 +781,73 @@ pub fn run(state: State, problem: Option<String>, yes: bool) -> io::Result<()> {
             thread::park();
         }
     }
-    drop(app); // stops a running server before the terminal goes back to the shell
+    // the servers that stop with Corral, before the terminal goes back to the shell: all at once,
+    // each one's graceful stop can take seconds
+    let stopping = app.ctx.servers.iter().filter(|s| s.stops_on_quit()).count();
+    if stopping > 0 {
+        let msg = if stopping == 1 {
+            tr!("stopping 1 server…", "fermo 1 server…").to_string()
+        } else {
+            trf!("stopping {stopping} servers…", "fermo {stopping} server…")
+        };
+        let _ = term.draw(|f| {
+            let area = f.area();
+            f.render_widget(Block::new().style(bg(BG)), area);
+            let r = Rect { y: area.height / 2, height: 1, ..area };
+            f.render_widget(Paragraph::new(sp(msg, bold(WARN))).centered(), r);
+        });
+    }
+    stop_servers(std::mem::take(&mut app.ctx.servers));
+    drop(app);
     leave();
     res
+}
+
+/// Drop `servers` all at once: each one that `stops_on_quit` stops (waiting up to a few seconds
+/// for its graceful end), side by side instead of one after the other.
+pub(crate) fn stop_servers(servers: Vec<Server>) {
+    thread::scope(|scope| {
+        for s in servers {
+            scope.spawn(move || drop(s));
+        }
+    });
+}
+
+/// The dialogs the loop asks itself (their answers don't reach the screens).
+const QUIT: &str = "corral-quit";
+const HELP: &str = "corral-help";
+
+/// How long to wait for an event before the next frame: short while something moves on screen
+/// or a task works in the background (its messages show soon), longer when all is still. A key or
+/// a click always draws at once.
+/// How often run/ is read for servers started outside this Corral.
+const RESCAN: Duration = Duration::from_secs(3);
+
+pub(crate) fn frame_wait(animated: bool, busy: bool) -> Duration {
+    Duration::from_millis(if animated || busy { 80 } else { 300 })
 }
 
 struct App {
     stack: Vec<Box<dyn Screen>>,
     ctx: Ctx,
     footer: Zones<KeyCode>,
+    servers_zone: Rect, // the header's running servers counter (a click opens the control room)
 }
 
 impl App {
+    fn new(stack: Vec<Box<dyn Screen>>, ctx: Ctx) -> Self {
+        Self { stack, ctx, footer: Zones::default(), servers_zone: Rect::default() }
+    }
+
     fn run(&mut self, term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
         // a quit signal ends the loop (when it isn't stuck: see common::on_quit); `run` takes it from there
         while !self.stack.is_empty() && !quit_requested() {
-            self.ctx.pump();
-            if let Some(top) = self.stack.last_mut() {
-                let a = top.tick(&mut self.ctx);
-                self.apply(a);
-            }
+            self.turn();
             if self.stack.is_empty() || quit_requested() {
                 break;
             }
             term.draw(|f| self.draw(f))?;
-            if event::poll(Duration::from_millis(80))? {
+            if event::poll(frame_wait(animated(), tasks_running()))? {
                 // drain the burst (mouse motion, paste) before the next frame
                 while self.stack.last().is_some() {
                     let e = event::read()?;
@@ -465,6 +862,17 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// One turn of the loop before a frame: background messages, the top screen's tick, what it
+    /// wants the routers to watch.
+    fn turn(&mut self) {
+        self.ctx.pump();
+        if let Some(top) = self.stack.last_mut() {
+            let a = top.tick(&mut self.ctx);
+            self.apply(a);
+        }
+        self.ctx.apply_watch();
     }
 
     /// Give the terminal to `cmd` until it ends (the screen of the shell comes back meanwhile),
@@ -498,6 +906,7 @@ impl App {
                     MouseEventKind::Moved | MouseEventKind::Drag(_) => self.ctx.set_mouse(Some(p)),
                     MouseEventKind::Down(MouseButton::Left) if self.ctx.modal.is_none() => match self.footer.at(p) {
                         Some(code) => self.dispatch(Ev::Key(KeyEvent::new(code, KeyModifiers::NONE))),
+                        None if self.servers_zone.contains(p) => self.open_servers(),
                         None => self.dispatch(Ev::Mouse(m)),
                     },
                     _ => self.dispatch(Ev::Mouse(m)),
@@ -520,6 +929,12 @@ impl App {
             }
             return;
         }
+        match &ev {
+            Ev::Answer(QUIT, a) => return self.answer_quit(a),
+            Ev::Answer(HELP, _) => return,
+            Ev::Key(k) if k.code == KeyCode::F(1) => return self.help(),
+            _ => {}
+        }
         let Some(top) = self.stack.last_mut() else { return };
         match top.on(&ev, &mut self.ctx) {
             Act::Pass => {
@@ -531,7 +946,9 @@ impl App {
                     Ev::Answer(..) => false,
                 };
                 if is_ctrl_c(&ev) {
-                    self.stack.clear(); // everything closes (the dashboard handles Ctrl+C itself)
+                    self.quit(); // everything closes (first the question, when servers would stop)
+                } else if key(&ev) == Some(KeyCode::Char('?')) {
+                    self.help();
                 } else if back {
                     self.apply(Act::Pop);
                 }
@@ -540,11 +957,56 @@ impl App {
         }
     }
 
+    /// Close every screen; first ask when that would stop servers running here.
+    fn quit(&mut self) {
+        let stopping: Vec<&Server> = self.ctx.servers.iter().filter(|s| s.stops_on_quit()).collect();
+        if stopping.is_empty() {
+            self.stack.clear();
+            return;
+        }
+        let m = quit_question(&stopping);
+        self.ctx.ask(QUIT, m);
+    }
+
+    fn answer_quit(&mut self, a: &Answer) {
+        match a {
+            Answer::Pick(0) => self.stack.clear(), // dropped with the app, they stop
+            Answer::Pick(1) => {
+                for s in self.ctx.servers.iter_mut().filter(|s| s.stops_on_quit()) {
+                    s.set_keep(true); // the next Corral adopts them
+                }
+                self.stack.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// The ? window: the keys of the screen on top.
+    fn help(&mut self) {
+        let Some(top) = self.stack.last() else { return };
+        let mut keys = top.keys(&self.ctx);
+        keys.extend(top.more_keys(&self.ctx));
+        let m = help_window(&top.title(), &keys);
+        self.ctx.ask(HELP, m);
+    }
+
+    /// The control room, unless it's already on top.
+    fn open_servers(&mut self) {
+        let title = tr!("control room", "sala controllo");
+        if self.stack.last().is_some_and(|s| s.title() != title) {
+            self.apply(Act::Push(Box::new(dashboard::Servers::new())));
+        }
+    }
+
     fn apply(&mut self, a: Act) {
         let resumed = match a {
             Act::None | Act::Pass => false,
             Act::Push(s) => {
                 self.stack.push(s);
+                false
+            }
+            Act::Pop if self.stack.len() == 1 => {
+                self.quit(); // the last screen: the same as quitting
                 false
             }
             Act::Pop => {
@@ -570,14 +1032,17 @@ impl App {
         let area = f.area();
         f.render_widget(Block::new().style(bg(BG)), area);
         let Some(top) = self.stack.last_mut() else { return };
-        let keys = top.keys(&self.ctx);
+        let mut keys = top.keys(&self.ctx);
+        if top.chrome() {
+            keys.push(help_key(&keys));
+        }
         // one row of shortcuts, or two when they don't fit in one
         let foot_rows = footer_rows(&keys, area.width).len().max(1) as u16;
         let [main, foot] = Layout::vertical([Constraint::Fill(1), Constraint::Length(foot_rows)]).areas(area);
         if top.chrome() {
             let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(main);
             let crumbs: Vec<String> = self.stack.iter().map(|s| s.title()).collect();
-            draw_header(f, head, &crumbs, &self.ctx);
+            self.servers_zone = draw_header(f, head, &crumbs, &self.ctx);
             let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
             if let Some(top) = self.stack.last_mut() {
                 top.draw(f, body, &self.ctx);
@@ -608,15 +1073,97 @@ fn scrub(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
-fn is_ctrl_c(ev: &Ev) -> bool {
-    matches!(ev, Ev::Key(k) if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+/// "N servers are running here": stop them, keep them running, or stay.
+fn quit_question(stopping: &[&Server]) -> Modal {
+    let n = stopping.len();
+    let title = if n == 1 {
+        tr!("1 server is running here", "1 server è attivo qui").to_string()
+    } else {
+        trf!("{n} servers are running here", "{n} server sono attivi qui")
+    };
+    let mut body: Vec<Line<'static>> = stopping
+        .iter()
+        .take(6)
+        .map(|s| {
+            Line::from(vec![
+                sp("● ", st(OK)),
+                sp(s.dash.alias().to_string(), bold(FG)),
+                sp(format!("  {}", s.dash.endpoint()), st(DIM)),
+            ])
+        })
+        .collect();
+    if n > 6 {
+        body.push(Line::from(sp(trf!("… and {} more", "… e altri {}", n - 6), st(DIM))));
+    }
+    let lent = stopping.iter().filter(|s| s.uses_rpc()).count();
+    if lent > 0 {
+        body.push(Line::from(sp(
+            trf!(
+                "{lent} of them use other hosts' GPUs: they stop in any case",
+                "{lent} usano GPU di altri host: si fermano comunque"
+            ),
+            st(WARN),
+        )));
+    }
+    body.push(Line::default());
+    let (stop, keep, next) = if n == 1 {
+        (
+            tr!("stop it and quit", "fermalo ed esci"),
+            tr!("keep it running and quit", "lascialo attivo ed esci"),
+            tr!("the next Corral picks it up", "il prossimo Corral lo riprende"),
+        )
+    } else {
+        (
+            tr!("stop them and quit", "fermali ed esci"),
+            tr!("keep them running and quit", "lasciali attivi ed esci"),
+            tr!("the next Corral picks them up", "il prossimo Corral li riprende"),
+        )
+    };
+    let rows = vec![
+        vec![cell(stop), sp(tr!("the models unload", "i modelli si scaricano"), st(DIM))],
+        vec![cell(keep), sp(next, st(DIM))],
+        vec![cell(tr!("cancel", "annulla")), sp(tr!("stay in Corral", "resta in Corral"), st(DIM))],
+    ];
+    Modal::choose(&title, &[tr!("on quitting", "all'uscita"), ""], rows, 1).with_body(body).with_color(WARN)
+}
+
+/// The footer's button for the ? window: F1 where the screen uses ? itself.
+fn help_key(keys: &[Key]) -> Key {
+    let taken = keys.iter().any(|k| k.0 == KeyCode::Char('?'));
+    (KeyCode::F(1), if taken { "F1" } else { "?" }, tr!("keys", "tasti"))
+}
+
+/// The keys of screen `title`: its own, then the ones every screen has.
+pub(crate) fn help_window(title: &str, keys: &[Key]) -> Modal {
+    let mut all: Vec<Key> = vec![];
+    for k in keys {
+        if !all.iter().any(|a| a.1 == k.1) {
+            all.push(*k);
+        }
+    }
+    let common: [Key; 4] = [
+        (KeyCode::Esc, "esc / q", tr!("back (right click too)", "indietro (anche clic destro)")),
+        (KeyCode::F(1), "? / F1", tr!("these keys", "questi tasti")),
+        (KeyCode::Null, "ctrl+c", tr!("quit Corral", "esci da Corral")),
+        (
+            KeyCode::Null,
+            tr!("mouse", "mouse"),
+            tr!("click, wheel; a click on the footer's keys", "clic, rotella; un clic sui tasti in basso"),
+        ),
+    ];
+    let w = all.iter().chain(&common).map(|k| len(k.1)).max().unwrap_or(0);
+    let line = |k: &Key| Line::from(vec![sp(format!("{:>w$}  ", k.1), bold(SIDE)), sp(k.2, st(FG))]);
+    let mut body: Vec<Line<'static>> = all.iter().filter(|k| k.0 != KeyCode::Esc).map(line).collect();
+    body.push(Line::default());
+    body.extend(common.iter().map(line));
+    Modal::info(&trf!("keys · {title}", "tasti · {title}"), CYAN, body)
 }
 
 // -- chrome ------------------------------------------------------------------------------------
 
 /// The bar on top: the wordmark, where you are, and on the right the active llama.cpp and how many
 /// servers are running. A blank row under it separates it from the screen.
-fn draw_header(f: &mut Frame, area: Rect, crumbs: &[String], ctx: &Ctx) {
+fn draw_header(f: &mut Frame, area: Rect, crumbs: &[String], ctx: &Ctx) -> Rect {
     let bar_row = Rect { height: 1, ..area };
     f.render_widget(Block::new().style(bg(SURFACE)), bar_row);
     let mut spans = vec![sp(" ◆ CORRAL ", bold(BG).bg(rgb(SIDE))), sp("  ", st(FG))];
@@ -629,12 +1176,14 @@ fn draw_header(f: &mut Frame, area: Rect, crumbs: &[String], ctx: &Ctx) {
     }
     let mut right: Vec<Span> = vec![];
     let running = ctx.servers.iter().filter(|s| s.running()).count();
+    let mut counter = 0; // its width
     if running > 0 {
         let label = if running == 1 {
             tr!("1 server running", "1 server attivo").to_string()
         } else {
             trf!("{running} servers running", "{running} server attivi")
         };
+        counter = len(&label) + 2;
         right.push(sp("● ", st(OK)));
         right.push(sp(label, st(FG)));
         right.push(sp("   ", st(FG)));
@@ -651,11 +1200,14 @@ fn draw_header(f: &mut Frame, area: Rect, crumbs: &[String], ctx: &Ctx) {
     let used: usize = spans.iter().map(|s| len(&s.content)).sum();
     let right_w: usize = right.iter().map(|s| len(&s.content)).sum();
     let gap = (area.width as usize).saturating_sub(used + right_w);
+    let mut zone = Rect::default();
     if gap > 1 {
         spans.push(sp(" ".repeat(gap), st(FG)));
         spans.extend(right);
+        zone = Rect::new(bar_row.x + (used + gap) as u16, bar_row.y, counter as u16, 1);
     }
     f.render_widget(Paragraph::new(Line::from(spans)).style(bg(SURFACE)), bar_row);
+    zone
 }
 
 /// Columns of a shortcut button: " label " and " description".

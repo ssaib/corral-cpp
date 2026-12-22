@@ -8,10 +8,10 @@
 //!   `route` adds or replaces a page.
 //! - llama.cpp: `llama_cpp()` is a folder of scripts named like its tools (llama-server,
 //!   llama-fit-params, llama-bench, rpc-server) that run this very test binary again as
-//!   `fake_tool` (see the end of the file), which plays the tool. Unix only.
-
-// the tests that use the llama.cpp and ssh fakes, and some of the web's, run on Unix only
-#![cfg_attr(windows, allow(dead_code))]
+//!   `fake_tool` (see the end of the file), which plays the tool. On Windows the scripts are
+//!   copies of a small program, examples/fake_tool.rs, that does what they do.
+//! - Other computers: ssh, scp and corral in the same folder play hosts that live in folders of
+//!   this test run (`host`); the commands Corral sends them go to a POSIX sh (on Windows Git's).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -286,6 +286,9 @@ fn canned(path: &str) -> Reply {
 
 // -- llama.cpp ---------------------------------------------------------------------------------
 
+/// The tools of `llama_cpp()`.
+const TOOLS: [&str; 7] = ["llama-server", "llama-fit-params", "llama-bench", "rpc-server", "ssh", "scp", "corral"];
+
 /// A folder of scripts named like llama.cpp's tools, each running this test binary again as
 /// `fake_tool`, which plays that tool. Made once per test run, next to the test data.
 #[cfg(unix)]
@@ -296,7 +299,7 @@ pub fn llama_cpp() -> std::path::PathBuf {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let tests = dir.parent().expect("test folder").to_path_buf();
-        for tool in ["llama-server", "llama-fit-params", "llama-bench", "rpc-server", "ssh", "scp", "corral"] {
+        for tool in TOOLS {
             let script = format!(
                 // libtest's own "running 1 test" goes nowhere: the tool's stdout is fd 3 (see fake_tool)
                 "#!/bin/sh\nCORRAL_FAKE_TOOL={tool} CORRAL_FAKE_DIR='{}' exec '{}' --exact fake::fake_tool --ignored \
@@ -313,8 +316,29 @@ pub fn llama_cpp() -> std::path::PathBuf {
     DIR.clone()
 }
 
+/// The same folder on Windows, which runs no scripts: copies of examples/fake_tool.exe named like
+/// the tools, and the file that tells them this test binary and this test run's folder.
+#[cfg(windows)]
+pub fn llama_cpp() -> std::path::PathBuf {
+    static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        let dir = crate::common::BASE.parent().expect("test folder").join("fake-llama.cpp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let tests = dir.parent().expect("test folder").to_path_buf();
+        // target/<profile>/examples/fake_tool.exe, this binary in target/<profile>/deps or deeper
+        let launcher = exe.ancestors().map(|d| d.join("examples").join("fake_tool.exe")).find(|p| p.is_file());
+        let launcher =
+            launcher.expect("examples/fake_tool.exe: `cargo test` builds it, or `cargo build --example fake_tool`");
+        for tool in TOOLS {
+            std::fs::copy(&launcher, dir.join(format!("{tool}.exe"))).unwrap();
+        }
+        std::fs::write(dir.join("fake_tool.cfg"), format!("{}\n{}\n", exe.display(), tests.display())).unwrap();
+        dir
+    });
+    DIR.clone()
+}
+
 /// An install made of the fake tools.
-#[cfg(unix)]
 pub fn install() -> crate::installs::Install {
     crate::installs::Install {
         name: "fake-b9999".into(),
@@ -373,6 +397,8 @@ fn fake_tool() {
         libc::dup2(3, 1);
         libc::close(3);
     }
+    #[cfg(windows)]
+    win::real_stdout();
     let args: Vec<String> = std::env::args().skip_while(|a| a != "--").skip(1).collect();
     let code = play(&tool, &args);
     let _ = std::io::stdout().flush();
@@ -516,7 +542,19 @@ fn server(args: &[String]) -> i32 {
     };
     eprintln!("0.04.482.821 I srv    load_model: initializing, n_slots = 2, n_ctx_slot = 4096, kv_unified = 'true'");
     if router {
-        eprintln!("0.04.483.000 I srv  main: spawning server instance with name=alpha on port 40001");
+        // alpha's own server answers on the router's port: its /slots are the router's
+        eprintln!("0.04.483.000 I srv  main: spawning server instance with name=alpha on port {port}");
+        eprintln!("[{port}] 0.04.483.500 I srv    load_model: initializing, n_slots = 2, n_ctx_slot = 4096");
+        eprintln!(
+            "[{port}] 0.04.484.000 I slot print_timing: id  0 | task 1 | prompt eval time =      40.00 ms /    \
+             60 tokens (    0.67 ms per token,  1500.00 tokens per second)"
+        );
+        eprintln!(
+            "[{port}] 0.04.484.100 I slot print_timing: id  0 | task 1 |        eval time =     200.00 ms /     \
+             8 tokens (   25.00 ms per token,    40.00 tokens per second)"
+        );
+        let mut r = lock_router();
+        r.port = port.parse().unwrap_or(0);
     }
     eprintln!("0.04.486.940 I srv  llama_server: listening on http://{host}:{port}");
     let started = std::time::Instant::now();
@@ -563,7 +601,10 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
     let body = String::from_utf8_lossy(&body).to_string();
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
+    let asked_model = query.split('&').find_map(|kv| kv.strip_prefix("model=")).unwrap_or("").to_string();
     let send = |status: u16, kind: &str, text: String| {
         let head = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -590,22 +631,32 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
                 {"id":1,"n_ctx":4096,"is_processing":false}]"#
                 .into(),
         ),
-        ("GET", "/metrics") => send(
-            200,
-            "text/plain",
-            "# HELP llamacpp:prompt_tokens_total x\nllamacpp:prompt_tokens_total 1200\n\
-             llamacpp:tokens_predicted_total 340\nllamacpp:prompt_tokens_seconds 1500.5\n\
-             llamacpp:predicted_tokens_seconds 42.1\nllamacpp:requests_processing 1\n\
-             llamacpp:requests_deferred 0\nllamacpp:kv_cache_usage_ratio 0.25\n"
-                .into(),
-        ),
-        ("GET", "/models") if router => send(
-            200,
-            JSON,
-            r#"{"data":[{"id":"alpha","status":{"value":"loaded"}},{"id":"beta","status":{"value":"unloaded"}},
-                {"id":"gamma","status":{"value":"unloaded","failed":true,"exit_code":1}}]}"#
-                .into(),
-        ),
+        ("GET", "/metrics") => {
+            // a router's alpha serves a request; its other models are idle
+            let processing = u8::from(!router || asked_model == "alpha");
+            send(
+                200,
+                "text/plain",
+                format!(
+                    "# HELP llamacpp:prompt_tokens_total x\nllamacpp:prompt_tokens_total 1200\n\
+                     llamacpp:tokens_predicted_total 340\nllamacpp:prompt_tokens_seconds 1500.5\n\
+                     llamacpp:predicted_tokens_seconds 42.1\nllamacpp:requests_processing {processing}\n\
+                     llamacpp:requests_deferred 0\nllamacpp:kv_cache_usage_ratio 0.25\n"
+                ),
+            )
+        }
+        ("GET", "/models") if router => send(200, JSON, router_models()),
+        ("GET", "/models/sse") if router => router_events(&stream),
+        ("POST", "/models/load" | "/models/unload") if router => {
+            let id = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["model"].as_str().map(String::from));
+            let id = id.unwrap_or_default();
+            if !router_act(&id, path == "/models/load") {
+                return send(404, JSON, format!(r#"{{"error":{{"message":"model {id} not found"}}}}"#));
+            }
+            send(200, JSON, r#"{"success":true}"#.into())
+        }
         ("POST", "/models/load" | "/models/unload") => send(200, JSON, r#"{"success":true}"#.into()),
         ("GET", "/v1/models" | "/models") => send(200, JSON, format!(r#"{{"data":[{{"id":"{alias}"}}]}}"#)),
         ("GET", "/props") => {
@@ -660,9 +711,178 @@ fn answer(stream: TcpStream, alias: &str, key: &str, router: bool, started: std:
     }
 }
 
+// -- the fake router's models ------------------------------------------------------------------
+
+/// A model of the fake router: alpha loaded, beta on request, gamma failed to load.
+struct RouterModel {
+    id: &'static str,
+    state: &'static str,
+    failed: bool,
+    exit: Option<i64>,
+    /// bytes on the GPU once loaded (weights, KV cache, compute), as llama.cpp measures them
+    gpu: [u64; 3],
+}
+
+struct Router {
+    /// its own port: the loaded models answer there too (their /slots are the router's)
+    port: u16,
+    models: Vec<RouterModel>,
+    /// bumped on every change: the event streams send what changed
+    version: u64,
+}
+
+static ROUTER: Mutex<Router> = Mutex::new(Router { port: 0, models: Vec::new(), version: 0 });
+
+fn lock_router() -> std::sync::MutexGuard<'static, Router> {
+    let mut r = ROUTER.lock().unwrap_or_else(|e| e.into_inner());
+    if r.models.is_empty() {
+        const MIB: u64 = 1 << 20;
+        r.models = vec![
+            RouterModel {
+                id: "alpha",
+                state: "loaded",
+                failed: false,
+                exit: None,
+                gpu: [2048 * MIB, 256 * MIB, 128 * MIB],
+            },
+            RouterModel {
+                id: "beta",
+                state: "unloaded",
+                failed: false,
+                exit: None,
+                gpu: [1024 * MIB, 128 * MIB, 64 * MIB],
+            },
+            RouterModel {
+                id: "gamma",
+                state: "unloaded",
+                failed: true,
+                exit: Some(1),
+                gpu: [512 * MIB, 64 * MIB, 32 * MIB],
+            },
+        ];
+    }
+    r
+}
+
+/// One measurement in bytes, shaped like llama.cpp's (see router-memory-sample.json): the GPU,
+/// then the host and its buffer type.
+fn router_usage(m: &RouterModel, n_ctx: u64) -> serde_json::Value {
+    let [model, context, compute] = m.gpu;
+    serde_json::json!({"n_ctx": n_ctx, "devices": [
+        {"kind": "device", "name": "Vulkan0", "model": model, "context": context, "compute": compute,
+         "total": 12_878_610_432u64, "free": 11_961_565_184u64},
+        {"kind": "host", "name": "Host", "model": 95_705_856, "context": 0, "compute": 17_483_808},
+        {"kind": "buffer_type", "name": "CPU_REPACK", "model": 7_962_624, "context": 0, "compute": 0},
+    ]})
+}
+
+fn loaded_state(state: &str) -> bool {
+    matches!(state, "loaded" | "sleeping")
+}
+
+/// GET /models: each model's state, the arguments of its server (its --port once started), its
+/// metadata and its memory.
+fn router_models() -> String {
+    let r = lock_router();
+    let data: Vec<serde_json::Value> = r
+        .models
+        .iter()
+        .map(|m| {
+            let up = loaded_state(m.state) || m.state == "loading";
+            let port = if up { r.port.to_string() } else { "0".into() };
+            let file = format!("/fake/models/{}-Q4_K_M.gguf", m.id);
+            let mut status = serde_json::json!({"value": m.state, "args": ["llama-server", "--model", file, "--port", port]});
+            if m.failed {
+                status["failed"] = true.into();
+            }
+            if let Some(c) = m.exit {
+                status["exit_code"] = c.into();
+            }
+            let effective = if loaded_state(m.state) { router_usage(m, 4096) } else { serde_json::Value::Null };
+            serde_json::json!({
+                "id": m.id,
+                "status": status,
+                "meta": {"ftype": "Q4_K - Medium", "n_ctx": 4096, "n_ctx_train": 32768, "size": m.gpu[0]},
+                "memory": {"status": "measured", "min": router_usage(m, 2048), "max": router_usage(m, 4096), "effective": effective},
+            })
+        })
+        .collect();
+    serde_json::json!({ "data": data }).to_string()
+}
+
+/// POST /models/load (it loads in a moment) or /models/unload; false: no such model.
+fn router_act(id: &str, load: bool) -> bool {
+    let mut r = lock_router();
+    let Some(m) = r.models.iter_mut().find(|m| m.id == id) else { return false };
+    if load {
+        (m.state, m.failed, m.exit) = ("loading", false, None);
+        let id = id.to_string();
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(300));
+            let mut r = lock_router();
+            if let Some(m) = r.models.iter_mut().find(|m| m.id == id && m.state == "loading") {
+                m.state = "loaded";
+                r.version += 1;
+            }
+        });
+    } else {
+        (m.state, m.exit) = ("unloaded", None);
+    }
+    r.version += 1;
+    true
+}
+
+/// GET /models/sse: a status_change event for each model whose state changed, until the client
+/// goes (a keep-alive comment now and then finds out).
+fn router_events(stream: &TcpStream) {
+    let mut out = stream;
+    let head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if out.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let snapshot = || -> (u64, Vec<(String, String, bool)>) {
+        let r = lock_router();
+        (r.version, r.models.iter().map(|m| (m.id.to_string(), m.state.to_string(), m.failed)).collect())
+    };
+    let (mut seen, mut before) = snapshot();
+    let mut quiet = std::time::Instant::now();
+    loop {
+        thread::sleep(std::time::Duration::from_millis(50));
+        let (version, now) = snapshot();
+        let mut text = String::new();
+        if version != seen {
+            let r = lock_router();
+            for m in
+                r.models.iter().filter(|m| !before.iter().any(|b| b.0 == m.id && b.1 == m.state && b.2 == m.failed))
+            {
+                let mut data = serde_json::json!({"status": m.state});
+                if loaded_state(m.state) {
+                    data["memory"] = router_usage(m, 4096);
+                }
+                if let Some(c) = m.exit {
+                    data["exit_code"] = c.into();
+                }
+                let e = serde_json::json!({"model": m.id, "event": "status_change", "data": data});
+                text.push_str(&format!("data: {e}\n\n"));
+            }
+            (seen, before) = (version, now);
+        }
+        if text.is_empty() && quiet.elapsed() > std::time::Duration::from_secs(2) {
+            text.push_str(": keep-alive\n\n");
+        }
+        if !text.is_empty() {
+            quiet = std::time::Instant::now();
+            if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+                return; // the client went
+            }
+        }
+    }
+}
+
 /// The fake builds' archives at their GitHub download addresses: one folder with the fake tools,
-/// as the real releases have it.
-#[cfg(unix)]
+/// as the real releases have it. A .tar.gz, or on Windows the .zip of the Windows assets (made by
+/// System32's bsdtar, as Corral reads it: Git's GNU tar first in PATH can't).
 pub fn serve_release() {
     static ARCHIVE: LazyLock<Vec<u8>> = LazyLock::new(|| {
         let dir = crate::common::BASE.parent().expect("test folder").join("fake-release");
@@ -671,9 +891,14 @@ pub fn serve_release() {
         for e in std::fs::read_dir(llama_cpp()).unwrap().flatten() {
             std::fs::copy(e.path(), top.join(e.file_name())).unwrap();
         }
-        let archive = dir.join("release.tar.gz");
-        let ok = std::process::Command::new("tar")
-            .arg("-czf")
+        let (tar, archive, create) = match std::env::var_os("SystemRoot") {
+            Some(root) if cfg!(windows) => {
+                (std::path::PathBuf::from(root).join("System32").join("tar.exe"), dir.join("release.zip"), "-acf")
+            }
+            _ => ("tar".into(), dir.join("release.tar.gz"), "-czf"),
+        };
+        let ok = std::process::Command::new(tar)
+            .arg(create)
             .arg(&archive)
             .arg("-C")
             .arg(&dir)
@@ -706,16 +931,19 @@ fn host_dir(tests: &std::path::Path, name: &str) -> std::path::PathBuf {
     tests.join("hosts").join(name)
 }
 
+/// The fake Corral's file name (the folder's tools are .exe on Windows).
+const CORRAL: &str = if cfg!(windows) { "corral.exe" } else { "corral" };
+
 /// A host the fake ssh reaches: its Corral (with the fake llama.cpp, one model, a profile) in its
 /// own data folder, `corral` in its ~/.local/bin unless the name says "nocorral". Its data folder.
-#[cfg(unix)]
 pub fn host(name: &str) -> std::path::PathBuf {
     let dir = host_dir(crate::common::BASE.parent().expect("test folder"), name);
     let data = dir.join("data");
     let bin = dir.join("home").join(".local").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    if !name.contains("nocorral") {
-        std::fs::copy(llama_cpp().join("corral"), bin.join("corral")).unwrap();
+    // once: Windows refuses to overwrite a program that runs (that host's Corral of another test)
+    if !name.contains("nocorral") && !bin.join(CORRAL).exists() {
+        std::fs::copy(llama_cpp().join(CORRAL), bin.join(CORRAL)).unwrap();
     }
     let inst = install();
     let inst_dir = data.join("installs").join(&inst.name);
@@ -786,13 +1014,46 @@ fn ssh(args: &[String]) -> i32 {
     }
     let tests = std::path::PathBuf::from(std::env::var_os("CORRAL_FAKE_DIR").unwrap_or_default());
     let dir = host_dir(&tests, host);
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .env("HOME", dir.join("home"))
-        .env("CORRAL_FAKE_BASE", dir.join("data"))
-        .status();
+    // the host is this computer, but Git's sh would name it MINGW64_NT-…: what a Windows host is
+    #[cfg(windows)]
+    if command == "uname -sm" {
+        println!("Windows {}", std::env::consts::ARCH);
+        return 0;
+    }
+    let mut c = sh();
+    c.arg("-c").arg(&command).env("HOME", dir.join("home")).env("CORRAL_FAKE_BASE", dir.join("data"));
+    // cargo puts its target folders on a Windows test's PATH, and target/debug may hold a real
+    // corral.exe: a host "without Corral" would find it there
+    if let Some(path) = host_path() {
+        c.env("PATH", path);
+    }
+    let status = c.status();
     status.ok().and_then(|s| s.code()).unwrap_or(255)
+}
+
+/// This process's PATH without the cargo target folder the test binary runs from (None: no change).
+fn host_path() -> Option<std::ffi::OsString> {
+    let exe = std::env::current_exe().ok()?;
+    let target = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target"))?.to_path_buf();
+    let path = std::env::var_os("PATH")?;
+    std::env::join_paths(std::env::split_paths(&path).filter(|p| !p.starts_with(&target))).ok()
+}
+
+/// The host's shell: sh, on Windows Git's (where `uname` says Windows, see `ssh`), told to pass
+/// the arguments that look like paths to the programs it runs as they are.
+pub fn sh() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let found = crate::common::which("sh").or_else(|| {
+            let git = |var: &str| std::env::var_os(var).map(|d| std::path::PathBuf::from(d).join("Git/bin/sh.exe"));
+            ["ProgramFiles", "ProgramW6432"].into_iter().filter_map(git).find(|p| p.is_file())
+        });
+        let mut c = std::process::Command::new(found.expect("the fake hosts need a POSIX sh: Git for Windows has one"));
+        c.env("MSYS_NO_PATHCONV", "1").env("MSYS2_ARG_CONV_EXCL", "*");
+        c
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("sh")
 }
 
 /// scp of this Corral to a host: the host gets the fake Corral instead (this one is a test binary).
@@ -804,11 +1065,50 @@ fn scp(args: &[String]) -> i32 {
         return 1;
     }
     let tests = std::path::PathBuf::from(std::env::var_os("CORRAL_FAKE_DIR").unwrap_or_default());
-    match std::fs::copy(tests.join("fake-llama.cpp").join("corral"), path) {
+    // the host's shell named the folder: on Windows a path of Git's sh (/tmp/…, /c/…)
+    #[cfg(windows)]
+    let path = &match sh().args(["-c", "cygpath -w \"$1\"", "sh", path]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => path.to_string(),
+    };
+    match std::fs::copy(tests.join("fake-llama.cpp").join(CORRAL), path) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("scp: {path}: {e}");
             1
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, h: *mut c_void) -> i32;
+        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    /// examples/fake_tool's stdout, kept in the handle CORRAL_FAKE_STDOUT names while libtest
+    /// printed its header to NUL (fd 3 on Unix). Rust's stdout looks the handle up at every write.
+    /// No std handle stays inheritable: the processes a tool starts get theirs from Rust, which
+    /// copies them, and one handed down unasked would keep a pipe of the caller open.
+    pub fn real_stdout() {
+        let out = std::env::var("CORRAL_FAKE_STDOUT").ok().and_then(|h| h.parse::<usize>().ok());
+        unsafe {
+            if let Some(h) = out {
+                SetStdHandle(STD_OUTPUT_HANDLE, h as *mut c_void);
+            }
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }

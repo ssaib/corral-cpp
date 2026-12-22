@@ -29,11 +29,11 @@ static HELP: &[(&str, Text, Text)] = &[
         ],
         [
             "Vision models (Qwen2.5-VL, Gemma 3, SmolVLM…) have an mmproj-*.gguf file, usually in the same folder. \
-             Without it the model works on text only. It takes extra memory, which llama-fit-params' estimate doesn't \
-             count.",
+             Without it the model works on text only. It takes extra memory: the estimate and «optimize» keep room \
+             for it (and for the draft model).",
             "I modelli vision (Qwen2.5-VL, Gemma 3, SmolVLM…) hanno un file mmproj-*.gguf, di solito nella stessa \
-             cartella. Senza, il modello lavora solo a testo. Occupa memoria in più, che la stima di \
-             llama-fit-params non conta.",
+             cartella. Senza, il modello lavora solo a testo. Occupa memoria in più: la stima e «ottimizza» gli \
+             lasciano spazio (e lo stesso per il modello draft).",
         ],
     ),
     (
@@ -65,14 +65,22 @@ static HELP: &[(&str, Text, Text)] = &[
     (
         "api_key",
         [
-            "the key clients must send (Authorization: Bearer …); empty = no protection",
-            "chiave che i client devono mandare (Authorization: Bearer …); vuota = nessuna protezione",
+            "the key clients must send (Authorization: Bearer …), a general one and one per client; empty = no \
+             protection",
+            "chiave che i client devono mandare (Authorization: Bearer …), una generale e una per client; vuota = \
+             nessuna protezione",
         ],
         [
-            "A must if the server listens on the network. Corral keeps it out of the process list and the logs, saves \
-             it only in files only you can read, and leaves it out of exported presets.",
-            "Indispensabile se il server ascolta in rete. Corral la tiene fuori dall'elenco dei processi e dai log, \
-             la salva solo in file leggibili da te e la toglie dai preset esportati.",
+            "A must if the server listens on the network. Enter opens the keys: a general one, and a generated key \
+             for each client (Open WebUI, Continue, a phone…), to revoke one without touching the others; the \
+             client exports use their own. llama-server doesn't log which key a request used. Corral passes the \
+             keys in a file only you can read, keeps them out of the process list and the logs, and leaves them \
+             out of exported presets.",
+            "Indispensabile se il server ascolta in rete. Invio apre le chiavi: una generale e una generata per \
+             ogni client (Open WebUI, Continue, un telefono…), da revocare senza toccare le altre; le esportazioni \
+             per i client usano la loro. llama-server non registra quale chiave ha usato una richiesta. Corral \
+             passa le chiavi in un file leggibile solo da te, le tiene fuori dall'elenco dei processi e dai log e \
+             le toglie dai preset esportati.",
         ],
     ),
     // -- memoria

@@ -17,6 +17,25 @@ fn quant_names() {
     assert_eq!(hub::quant_of("gemma-3-12b-it-f16.gguf").as_deref(), Some("F16"));
     assert_eq!(hub::quant_of("Q8_0/big-Q8_0-00001-of-00002.gguf").as_deref(), Some("Q8_0"));
     assert_eq!(hub::quant_of("Qwen3-8B.gguf"), None);
+    // ternary, FP8 and the 4-bit float formats
+    assert_eq!(hub::quant_of("BitNet-b1.58-2B-TQ1_0.gguf").as_deref(), Some("TQ1_0"));
+    assert_eq!(hub::quant_of("m-tq2_0-00001-of-00002.gguf").as_deref(), Some("TQ2_0"));
+    assert_eq!(hub::quant_of("gpt-oss-20b-MXFP4.gguf").as_deref(), Some("MXFP4"));
+    assert_eq!(hub::quant_of("Qwen3-30B-A3B-MXFP4_MOE.gguf").as_deref(), Some("MXFP4_MOE"));
+    assert_eq!(hub::quant_of("Llama-4-NVFP4.gguf").as_deref(), Some("NVFP4"));
+    assert_eq!(hub::quant_of("DeepSeek-V3-FP8-00001-of-00009.gguf").as_deref(), Some("FP8"));
+    assert_eq!(hub::quant_of("m-UD-TQ1_0.gguf").as_deref(), Some("UD-TQ1_0"));
+}
+
+#[test]
+fn unknown_quant_split_in_parts_is_one_choice() {
+    // no recognisable quant in the name: the parts still make one entry, the whole model
+    let files: Vec<(String, u64)> = [("odd-00001-of-00002.gguf", 3 * GIB), ("odd-00002-of-00002.gguf", 2 * GIB)]
+        .map(|(f, n)| (f.to_string(), n))
+        .into();
+    let (quants, _) = hub::group_files(&files);
+    assert_eq!(quants.len(), 1);
+    assert_eq!((quants[0].quant.as_str(), quants[0].size, quants[0].files.len()), ("odd", 5 * GIB, 2));
 }
 
 #[test]
@@ -53,7 +72,7 @@ fn release(names: &[&str]) -> Release {
         .iter()
         .map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None })
         .collect();
-    Release { tag_name: "b1".into(), published_at: String::new(), assets }
+    Release { tag_name: "b1".into(), assets, ..Default::default() }
 }
 
 #[test]
@@ -314,6 +333,23 @@ fn port_in_use() {
     let port = busy.local_addr().unwrap().port();
     assert!(free_port("127.0.0.1", port).is_some_and(|p| p > port));
     assert_eq!(free_port("not a host", 8080), None);
+}
+
+/// Windows answers "access denied" for a port a system service holds for itself (its RPC ports,
+/// among the ephemeral ones): that port is taken, not a reason to give up.
+#[test]
+fn ports_held_exclusively_are_taken() {
+    use std::io::{Error, ErrorKind};
+    let bind = |p: u16| match p {
+        9000 => Err(Error::from(ErrorKind::AddrInUse)),
+        9001 => Err(Error::from(ErrorKind::PermissionDenied)),
+        _ => Ok(()),
+    };
+    assert_eq!(crate::preset::first_bindable(9000, bind), Some(9002));
+    let bad_host = |_| Err(Error::from(ErrorKind::AddrNotAvailable));
+    assert_eq!(crate::preset::first_bindable(9000, bad_host), None);
+    let all_taken = |_| Err(Error::from(ErrorKind::PermissionDenied));
+    assert_eq!(crate::preset::first_bindable(65500, all_taken), None, "stops at the end of the range");
 }
 
 #[test]
@@ -745,6 +781,31 @@ mod system {
         }
     }
 
+    /// Windows has no interrupt for one process (see `common::stop`): the kill comes at once, grace
+    /// or not, and takes what the child started (cmd runs ping as its own child).
+    #[cfg(windows)]
+    #[test]
+    fn stop_kills_at_once() {
+        let (child, rx) = common::spawn_merged(shell("echo ready&& ping -n 30 127.0.0.1 > NUL")).unwrap();
+        assert_eq!(rx.recv().unwrap(), "ready");
+        std::thread::sleep(Duration::from_millis(300));
+        let tree = common::descendants(&common::process_table(), child.id());
+        assert!(!tree.is_empty(), "ping under cmd");
+        // marked: a pid freed by the kill may name another program a moment later
+        let tree: Vec<(u32, u64)> = tree.iter().map(|&p| (p, common::process_mark(p).unwrap_or(0))).collect();
+        let child = std::sync::Mutex::new(child);
+        let t0 = Instant::now();
+        common::stop(&child, Duration::from_secs(20));
+        assert!(t0.elapsed() < Duration::from_secs(10), "no grace on Windows");
+        assert_eq!(common::exit_code(&child.lock().unwrap().wait().unwrap()), 1); // TerminateProcess's
+        // the tree may take a moment to go (seen on CI: two left after 300 ms)
+        let t1 = Instant::now();
+        while tree.iter().any(|&(p, m)| common::same_process(p, m)) && t1.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(tree.iter().all(|&(p, m)| !common::same_process(p, m)), "{tree:?}");
+    }
+
     /// Child half of `quit_signal_runs_stops`: does nothing unless that test starts it.
     #[test]
     fn quit_child() {
@@ -918,9 +979,10 @@ mod multi {
         let v: serde_json::Value = serde_json::from_str(&oc).unwrap();
         let p = &v["providers"]["corral"];
         assert_eq!(p["settings"]["baseURL"], "http://127.0.0.1:8080/v1");
-        assert_eq!(p["models"]["worker"]["limit"]["context"], 65536);
+        // the worker's 64k are shared by its 4 slots: a request gets 16k
+        assert_eq!(p["models"]["worker"]["limit"]["context"], 16384);
         assert_eq!(p["models"]["planner"]["capabilities"]["tools"], true);
-        assert!(p.get("env").is_none()); // no API key, no variable
+        assert!(p["settings"].get("apiKey").is_none()); // no API key, none in the file
         assert_eq!(v["model"], "corral/planner");
         let (_, _, qw) = agent::render(1, &t);
         let v: serde_json::Value = serde_json::from_str(&qw).unwrap();
@@ -930,7 +992,46 @@ mod multi {
         assert!(py.contains("create_agent") && py.contains("Crew(") && !py.contains("embeddings"));
         let (_, _, env) = agent::render(3, &t);
         assert!(env.contains("OPENAI_BASE_URL") && env.contains("http://127.0.0.1:8080/v1"));
+        // the other clients
+        let (file, _, owui) = agent::render(4, &t);
+        assert_eq!(file, "openwebui.env");
+        assert!(owui.lines().any(|l| l == "OPENAI_API_BASE_URL=http://127.0.0.1:8080/v1"), "{owui}");
+        let (_, _, cont) = agent::render(5, &t);
+        for want in ["schema: v1", "provider: openai", "model: \"worker\"", "contextLength: 16384", "- tool_use"] {
+            assert!(cont.contains(want), "{want} in {cont}");
+        }
+        let (_, _, cline) = agent::render(6, &t);
+        assert!(cline.contains("OpenAI Compatible") && cline.contains("planner"), "{cline}");
+        let (_, _, aider) = agent::render(7, &t);
+        assert!(aider.contains("model: \"openai/planner\"") && aider.contains("weak-model: \"openai/worker\""));
+        // unified KV or auto slots: the whole context for each request
+        let p =
+            |np: &str, extra: &str| common::Preset::from([("np".into(), np.into()), ("extra".into(), extra.into())]);
+        assert_eq!(agent::slot_ctx(&p("4", ""), 65536), 16384);
+        assert_eq!(agent::slot_ctx(&p("4", "--kv-unified"), 65536), 65536);
+        assert_eq!(agent::slot_ctx(&p("-1", ""), 65536), 65536);
+        assert_eq!(agent::slot_ctx(&p("1", ""), 65536), 65536);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exported_scripts_quote_their_values() {
+        let t = agent::Target {
+            name: "a\nrm -rf ~".into(),
+            base: "http://127.0.0.1:8080".into(),
+            key: r#"k'$(x)"`y’z"#.into(),
+            models: vec![agent::Served { id: "m".into(), ctx: 4096, usage: "chat".into(), ..Default::default() }],
+        };
+        let sh = agent::env_script(&t, false);
+        assert!(sh.contains(r#"export OPENAI_API_KEY='k'\''$(x)"`y’z'"#), "{sh}");
+        assert!(!sh.lines().any(|l| l.starts_with("rm")), "a name can't break out of the comment: {sh}");
+        let ps = agent::env_script(&t, true);
+        assert!(ps.contains(r#"$env:OPENAI_API_KEY = 'k''$(x)"`y’’z'"#), "{ps}");
+        assert_eq!(agent::sh_quote(""), "''");
+        assert_eq!(agent::ps_quote("a'b"), "'a''b'");
+        // the YAML formats are valid YAML strings whatever the key holds
+        let (_, _, cont) = agent::render(5, &t);
+        assert!(cont.contains(r#"apiKey: "k'$(x)\"`y’z""#), "{cont}");
     }
 
     #[test]
@@ -963,6 +1064,12 @@ mod multi {
         assert_eq!(news::parse_date("non è una data"), None);
         let now = 1_794_565_219;
         assert_eq!(news::ago(now, now - 125), "2 min fa");
+        // under a minute is "now", as the logs list said before (R3-10)
+        assert_eq!(
+            (news::ago(now, now - 5), news::ago(now, now), news::ago(now, now - 59)),
+            ("ora".into(), "ora".into(), "ora".into())
+        );
+        assert_eq!(news::ago(now, now - 60), "1 min fa");
         assert_eq!(news::ago(now, now - 3 * 3600), "3 h fa");
         assert_eq!(news::ago(now, now - 2 * 86_400), "2 g fa");
         assert_eq!(news::ago(now, 1_792_792_800), "23/10/26");
@@ -1300,6 +1407,33 @@ mod remote_hosts {
         }
     }
 
+    /// `cat path`, Windows' too: what a link reads from ssh, replayed from a file.
+    pub(super) fn cat(path: &Path) -> Command {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(c.args(["/C", "type"]), format!("\"{}\"", path.display()));
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("cat");
+            c.arg(path);
+            c
+        }
+    }
+
+    /// A child that has already ended.
+    pub(super) fn ended_child() -> std::process::Child {
+        let mut quick = Command::new(if cfg!(windows) { "cmd" } else { "true" });
+        if cfg!(windows) {
+            quick.args(["/C", "exit"]);
+        }
+        let mut child = quick.spawn().unwrap();
+        child.wait().unwrap();
+        child
+    }
+
     /// A run file for a process that has already ended (nothing answers on its port either).
     fn gone_run(log: &Path) -> RunFile {
         let mut quick = Command::new(if cfg!(windows) { "cmd" } else { "true" });
@@ -1317,12 +1451,12 @@ mod remote_hosts {
             started: 1_700_000_000,
             keep: true,
             info: info("qwen3", false),
+            ..Default::default()
         }
     }
 
     /// A run file left by a reboot whose pid now belongs to another program: not a server, so
     /// `corral stop` leaves that program alone.
-    #[cfg(unix)]
     #[test]
     fn a_reused_pid_is_not_a_server() {
         let mut run = gone_run(Path::new("/nonexistent"));
@@ -1366,25 +1500,23 @@ mod remote_hosts {
         assert!(Problem::Missing.hint("ws").starts_with("u: "));
     }
 
-    /// The command line that finds Corral on the host, run by a real sh: ~/.local/bin first.
-    #[cfg(unix)]
+    /// The command line that finds Corral on the host, run by a real sh (on Windows Git's, the
+    /// fake hosts' one): ~/.local/bin first.
     #[test]
     fn corral_on_the_host() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("remote-home");
         let bin = dir.join(".local").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("corral"), "#!/bin/sh\necho \"args: $*\"\n").unwrap();
-        std::fs::set_permissions(bin.join("corral"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("corral"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let line = remote::corral_command(&["start", "/m/my model.gguf", "--preset", "it's"]);
         let run = |home: &Path| {
-            let out = Command::new("sh")
-                .arg("-c")
-                .arg(&line)
-                .env("HOME", home)
-                .env("PATH", "/usr/bin:/bin")
-                .output()
-                .unwrap();
+            let out =
+                crate::fake::sh().arg("-c").arg(&line).env("HOME", home).env("PATH", "/usr/bin:/bin").output().unwrap();
             (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
         };
         assert_eq!(run(&dir), (Some(0), "args: start /m/my model.gguf --preset it's".to_string()));
@@ -1424,9 +1556,44 @@ mod remote_hosts {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The hello also carries the server's keys as its preset or profile stores them (every
+    /// client's, for the agent's client configs); an older host's hello has none.
+    #[test]
+    fn the_hello_carries_the_stored_keys() {
+        use crate::server::Server;
+
+        let dir = temp_dir("watch-keys");
+        let run = gone_run(&dir.join("llama.log"));
+        let (_tx, lines) = std::sync::mpsc::channel::<String>();
+        drop(_tx);
+        let keys = "generale,telefono=Abcdefghij0123456789Abcdefghij0123456789";
+        let mut sent = vec![];
+        cli::stream_keys(&mut sent, &run, &lines, "generale", Some(keys)).unwrap();
+        let wire = dir.join("wire.txt");
+        std::fs::write(&wire, &sent).unwrap();
+        let link = remote::connect(cat(&wire), 18398).unwrap();
+        assert_eq!((link.hello["key"].as_str(), link.hello["keys"].as_str()), (Some("generale"), Some(keys)));
+        let host_run = remote::Running {
+            pid: run.pid,
+            url: "http://localhost:18301".into(),
+            health: "ok".into(),
+            started: run.started,
+            keep: true,
+            log: "/home/ada/.corral/logs/llama.log".into(),
+            info: info("qwen3", false),
+            served: vec![],
+        };
+        let s = Server::remote("ws", &host_run, link);
+        assert_eq!(s.remote_keys(), Some(keys));
+        // an older Corral there: {"key": …} alone
+        std::fs::write(&wire, "\u{1e}hello {\"key\": \"k\"}\n\u{1e}end\n").unwrap();
+        let s = Server::remote("ws", &host_run, remote::connect(cat(&wire), 18398).unwrap());
+        assert_eq!((s.api_key.as_str(), s.remote_keys()), ("k", None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `corral watch` on one side, the link on the other: the hello with the key, the log
     /// (a greeting of the host's shell before the hello is not log), the GPUs, the end.
-    #[cfg(unix)]
     #[test]
     fn watch_and_link() {
         use crate::server::Server;
@@ -1453,9 +1620,7 @@ mod remote_hosts {
         assert!(text.contains("\n end\n") && text.contains("\n hello {\"key\": \"rubata\"}\n"));
         let wire = dir.join("wire.txt");
         std::fs::write(&wire, &sent).unwrap();
-        let mut cat = Command::new("cat");
-        cat.arg(&wire);
-        let link = remote::connect(cat, 18399).unwrap();
+        let link = remote::connect(cat(&wire), 18399).unwrap();
         assert_eq!(link.hello["key"], "sk-segreto");
         let host_run = remote::Running {
             pid: run.pid,
@@ -1480,13 +1645,12 @@ mod remote_hosts {
             (Some("ws"), "http://127.0.0.1:18399", "sk-segreto")
         );
         assert!(s.dash.url.is_some()); // the log arrived: "listening on" was read
+        assert_eq!(s.remote_keys(), None, "no keys stored for it: none said");
         assert!(!s.dash.lines.iter().any(|l| l.text.contains("benvenuto")));
         // the same stream cut before the end: the link dropped, the server may still run there
         let cut = text.split("\u{1e}end").next().unwrap();
         std::fs::write(&wire, cut).unwrap();
-        let mut cat = Command::new("cat");
-        cat.arg(&wire);
-        let mut s = Server::remote("ws", &host_run, remote::connect(cat, 18399).unwrap());
+        let mut s = Server::remote("ws", &host_run, remote::connect(cat(&wire), 18399).unwrap());
         let t0 = Instant::now();
         while s.running() && t0.elapsed() < Duration::from_secs(10) {
             s.pump();
@@ -1494,8 +1658,19 @@ mod remote_hosts {
         }
         assert_eq!(s.dash.state().0, "scollegato");
         // no hello: ssh's last words are the error
-        let mut fail = Command::new("sh");
-        fail.args(["-c", "echo 'ssh: connect to host ws port 22: Connection refused' >&2; exit 255"]);
+        let refused = "ssh: connect to host ws port 22: Connection refused";
+        #[cfg(windows)]
+        let fail = {
+            let mut c = Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(c.arg("/C"), format!("(echo {refused})1>&2& exit 255"));
+            c
+        };
+        #[cfg(not(windows))]
+        let fail = {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("echo '{refused}' >&2; exit 255")]);
+            c
+        };
         let e = remote::connect(fail, 18399).err().unwrap();
         assert_eq!(e, "ssh: connect to host ws port 22: Connection refused");
         let _ = std::fs::remove_dir_all(dir);
@@ -1526,7 +1701,6 @@ mod rpc {
     }
 
     /// `corral rpc`'s stream on one side, the link on the other, and the command it changes.
-    #[cfg(unix)]
     #[test]
     fn lend_and_add_rpc() {
         use crate::remote::{self, RpcLink};
@@ -1535,8 +1709,7 @@ mod rpc {
         let dir = std::env::temp_dir().join(format!("corral-rpc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // the RPC server has ended already: hello, then the end
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
+        let mut child = super::remote_hosts::ended_child();
         let (_tx, output) = std::sync::mpsc::channel::<String>();
         let mut log = std::fs::File::create(dir.join("rpc.log")).unwrap();
         let devices = ["Vulkan0: NVIDIA GeForce RTX 4090 (24210 MiB, 23700 MiB free)"];
@@ -1545,9 +1718,7 @@ mod rpc {
         crate::cli::lend(&mut sent, &mut child, &output, &mut log, &hello).unwrap();
         let wire = dir.join("wire.txt");
         std::fs::write(&wire, &sent).unwrap();
-        let mut cat = std::process::Command::new("cat");
-        cat.arg(&wire);
-        let link = RpcLink::new("ws", remote::connect(cat, 50060).unwrap());
+        let link = RpcLink::new("ws", remote::connect(super::remote_hosts::cat(&wire), 50060).unwrap());
         assert_eq!((link.host.as_str(), link.port, link.version.as_str()), ("ws", 50060, "b12300 · abc"));
         assert_eq!(link.devices, devices);
         // --rpc with the tunnel here; an explicit device list gets the lent ones (RPC0, …)
@@ -1734,9 +1905,8 @@ mod tuning {
     }
 }
 
-/// Against the fakes of `crate::fake`: the web and, on Unix, llama.cpp.
+/// Against the fakes of `crate::fake`: the web and llama.cpp.
 mod fakes {
-    #[cfg(unix)]
     use crate::preset;
     use crate::{fake, hub, installs, news};
 
@@ -1775,7 +1945,6 @@ mod fakes {
         let _ = fake::local("http://127.0.0.1:1/x");
     }
 
-    #[cfg(unix)]
     #[test]
     fn llama_cpp_tools() {
         let inst = fake::install();
@@ -1787,4 +1956,609 @@ mod fakes {
         assert!(flags.contains("--alias") && flags.contains("-fitt") && flags.contains("LLAMA_API_KEY"));
         assert!(!flags.contains("--old-thing"), "removed options are left out");
     }
+}
+
+#[test]
+fn toggles_explicit_when_the_build_lacks_the_other_side() {
+    // a build with --jinja but no --no-jinja has jinja off by default: "on" must be asked for
+    let p = defaults(Path::new("/x/m.gguf"));
+    let only = Some(&["jinja", "kv_offload", "cont_batching"][..]);
+    let only_on: preset::Flags = ["--jinja", "--kv-offload", "--no-cont-batching"].map(String::from).into();
+    // the same for any two-sided toggle; one with only the opposite side just can't be said
+    assert_eq!(preset::args(&p, only, Some(&only_on)), ["--jinja", "--kv-offload"]);
+    let both: preset::Flags = ["--jinja", "--no-jinja"].map(String::from).into();
+    assert!(preset::args(&p, only, Some(&both)).is_empty(), "both sides known: the default stays implicit");
+    assert!(preset::args(&p, only, None).is_empty(), "unknown build: nothing new");
+    // the value differs from the default: as before
+    let mut off = p.clone();
+    off.insert("jinja".into(), "off".into());
+    assert_eq!(preset::args(&off, only, Some(&both)), ["--no-jinja"]);
+    assert_eq!(preset::args(&off, only, Some(&only_on)), ["--kv-offload"], "no --no-jinja here: left out");
+}
+
+/// A GGUF header with `kvs` key/values written by `body`.
+fn gguf_bytes(kvs: u64, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(kvs.to_le_bytes());
+    body(&mut b);
+    b
+}
+
+fn gguf_str(b: &mut Vec<u8>, x: &str) {
+    b.extend((x.len() as u64).to_le_bytes());
+    b.extend(x.as_bytes());
+}
+
+#[test]
+fn gguf_crafted_headers_are_refused() {
+    // arrays of arrays nested 100k deep: refused, no stack overflow
+    let deep = gguf_bytes(2, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "llama");
+        gguf_str(b, "x.nested");
+        b.extend(9u32.to_le_bytes());
+        for _ in 0..100_000 {
+            b.extend(9u32.to_le_bytes()); // element type: array
+            b.extend(1u64.to_le_bytes());
+        }
+    });
+    assert!(preset::gguf_read(&mut &deep[..]).is_none());
+    // an array of strings claiming 2^60 elements: refused at once, not read until the end
+    let long = gguf_bytes(2, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "llama");
+        gguf_str(b, "x.tags");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((1u64 << 60).to_le_bytes());
+    });
+    assert!(preset::gguf_read(&mut &long[..]).is_none());
+    // a string claiming 2^40 bytes: no allocation
+    let big = gguf_bytes(1, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        b.extend((1u64 << 40).to_le_bytes());
+    });
+    assert!(preset::gguf_read(&mut &big[..]).is_none());
+}
+
+#[test]
+fn gguf_vocabulary() {
+    let b = gguf_bytes(6, |b| {
+        gguf_str(b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "qwen3");
+        gguf_str(b, "qwen3.block_count");
+        b.extend(4u32.to_le_bytes());
+        b.extend(28u32.to_le_bytes());
+        gguf_str(b, "tokenizer.ggml.model");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "gpt2");
+        gguf_str(b, "tokenizer.ggml.pre");
+        b.extend(8u32.to_le_bytes());
+        gguf_str(b, "qwen2");
+        gguf_str(b, "tokenizer.ggml.token_type"); // i32 array, skipped
+        b.extend(9u32.to_le_bytes());
+        b.extend(5u32.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        b.extend([0u8; 12]);
+        gguf_str(b, "tokenizer.ggml.tokens");
+        b.extend(9u32.to_le_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        for t in ["a", "b", "<|im_end|>"] {
+            gguf_str(b, t);
+        }
+    });
+    let v = preset::gguf_vocab_read(&mut &b[..]).unwrap();
+    assert_eq!(
+        v,
+        preset::Vocab { arch: "qwen3".into(), model: "gpt2".into(), pre: "qwen2".into(), size: 3, layers: 28 }
+    );
+    assert_eq!(preset::gguf_read(&mut &b[..]).map(|g| g.layers), Some(28));
+}
+
+#[test]
+fn hf_file_names_and_revisions_in_urls() {
+    assert_eq!(common::url_segment("a b#1%.gguf"), "a%20b%231%25.gguf");
+    assert_eq!(common::url_path("Q4/m è.gguf"), "Q4/m%20%C3%A8.gguf");
+    assert!(hub::resolve_url("o/r", "refs/pr/1", "x.gguf").ends_with("/o/r/resolve/refs%2Fpr%2F1/x.gguf"));
+    // a '#' in a file name is part of the name: without encoding the request would end before it
+    let body = b"GGUF odd name".to_vec();
+    crate::fake::route(
+        "/huggingface.co/test/enc/resolve/main/a%20b%231.gguf",
+        200,
+        "application/octet-stream",
+        body.clone(),
+    );
+    hub::fetch("test/enc", "a b#1.gguf", body.len() as u64, None, &mut |_| true).unwrap();
+    assert_eq!(std::fs::read(hub::repo_dir("test/enc").join("a b#1.gguf")).unwrap(), body);
+    // a folder from another branch keeps downloading from it
+    crate::fake::route("/huggingface.co/test/rev/resolve/v2/m.gguf", 200, "application/octet-stream", body.clone());
+    hub::fetch_rev("test/rev", Some("v2"), "m.gguf", 0, None, &mut |_| true).unwrap();
+    assert_eq!(hub::origin(&hub::repo_dir("test/rev")).unwrap().revision.as_deref(), Some("v2"));
+    crate::fake::route("/huggingface.co/test/rev/resolve/v2/n.gguf", 200, "application/octet-stream", body.clone());
+    hub::fetch("test/rev", "n.gguf", 0, None, &mut |_| true).unwrap();
+    let _ = std::fs::remove_dir_all(hub::repo_dir("test/enc"));
+    let _ = std::fs::remove_dir_all(hub::repo_dir("test/rev"));
+}
+
+mod installs_w3 {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::common::{self, ps};
+    use crate::installs::{self, Asset, Install, Release};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = common::BASE.parent().unwrap().join(format!("w3-{tag}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn exe(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
+    }
+
+    #[test]
+    fn version_text_of_current_builds() {
+        let out = "version: 1.2.0-dev (build 13435, commit 0c93da0d7)\nbuilt with Clang 22.1.8 for Windows x86_64\n";
+        assert_eq!(installs::version_of(out).as_deref(), Some("b13435 · 0c93da0d7"));
+        assert_eq!(installs::version_of("version: 1 (abc)\nbuild 1, commit abc").as_deref(), Some("abc"));
+        assert_eq!(installs::version_of("error"), None);
+    }
+
+    #[test]
+    fn verify_an_install() {
+        let none = Install {
+            name: "w3-none".into(),
+            kind: "external".into(),
+            backend: "cpu".into(),
+            bin_dir: ps(&tmp("verify").join("bin")),
+            git_ref: None,
+            flags: vec![],
+            src_dir: None,
+        };
+        assert!(installs::verify(&none).is_err(), "no llama-server: not a working install");
+        assert_eq!(installs::verify(&crate::fake::install()).unwrap(), "b9999 · abc1234");
+    }
+
+    /// A release folder imported has no CMakeCache: its ggml libraries, else `--list-devices`,
+    /// tell the backend; "?" only when nothing does (QA S2).
+    #[test]
+    fn the_backend_of_an_imported_folder() {
+        let d = tmp("backend");
+        let lib = |dir: &Path, names: &[&str]| {
+            exe(dir);
+            for n in names {
+                fs::write(dir.join(n), "").unwrap();
+            }
+        };
+        let (cpu, cuda, vk, mac, none) = (d.join("cpu"), d.join("cuda"), d.join("vk"), d.join("mac"), d.join("none"));
+        lib(&cpu, &["ggml.dll", "ggml-base.dll", "ggml-cpu-haswell.dll", "ggml-cpu-zen4.dll", "ggml-rpc.dll"]);
+        lib(&cuda, &["ggml-cpu-x64.dll", "ggml-cuda.dll", "cublas64_12.dll"]);
+        lib(&vk, &["libggml-base.so", "libggml-cpu-haswell.so", "libggml-vulkan.so.0"]);
+        lib(&mac, &["libggml-metal.dylib", "libggml-blas.dylib"]);
+        lib(&none, &["README.md"]);
+        let of = |p: &Path| installs::backend_from_files(p);
+        assert_eq!((of(&cpu), of(&cuda), of(&vk)), (Some("cpu".into()), Some("cuda".into()), Some("vulkan".into())));
+        assert_eq!((of(&mac), of(&none)), (Some("metal".into()), None));
+        let list = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 4080 Laptop GPU (12282 MiB, 11237 MiB free)\n";
+        assert_eq!(installs::backend_from_devices(list).as_deref(), Some("cuda"));
+        assert_eq!(installs::backend_from_devices("Available devices:\n  (none)\n").as_deref(), Some("cpu"));
+        assert_eq!(installs::backend_from_devices("error: unknown option").as_deref(), None);
+        // the import reads them; one registered before (backend "?") reads them when listed
+        let i = installs::import_dir(&cpu).unwrap();
+        assert_eq!(i.backend, "cpu");
+        let mut old = i.clone();
+        old.backend = "?".into();
+        let file = common::BASE.join("installs").join(&old.name).join("install.json");
+        fs::write(&file, serde_json::to_string(&old).unwrap()).unwrap();
+        let listed = installs::all_installs().into_iter().find(|x| x.name == i.name).unwrap();
+        assert_eq!(listed.backend, "cpu");
+        // nothing tells (no libraries, a llama-server that won't run): "?"
+        assert_eq!(installs::import_dir(&none).unwrap().backend, "?");
+        for n in [i.name.clone(), installs::import_dir(&none).unwrap().name] {
+            let _ = installs::remove(&installs::all_installs().into_iter().find(|x| x.name == n).unwrap());
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn imported_folders_with_the_same_name() {
+        let d = tmp("import");
+        let (a, b) = (d.join("one").join("w3imp"), d.join("two").join("w3imp"));
+        exe(&a);
+        exe(&b);
+        let ia = installs::import_dir(&a).unwrap();
+        let ib = installs::import_dir(&b).unwrap();
+        assert_eq!((ia.name.as_str(), ib.name.as_str()), ("ext-w3imp", "ext-w3imp-2"));
+        assert_eq!(installs::import_dir(&a).unwrap().name, "ext-w3imp", "the same folder keeps its name");
+        assert_eq!(installs::import_dir(&b).unwrap().name, "ext-w3imp-2");
+        // the external folders stay when the registrations go
+        installs::remove(&ia).unwrap();
+        installs::remove(&ib).unwrap();
+        assert!(a.is_dir() && b.is_dir());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn installs_in_use_by_a_server() {
+        let d = tmp("inuse");
+        let i = Install {
+            name: "w3-inuse".into(),
+            kind: "external".into(),
+            backend: "cpu".into(),
+            bin_dir: ps(&d.join("bin")),
+            git_ref: None,
+            flags: vec![],
+            src_dir: None,
+        };
+        let srv = |p: PathBuf| vec![ps(&p), "-m".into(), "x.gguf".into()];
+        assert!(installs::in_use(&i, &[srv(installs::server(&i))]));
+        assert!(installs::in_use(&i, &[srv(installs::binary(&i, "rpc-server"))]));
+        assert!(!installs::in_use(&i, &[srv(d.join("other").join("llama-server"))]));
+        assert!(!installs::in_use(&i, &[vec![]]));
+        if cfg!(windows) {
+            let upper = PathBuf::from(ps(&installs::server(&i)).to_uppercase());
+            assert!(installs::in_use(&i, &[srv(upper)]), "Windows paths ignore case");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    fn rel(tag: &str, names: &[&str]) -> Release {
+        let assets = names
+            .iter()
+            .map(|n| Asset { name: n.to_string(), size: 1, browser_download_url: String::new(), digest: None })
+            .collect();
+        Release { tag_name: tag.into(), assets, ..Default::default() }
+    }
+
+    #[test]
+    fn update_picks_the_newest_build_of_the_same_variant() {
+        let rels = [
+            rel("v1.2.0", &["nightly-tag.txt"]),
+            rel("b13435", &["llama-b13435-bin-win-cpu-x64.zip"]),
+            rel("b13434", &["llama-b13434-bin-win-cpu-x64.zip", "llama-b13434-bin-win-vulkan-x64.zip"]),
+            rel("b13000", &["llama-b13000-bin-win-vulkan-x64.zip"]),
+        ];
+        let inst = |name: &str, tag: &str| Install {
+            name: name.into(),
+            kind: "release".into(),
+            backend: "vulkan".into(),
+            bin_dir: String::new(),
+            git_ref: Some(tag.into()),
+            flags: vec![],
+            src_dir: None,
+        };
+        let (tag, v) = installs::update_for(&inst("rel-b13000-vulkan", "b13000"), &rels, "win", "x64").unwrap();
+        assert_eq!((tag.as_str(), v.variant.as_str()), ("b13434", "vulkan"), "b13435 has no Vulkan build");
+        assert!(installs::update_for(&inst("rel-b13434-vulkan", "b13434"), &rels, "win", "x64").is_none());
+        let (tag, _) = installs::update_for(&inst("rel-b13000-cpu", "b13000"), &rels, "win", "x64").unwrap();
+        assert_eq!(tag, "b13435");
+        let source = Install { kind: "source".into(), ..inst("rel-b13000-cpu", "b13000") };
+        assert!(installs::update_for(&source, &rels, "win", "x64").is_none());
+        // GitHub's JSON: a release with no notes has body null; the stable tags have no binaries
+        let json = r#"[{"tag_name":"v1.2.0","prerelease":false,"published_at":"2026-12-16T00:00:00Z","body":null,
+            "html_url":"u","assets":[{"name":"nightly-tag.txt","size":7}]},{"tag_name":"b1","assets":[]}]"#;
+        let parsed: Vec<Release> = serde_json::from_str(json).unwrap();
+        assert!(!parsed[0].prerelease && parsed[0].body.is_empty() && parsed[1].prerelease);
+    }
+
+    #[test]
+    fn activate_and_roll_back() {
+        let d = common::BASE.join("installs");
+        for n in ["w3-act-a", "w3-act-b", "w3-act-c"] {
+            let i = Install {
+                name: n.into(),
+                kind: "external".into(),
+                backend: "cpu".into(),
+                bin_dir: ps(&d.join(n)),
+                git_ref: None,
+                flags: vec![],
+                src_dir: None,
+            };
+            fs::create_dir_all(d.join(n)).unwrap();
+            fs::write(d.join(n).join("install.json"), serde_json::to_string(&i).unwrap()).unwrap();
+        }
+        let mut s = common::State { install: Some("w3-act-a".into()), ..Default::default() };
+        installs::activate(&mut s, "w3-act-b").unwrap();
+        installs::activate(&mut s, "w3-act-c").unwrap();
+        assert_eq!(s.install.as_deref(), Some("w3-act-c"));
+        assert_eq!(installs::previous(&s).unwrap().name, "w3-act-b");
+        assert_eq!(installs::rollback(&mut s).unwrap().name, "w3-act-b");
+        assert_eq!(installs::rollback(&mut s).unwrap().name, "w3-act-a", "a second rollback goes further back");
+        assert!(installs::activate(&mut s, "w3-act-missing").is_err());
+        for n in ["w3-act-a", "w3-act-b", "w3-act-c"] {
+            let _ = fs::remove_dir_all(d.join(n));
+        }
+    }
+
+    /// A release archive (one top folder with llama-server in it) served at a fake GitHub address.
+    fn serve_archive(tag: &str, content: &str) -> Asset {
+        let d = tmp(&format!("arc-{tag}-{content}"));
+        let top = d.join("llama-x");
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)), content).unwrap();
+        let tar = match std::env::var_os("SystemRoot") {
+            Some(root) if cfg!(windows) => PathBuf::from(root).join("System32").join("tar.exe"),
+            _ => PathBuf::from("tar"),
+        };
+        let arc = d.join("a.tar.gz");
+        let ok = std::process::Command::new(tar).arg("-czf").arg(&arc).arg("-C").arg(&d).arg("llama-x").status();
+        assert!(ok.is_ok_and(|s| s.success()));
+        let bytes = fs::read(&arc).unwrap();
+        let name = format!("llama-{tag}-{content}.tar.gz");
+        crate::fake::route(&format!("/github.com/w3/rel/{name}"), 200, "application/gzip", bytes.clone());
+        Asset {
+            name: name.clone(),
+            size: bytes.len() as u64,
+            browser_download_url: format!("https://github.com/w3/rel/{name}"),
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn reinstalling_a_release_swaps_only_when_complete() {
+        let variant = |a: Vec<Asset>| installs::Variant {
+            variant: "w3swap".into(),
+            size: 0,
+            assets: a,
+            ok: true,
+            status: "ok".into(),
+        };
+        let first =
+            installs::install_release("b1", &variant(vec![serve_archive("b1", "old")]), &mut |_, _| true).unwrap();
+        let exe = installs::server(&first);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        // a download that fails leaves the install as it was
+        let broken = Asset {
+            browser_download_url: "https://github.com/w3/rel/missing.tar.gz".into(),
+            ..serve_archive("b1", "new")
+        };
+        assert!(installs::install_release("b1", &variant(vec![broken]), &mut |_, _| true).is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        // a whole one replaces it
+        installs::install_release("b1", &variant(vec![serve_archive("b1", "new")]), &mut |_, _| true).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        let leftovers: Vec<_> = fs::read_dir(common::BASE.join("installs"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("rel-b1-w3swap."))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging folder left behind");
+        assert!(installs::all_installs().iter().any(|i| i.name == "rel-b1-w3swap"));
+        installs::remove(&first).unwrap();
+    }
+}
+
+mod models_w3 {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use crate::common::{self, ps};
+    use crate::{models, preset};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = common::BASE.parent().unwrap().join(format!("w3m-{tag}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn file(p: &Path, bytes: usize) -> PathBuf {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, vec![7u8; bytes]).unwrap();
+        p.to_path_buf()
+    }
+
+    #[test]
+    fn one_scanner_for_every_source() {
+        let d = tmp("scan");
+        let a = file(&d.join("mine").join("org__r").join("A-Q4_K_M.gguf"), 10);
+        file(&d.join("mine").join("org__r").join("mmproj-A-F16.gguf"), 5);
+        let s1 = file(&d.join("cache").join("B-Q8_0-00001-of-00002.gguf"), 7);
+        file(&d.join("cache").join("B-Q8_0-00002-of-00002.gguf"), 3);
+        let sources = [("corral", d.join("mine"), true), ("HF cache", d.join("cache"), false)];
+        let found = models::scan_sources(&sources);
+        assert_eq!(found.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [a.clone(), s1.clone()]);
+        assert_eq!((found[1].size, found[1].source, found[1].managed), (10, "HF cache", false));
+        assert_eq!(models::main_ggufs(&d.join("cache")), std::slice::from_ref(&s1));
+        assert_eq!(preset::model_size(&s1), 10, "all the parts");
+        // the pickers see what the Models screen sees: the caches too
+        let mut state = common::State::default();
+        state.model_dirs.push(ps(&d.join("cache")));
+        assert!(models::all_paths(&state).contains(&s1));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn models_in_use_by_servers_and_routers() {
+        let d = tmp("inuse");
+        let m = file(&d.join("M-Q4_K_M-00001-of-00002.gguf"), 1);
+        let part2 = file(&d.join("M-Q4_K_M-00002-of-00002.gguf"), 1);
+        let mm = file(&d.join("mmproj-F16.gguf"), 1);
+        let lora = file(&d.join("style.gguf"), 1);
+        let other = file(&d.join("Other-Q8_0.gguf"), 1);
+        let cmd = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
+        let in_use = |p: &Path, cmds: &[Vec<String>]| models::in_use_with(p, cmds, &[]);
+        let srv =
+            cmd(&["llama-server", "-m", &ps(&m), "--mmproj", &ps(&mm), "--lora-scaled", &format!("{}:0.5", ps(&lora))]);
+        assert!(in_use(&m, std::slice::from_ref(&srv)) && in_use(&part2, std::slice::from_ref(&srv)), "any part of it");
+        assert!(in_use(&mm, std::slice::from_ref(&srv)) && in_use(&lora, std::slice::from_ref(&srv)));
+        assert!(!in_use(&other, std::slice::from_ref(&srv)));
+        // a router: its models are in the INI it was started with
+        let ini = d.join("p.ini");
+        fs::write(&ini, format!("version = 1\n\n[x]\nmodel = {}\nmd = {}\n", ps(&other), ps(&mm))).unwrap();
+        let router = cmd(&["llama-server", "--models-preset", &ps(&ini), "--port", "8080"]);
+        assert!(in_use(&other, std::slice::from_ref(&router)));
+        assert!(!in_use(&lora, std::slice::from_ref(&router)));
+        assert!(models::in_use_with(&lora, &[router], std::slice::from_ref(&lora)), "what a router says it serves");
+        // a comma is part of a model's file name; only the LoRA flags take a list (R2-5)
+        let comma = file(&d.join("Qwen3-8B,v2-Q4_K_M.gguf"), 1);
+        assert!(in_use(&comma, &[cmd(&["llama-server", "-m", &ps(&comma)])]));
+        // --flag=value
+        assert!(in_use(&other, &[cmd(&["llama-server", &format!("--model={}", ps(&other)), "--port", "8080"])]));
+        assert!(in_use(&mm, &[cmd(&["llama-server", "-m", &ps(&m), &format!("--mmproj={}", ps(&mm))])]));
+        let two = format!("--lora={},{}", ps(&lora), ps(&other));
+        assert!(in_use(&lora, &[cmd(&["llama-server", &two])]) && in_use(&other, &[cmd(&["llama-server", &two])]));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn importing_a_preset_shows_what_it_would_change() {
+        let d = tmp("import");
+        let m = file(&d.join("Imp-Q4_K_M.gguf"), 1);
+        let lora = file(&d.join("style-lora.gguf"), 1);
+        let preset_file = d.join("shared.preset.json");
+        let values = serde_json::json!({
+            "ctx": "8192",
+            "extra": "--host 0.0.0.0 --tools all",
+            "host": "0.0.0.0",
+            "mmproj": ps(&d.join("not-here").join("mmproj.gguf")),
+            "lora": ps(&lora),
+        });
+        let doc = serde_json::json!({"corral_preset": 1, "name": "shared", "values": values});
+        fs::write(&preset_file, doc.to_string()).unwrap();
+        let mut s = common::State::default();
+        // endpoints that open the server up: shown when they turn on, not when off (R2-7)
+        let open = d.join("open.preset.json");
+        let doc = serde_json::json!({"values": {"props": "on", "slots": true, "metrics": "off", "port": "9000"}});
+        fs::write(&open, doc.to_string()).unwrap();
+        let imp = models::read_import(&s, &m, &open).unwrap();
+        let keys: Vec<&str> = imp.sensitive.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["props", "slots"]);
+        let imp = models::read_import(&s, &m, &preset_file).unwrap();
+        assert_eq!(imp.name, "shared");
+        let keys: Vec<&str> = imp.sensitive.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["extra", "host", "lora"]);
+        assert!(imp.missing.len() == 1 && imp.missing[0].contains("mmproj") && !imp.values.contains_key("mmproj"));
+        assert!(s.presets.is_empty(), "reading saves nothing");
+        models::add_import(&mut s, &m, &imp).unwrap();
+        assert_eq!(preset::preset_name(&s, &m), "default", "the model keeps its preset");
+        assert_eq!(preset::get_named(&s, &m, "shared")["extra"], "--host 0.0.0.0 --tools all");
+        // the plain import leaves the sensitive values out
+        let (name, dropped) = models::import_preset(&mut s, &m, &preset_file).unwrap();
+        assert_eq!((name.as_str(), dropped), ("shared 2", 3), "extra, host, the missing mmproj");
+        let p = preset::get_named(&s, &m, "shared 2");
+        assert_eq!((p["extra"].as_str(), p["host"].as_str(), p["ctx"].as_str()), ("", "127.0.0.1", "8192"));
+        assert_eq!(preset::preset_name(&s, &m), "default");
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn memory_estimate_counts_mmproj_and_draft() {
+    let d = common::BASE.parent().unwrap().join("w3-fit");
+    std::fs::create_dir_all(&d).unwrap();
+    let (mm, draft) = (d.join("mmproj-F16.gguf"), d.join("Draft-Q8_0.gguf"));
+    std::fs::write(&mm, vec![0u8; 3 << 20]).unwrap();
+    std::fs::write(&draft, vec![0u8; (2 << 20) + 1]).unwrap();
+    let mut p = defaults(&d.join("M-Q4_K_M.gguf"));
+    p.insert("mmproj".into(), common::ps(&mm));
+    p.insert("draft".into(), common::ps(&draft));
+    // a fit-params that takes neither: 3 + 3 MiB more to leave free
+    let plain: preset::Flags = ["-c", "-ngl", "-fitt", "--help"].map(String::from).into();
+    let (q, keys) = preset::fit_input(&p, Some(&plain));
+    assert_eq!(q["fit_target"], "1030");
+    assert!(!keys.contains(&"mmproj") && !keys.contains(&"draft"));
+    p.insert("fit_target".into(), "512,256".into());
+    assert_eq!(preset::fit_input(&p, None).0["fit_target"], "518,262", "unknown build: per GPU");
+    // one that takes them gets them, and the margin stays
+    let full: preset::Flags = ["-c", "-ngl", "-fitt", "--mmproj", "-md"].map(String::from).into();
+    let (q, keys) = preset::fit_input(&p, Some(&full));
+    assert_eq!(q["fit_target"], "512,256");
+    let cmd = build_cmd(Path::new("fp"), Path::new("m.gguf"), &q, Some(&keys));
+    assert!(cmd.windows(2).any(|w| w[0] == "--mmproj") && cmd.windows(2).any(|w| w[0] == "-md"), "{cmd:?}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn bench_history_across_builds() {
+    use crate::bench::{self, Record};
+    let rec = |model: &str, install: &str, build: &str, preset: &str, pp: f64, tg: f64| Record {
+        date: "2026-12-18 10:00:00".into(),
+        model: model.into(),
+        install: install.into(),
+        args: "-fa on".into(),
+        pp,
+        tg,
+        preset: preset.into(),
+        build: build.into(),
+    };
+    let h = [
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13000-vulkan", "", "", 1000.0, 40.0), // before builds were saved
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13435-vulkan", "b13435 · 0c93da0", "normal", 900.0, 44.0),
+        rec("/m/Qwen3-8B-Q4_K_M.gguf", "rel-b13435-vulkan", "b13435 · 0c93da0", "normal", 1100.0, 46.0),
+        rec("/m/Qwen3-8B-Q8_0.gguf", "my-build", "", "max", 800.0, 30.0),
+    ];
+    let c = bench::compare(&h);
+    assert_eq!(c.len(), 2);
+    let q4 = &c[0];
+    assert_eq!((q4.family.as_str(), q4.quant.as_str(), q4.preset.as_str()), ("Qwen3-8B", "Q4_K_M", "normal"));
+    assert_eq!(q4.rows.iter().map(|r| r.build.as_str()).collect::<Vec<_>>(), ["b13000", "b13435 · 0c93da0"]);
+    assert_eq!((q4.rows[1].runs, q4.rows[1].pp, q4.rows[1].tg), (2, 1000.0, 45.0));
+    let (pp, tg) = q4.change().unwrap();
+    assert!(pp.abs() < 1e-9 && (tg - 12.5).abs() < 1e-9, "{pp} {tg}");
+    assert_eq!(c[1].rows[0].build, "my-build");
+    assert!(c[1].change().is_none());
+    // the build in llama-bench's own output
+    let line = r#"{"build_commit": "0c93da0d7", "build_number": 13435, "n_prompt": 512}"#.to_string();
+    assert_eq!(bench::build_in(&[line]).as_deref(), Some("b13435 · 0c93da0d7"));
+}
+
+#[test]
+fn bench_with_layers_on_auto_is_sized_first() {
+    use crate::installs::Install;
+    let none = Install {
+        name: "w3-nofit".into(),
+        kind: "external".into(),
+        backend: "cpu".into(),
+        bin_dir: common::ps(&common::BASE.join("nowhere")),
+        git_ref: None,
+        flags: vec![],
+        src_dir: None,
+    };
+    let mut p = defaults(Path::new("/x/m.gguf"));
+    // no llama-fit-params to size the layers: refused, with what to do
+    let err = crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap_err();
+    assert!(err.contains("impostali nel preset"), "{err}");
+    // a llama-bench that fits by itself (b13435's help) gets the preset's margin
+    let help =
+        "  -fitt, --fit-target <MiB>   fit model to device memory with this margin per device in MiB (default: off)";
+    assert_eq!(crate::bench::self_fit(&p, help).unwrap(), ["-fitt", "1024"]);
+    p.insert("fit_target".into(), "512,256".into());
+    assert_eq!(crate::bench::self_fit(&p, help).unwrap(), ["-fitt", "512/256"]);
+    assert!(crate::bench::self_fit(&p, "-ngl N").is_none());
+    // layers set: no sizing needed
+    p.insert("ngl".into(), "20".into());
+    assert_eq!(crate::bench::fitted_params(&none, Path::new("/x/m.gguf"), &p).unwrap(), ["-ngl", "20"]);
+    // the fake tools answer --help with llama-server's flags, -fitt among them: llama-bench fits
+    let m = Path::new("/x/m.gguf");
+    assert_eq!(crate::bench::fitted_params(&crate::fake::install(), m, &defaults(m)).unwrap(), ["-fitt", "1024"]);
+}
+
+#[test]
+fn fits_now_with_several_gpus() {
+    let free = [8 * GIB, 6 * GIB];
+    assert_eq!(hub::budget(&free, true), 14 * GIB);
+    assert_eq!(hub::budget(&free, false), 8 * GIB);
+    assert_eq!(hub::budget(&[], true), 0);
+    assert_eq!(hub::fits_now(12 * GIB, &free, true, 32 * GIB).0, "GPU");
+    assert_eq!(hub::fits_now(12 * GIB, &free, false, 32 * GIB).0, "GPU+RAM");
+    let p = |k: &str, v: &str| common::Preset::from([(k.to_string(), v.to_string())]);
+    assert!(hub::splittable(&p("device", "")) && hub::splittable(&p("device", "CUDA0,CUDA1")));
+    assert!(!hub::splittable(&p("device", "CUDA1")) && !hub::splittable(&p("extra", "-sm none")));
+    let files: Vec<(String, u64)> =
+        [("m-Q4_K_M.gguf", 9 * GIB), ("m-Q8_0.gguf", 13 * GIB)].map(|(f, n)| (f.to_string(), n)).into();
+    let (quants, _) = hub::group_files(&files);
+    assert_eq!(hub::recommend_now(&quants, &free, true, 0), Some(0), "13 + 1.5 > 14");
+    assert_eq!(hub::recommend_now(&quants, &[12 * GIB, 6 * GIB], true, 0), Some(1));
+    assert_eq!(hub::recommend_now(&quants, &free, false, 0), None);
 }

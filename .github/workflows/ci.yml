@@ -68,7 +68,7 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - run: cargo llvm-cov --locked --ignore-filename-regex 'fake\.rs' --fail-under-lines 85 --summary-only
+      - run: cargo llvm-cov --locked --ignore-filename-regex 'fake(_tool)?\.rs' --fail-under-lines 85 --summary-only
 
   audit: # known vulnerabilities in the dependencies (RustSec); unmaintained or unsound ones only warn
     runs-on: ubuntu-latest
