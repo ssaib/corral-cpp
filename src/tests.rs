@@ -791,13 +791,19 @@ mod system {
         std::thread::sleep(Duration::from_millis(300));
         let tree = common::descendants(&common::process_table(), child.id());
         assert!(!tree.is_empty(), "ping under cmd");
+        // marked: a pid freed by the kill may name another program a moment later
+        let tree: Vec<(u32, u64)> = tree.iter().map(|&p| (p, common::process_mark(p).unwrap_or(0))).collect();
         let child = std::sync::Mutex::new(child);
         let t0 = Instant::now();
         common::stop(&child, Duration::from_secs(20));
         assert!(t0.elapsed() < Duration::from_secs(10), "no grace on Windows");
         assert_eq!(common::exit_code(&child.lock().unwrap().wait().unwrap()), 1); // TerminateProcess's
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(tree.iter().all(|&p| !common::same_process(p, 0)), "{tree:?}");
+        // the tree may take a moment to go (seen on CI: two left after 300 ms)
+        let t1 = Instant::now();
+        while tree.iter().any(|&(p, m)| common::same_process(p, m)) && t1.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(tree.iter().all(|&(p, m)| !common::same_process(p, m)), "{tree:?}");
     }
 
     /// Child half of `quit_signal_runs_stops`: does nothing unless that test starts it.

@@ -1772,7 +1772,7 @@ mod interface {
         #[cfg(windows)]
         let cmd = ["powershell.exe", "-NoProfile", "-Command", "Start-Sleep 60; #"];
         #[cfg(unix)]
-        let cmd = ["sh", "-c", "sleep 60"];
+        let cmd = ["sh", "-c", "exec sleep 60"]; // exec: a shell running -c defers SIGINT to its child's end
         let info = Info { alias: alias.into(), model: model.into(), router, ..Info::default() };
         let launch = crate::server::Launch {
             cmd: cmd.iter().map(|s| s.to_string()).collect(),
